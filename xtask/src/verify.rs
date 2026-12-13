@@ -155,21 +155,28 @@ fn fixture_records() -> Vec<CaseRecord> {
                 arena_abi::marker::KERNEL_ENTRY,
                 arena_abi::marker::KERNEL_IDLE
             ),
+            // Every fixture must carry the boot-services-success marker: the
+            // classifier requires it exactly once for every case, because a
+            // kernel that never saw a completed ExitBootServices cannot be
+            // evidence for anything.
             classify::CaseFamily::Hang => format!(
-                "{}\n{}\n{}\n",
+                "{}\n{}\n{}\n{}\n",
                 arena_abi::marker::BOOT,
+                arena_abi::marker::BOOT_SUCCESS_MARKER,
                 arena_abi::marker::KERNEL_ENTRY,
                 arena_abi::marker::KERNEL_HANG
             ),
             classify::CaseFamily::Panic => format!(
-                "{}\n{}\n{}\n",
+                "{}\n{}\n{}\n{}\n",
                 arena_abi::marker::BOOT,
+                arena_abi::marker::BOOT_SUCCESS_MARKER,
                 arena_abi::marker::KERNEL_ENTRY,
                 arena_abi::marker::KERNEL_PANIC
             ),
             classify::CaseFamily::Fault(reason) => format!(
-                "{}\n{}\n{} reason={}\n",
+                "{}\n{}\n{}\n{} reason={}\n",
                 arena_abi::marker::BOOT,
+                arena_abi::marker::BOOT_SUCCESS_MARKER,
                 arena_abi::marker::KERNEL_ENTRY,
                 arena_abi::marker::KERNEL_REJECT,
                 reason
