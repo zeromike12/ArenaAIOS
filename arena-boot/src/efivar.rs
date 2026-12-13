@@ -260,8 +260,12 @@ pub const LOADED_IMAGE_PROTOCOL_GUID: Guid = Guid {
     data4: [0x8e, 0x3f, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b],
 };
 
-const _: () = assert!(core::mem::size_of::<LoadedImageProtocol>() == 64);
-const _: () = assert!(core::mem::offset_of!(LoadedImageProtocol, image_base) == 48);
+// Layout, x86-64: Revision u32 (+4 pad), then six 8-byte fields, then
+// LoadOptionsSize u32 (+4 pad), then LoadOptions/ImageBase/ImageSize.
+// ImageBase is at 64 and the struct is 80 bytes.
+const _: () = assert!(core::mem::size_of::<LoadedImageProtocol>() == 80);
+const _: () = assert!(core::mem::offset_of!(LoadedImageProtocol, image_base) == 64);
+const _: () = assert!(core::mem::offset_of!(LoadedImageProtocol, image_size) == 72);
 const _: () = assert!(core::mem::size_of::<EfiMemoryDescriptor>() == 40);
 const _: () = assert!(core::mem::size_of::<ConfigurationTable>() == 24);
 const _: () = assert!(core::mem::size_of::<GraphicsOutputModeInformation>() == 36);
