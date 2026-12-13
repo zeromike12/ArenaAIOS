@@ -182,6 +182,18 @@ single-attempt green:
 | [49146034715](https://github.com/zeromike12/ArenaAIOS/actions/runs/49146034715) | `workflow_dispatch` (full gate) | `7499bbb` | **PASS** (19 steps incl. classifier tests) | 69 s (cache hit; hang 30.5 s) | `p00e-qualification-a1` id 16689616529, 221742 B |
 | [49146020615](https://github.com/zeromike12/ArenaAIOS/actions/runs/49146020615) | push (quick) | `7499bbb` | **PASS** (no hang case) | 39 s | `p00e-quick-a1` id 16688759027, 152336 B |
 | [49146395289](https://github.com/zeromike12/ArenaAIOS/actions/runs/49146395289) | pull_request → main | merge `5481389a` | **PASS** | 86 s (cold cache) | `p00e-qualification-a1` id 16689647884, 221736 B |
+| [49147049641](https://github.com/zeromike12/ArenaAIOS/actions/runs/49147049641) | `workflow_dispatch` (full + in-job artifact verify) | `8ac2a5b` | **PASS** | 93 s (hang 30.1 s) | `p00e-qualification-a1` id 16689438327, 221737 B |
+| [49147042295](https://github.com/zeromike12/ArenaAIOS/actions/runs/49147042295) | pull_request → main | `8ac2a5b` | **PASS** | 64 s | `p00e-qualification-a1` id 16689243696, 221734 B |
+| [49147036080](https://github.com/zeromike12/ArenaAIOS/actions/runs/49147036080) | push (quick) | `8ac2a5b` | **PASS** (no hang) | 39 s | `p00e-quick-a1` id 16689228717, 152347 B |
+
+(Run 49146963476 — a pull_request run superseded by a newer push — was
+`cancelled` by the concurrency group; that is expected behavior, not a
+failure.) Since `8ac2a5b`, every full run also executes
+`Verify shipped artifact (manifest + summary)` in-job before upload: the
+verifier embedded in the artifact checks required files, `sha256sum -c`
+over all 43 manifest entries, and `summary.json` overall=PASS with the
+expected verdicts — the manifest verification results are in each run's
+log.
 
 Demonstrated on the corrected infrastructure: genuine success (exit 33 +
 marker), genuine intentional-failure detection (exit 35 + marker), genuine
