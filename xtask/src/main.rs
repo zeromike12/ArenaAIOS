@@ -31,6 +31,24 @@ mod vm;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    // A panic in the runner is a bug, but the runner is also the only thing
+    // that writes evidence. Report the location as an annotation so a failing
+    // gate can be diagnosed without access to the job log, then still exit
+    // non-zero.
+    std::panic::set_hook(Box::new(|info| {
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".into());
+        let message = info.payload();
+        let text = message
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| message.downcast_ref::<String>().map(|s| s.as_str()))
+            .unwrap_or("non-string panic payload");
+        eprintln!("xtask: PANIC at {location}: {text}");
+        crate::sys::annotate("error", &format!("xtask panic at {location}: {text}"));
+    }));
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(|s| s.as_str()) {
         Some("doctor") => pipeline::doctor(),

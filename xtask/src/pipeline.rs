@@ -166,11 +166,15 @@ fn do_build(repo: &Path, full: bool, timings: &mut Vec<TimingSample>) -> Result<
             ));
         }
         for kind in ["normal", "qualify", "hang", "panic", "fault"] {
-            let k = artifacts.kernel(kind).unwrap();
+            let k = artifacts.kernel(kind).ok_or_else(|| {
+                format!("internal: kernel for kind {kind} missing from the artifact set")
+            })?;
             purity_notes.push(format!("kernel-{kind}: {}", build::check_kernel_elf(k)?.join(" ")));
         }
         for kind in build::KINDS {
-            let l = artifacts.loader(kind).unwrap();
+            let l = artifacts.loader(kind).ok_or_else(|| {
+                format!("internal: loader for kind {kind} missing from the artifact set")
+            })?;
             purity_notes.push(format!("loader-{kind}: {}", build::check_loader_pe(l)?.join(" ")));
         }
     }
@@ -349,8 +353,20 @@ fn lane_guest(repo: &Path) -> u8 {
         Err(e) => return fail_lane(&dir, "guest", vec![e]),
     };
     let specs = classify::phase_cases();
-    let spec = specs.into_iter().next().unwrap();
-    let loader = artifacts.loader("qualify").unwrap().clone();
+    let spec = match specs.into_iter().next() {
+        Some(s) => s,
+        None => return fail_lane(&dir, "guest", vec!["no qualification case configured".into()]),
+    };
+    let loader = match artifacts.loader("qualify") {
+        Some(l) => l.clone(),
+        None => {
+            return fail_lane(
+                &dir,
+                "guest",
+                vec!["qualification loader missing from the artifact set".into()],
+            )
+        }
+    };
     let plan = BootPlan {
         case_id: spec.id.clone(),
         loader,
