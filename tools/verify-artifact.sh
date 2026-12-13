@@ -29,7 +29,7 @@ bad() { printf '[verify] FAIL: %s\n' "$*" >&2; FAIL=1; }
 # ---- required files --------------------------------------------------------
 for f in \
   bin/fixture-freestanding bin/success.efi bin/fail.efi bin/hang.efi \
-  doctor.log timings.env verify-artifact.sh \\
+  doctor.log timings.env verify-artifact.sh \
   product/product-summary.json product/product-hashes.sha256 product/verify-product.sh; do
   [ -f "$f" ] && ok "present: $f" || bad "missing: $f"
 done
