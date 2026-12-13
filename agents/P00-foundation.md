@@ -4,6 +4,10 @@ From M (project director) and C (technical director). You are the first implemen
 
 ## Mission
 
+### Environment amendment for the authorized P00 run
+
+If local Rust/QEMU/OVMF is absent, first run the established `tools/doctor.sh` once and use the approved GitHub Actions qualification environment. Do not stop merely because local QEMU is unavailable when that remote path is available. The P00-E fixtures remain infrastructure-only; they do not replace actual ArenaOS product builds/guest tests. This amendment supersedes the older local-QEMU stop condition below.
+
 Build the smallest real, clean, reproducible foundation for a production-oriented, independent x86-64 UEFI Rust OS. The centerpiece of the eventual product is a desktop/workspace operating system for human and AI agents, with a separate Linux application compatibility personality. Your deliverable is NOT that entire OS. It is a trustworthy boot and engineering foundation that another fresh agent can immediately extend. Do not use old ArenaOS code or a Linux kernel. Read AGENTS.md, docs/ARCHITECTURE.md, ROADMAP.md, TESTING.md, CHALLENGES.md, WORKFLOW.md, AI-WORKSPACES.md and STATE.md first.
 
 ## Execution order

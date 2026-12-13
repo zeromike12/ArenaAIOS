@@ -18,12 +18,16 @@ fn run()->Result<(),String>{
 }
 fn exec(program:&str,args:&[&str])->Result<(),String>{let status=Command::new(program).args(args).status().map_err(|e|format!("start {program}: {e}"))?;if status.success(){Ok(())}else{Err(format!("{program} {args:?} failed: {status}"))}}
 fn cargo(args:&[&str])->Result<(),String>{exec("cargo",args)}
+fn cargo_kernel(args:&[&str])->Result<(),String>{
+ let status=Command::new("cargo").args(args).env("RUSTFLAGS","-C link-arg=-Tkernel/linker.ld").status().map_err(|e|format!("start cargo: {e}"))?;
+ if status.success(){Ok(())}else{Err(format!("cargo kernel build {args:?} failed: {status}"))}
+}
 fn host_tests()->Result<(),String>{cargo(&["test","--locked","-p","arena-boot-abi"])?;exec("python3", &["tools/product-summary.py","--self-test","--mode","quick"])}
 fn build_kernel(features:&str,label:&str)->Result<(),String>{
  let mut args=vec!["build","--locked","--release","--target","x86_64-unknown-none","-p","arena-kernel"];
  let feat=if features.is_empty(){String::new()}else{features.to_owned()};
  if !feat.is_empty(){args.push("--features");args.push(&feat)}
- let started=Instant::now();cargo(&args)?;record_time(&format!("compile_{label}_ms"),started.elapsed().as_millis());
+ let started=Instant::now();cargo_kernel(&args)?;record_time(&format!("compile_{label}_ms"),started.elapsed().as_millis());
  fs::create_dir_all("out/bin").map_err(|e|e.to_string())?;
  fs::copy("target/x86_64-unknown-none/release/arena-kernel",format!("out/bin/kernel-{label}.elf")).map_err(|e|e.to_string())?;
  Ok(())
@@ -59,7 +63,7 @@ fn qualify_guest()->Result<(),String>{
  fs::create_dir_all("out/qualification/product").map_err(|e|e.to_string())?;
  fs::create_dir_all("out/qualification/product").map_err(|e|e.to_string())?;
  build_normal()?;
- let warm=Instant::now();cargo(&["build","--locked","--release","--target","x86_64-unknown-none","-p","arena-kernel"])?;
+ let warm=Instant::now();cargo_kernel(&["build","--locked","--release","--target","x86_64-unknown-none","-p","arena-kernel"])?;
  record_time("compile_normal_warm_ms",warm.elapsed().as_millis());
  // Test success image and loader are shared where possible; each behavior-changing kernel build is distinct.
  build_kernel("test-guest","success")?; build_loader("test-stale-map","success")?;build_image("success")?;
