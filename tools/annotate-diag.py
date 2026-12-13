@@ -47,6 +47,10 @@ def main(argv):
         except OSError as exc:
             print(f"::warning title={label}::cannot read {path}: {exc}")
             continue
+        # Always surface the tail: this environment cannot read job logs, so
+        # the last lines are the only way to see a non-compiler failure.
+        tail = " || ".join(x.strip() for x in lines[-8:])[:1500]
+        print(f"::notice title={label}-tail::{tail}")
         found = list(groups(lines))
         errors = [g for g in found if g and g[0].startswith("error")]
         print(f"::notice::{label} {path}: {len(errors)} error group(s), {len(found)} total")
