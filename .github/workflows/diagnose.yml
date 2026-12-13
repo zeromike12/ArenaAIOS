@@ -39,15 +39,17 @@ jobs:
       - name: Host-target diagnostics
         run: |
           set +e
-          cargo build --workspace --all-targets --locked > out.build.log 2>&1
-          python3 tools/annotate-diag.py host out.build.log
+          cargo build --workspace --lib --locked > out.build.log 2>&1
+          python3 tools/annotate-diag.py host-build out.build.log
+          cargo test --workspace --lib --locked --no-run > out.test.log 2>&1
+          python3 tools/annotate-diag.py host-test out.test.log
           exit 0
 
       - name: Product-target diagnostics
         run: |
           set +e
-          cargo build -p arena-kernel --target x86_64-unknown-none --release --locked > out.kernel.log 2>&1
-          cargo build -p arena-boot --target x86_64-unknown-uefi --release --locked > out.boot.log 2>&1
+          cargo build -p arena-kernel --features bin --target x86_64-unknown-none --release --locked > out.kernel.log 2>&1
+          cargo build -p arena-boot --features bin --target x86_64-unknown-uefi --release --locked > out.boot.log 2>&1
           python3 tools/annotate-diag.py kernel out.kernel.log
           python3 tools/annotate-diag.py loader out.boot.log
           exit 0

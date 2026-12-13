@@ -92,10 +92,15 @@ pub fn loader_path(repo: &Path, kind: &str) -> PathBuf {
         .join(format!("arena-boot-{kind}.efi"))
 }
 
+/// Cargo features for a kernel build kind.
+///
+/// `bin` is always enabled: the product build is the only caller that builds
+/// the freestanding target, and the binary is opt-in so host `cargo test
+/// --workspace` never tries to link it.
 fn features_for(kind: &str) -> &'static [&'static str] {
     match kind {
-        "normal" => &[],
-        _ => &["test-exit"],
+        "normal" => &["bin"],
+        _ => &["bin", "test-exit"],
     }
 }
 
@@ -260,12 +265,16 @@ pub fn build_loader(repo: &Path, kind: &str, log: &mut BuildLog) -> Result<PathB
         ));
     }
     write_kernel_blob(repo, kkind, &elf)?;
+    // `bin` selects the freestanding binary (opt-in so host workspace builds
+    // never link it).
     let args = [
         "build",
         "--release",
         "--locked",
         "-p",
         "arena-boot",
+        "--features",
+        "bin",
         "--target",
         crate::env::BOOT_TARGET,
     ];

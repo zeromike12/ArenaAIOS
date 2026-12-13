@@ -12,5 +12,17 @@ description = "ArenaOS original UEFI bootloader: embeds, validates, maps and tra
 name = "arena_boot"
 path = "src/lib.rs"
 
+# The freestanding UEFI binary. Same reasoning as the kernel: it defines
+# `efi_main` and owns the panic handler, so it can only link for
+# x86_64-unknown-uefi and is opt-in.
+[[bin]]
+name = "arena-boot"
+path = "src/main.rs"
+required-features = ["bin"]
+
+[features]
+# Opt-in build of the freestanding binary.
+bin = []
+
 [dependencies]
 arena-abi = { path = "../arena-abi" }

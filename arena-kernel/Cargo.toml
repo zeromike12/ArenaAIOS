@@ -6,10 +6,17 @@ license.workspace = true
 publish.workspace = true
 description = "ArenaOS original freestanding kernel: validates the boot handoff, runs guest qualification, idles normally"
 
-# The freestanding kernel binary. Only linkable for x86_64-unknown-none.
+# The freestanding kernel binary.
+#
+# Only linkable for x86_64-unknown-none (it defines `_start` and has no
+# `main`), so it is behind a non-default feature: a plain
+# `cargo build/test --workspace` on the host must not try to link it, while
+# the product build enables `bin` explicitly. Without this, every host
+# `cargo test --workspace` fails with `duplicate symbol: _start`.
 [[bin]]
 name = "arena-kernel"
 path = "src/main.rs"
+required-features = ["bin"]
 
 # Pure logic (SHA-256, variant matrix) shaped as a library so it is
 # host-testable: a binary that defines `_start` cannot be linked on the host.
@@ -21,6 +28,8 @@ path = "src/lib.rs"
 arena-abi = { path = "../arena-abi" }
 
 [features]
+# Opt-in build of the freestanding binary (see the `[[bin]]` comment).
+bin = []
 # Test-only terminator (isa-debug-exit). Qualification, hang and fault
 # images are built with it; the production image (arenaos.img) is built
 # without it, and `xtask` proves the exit port is not referenced there.
