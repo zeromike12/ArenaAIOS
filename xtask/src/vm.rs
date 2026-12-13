@@ -131,7 +131,7 @@ pub fn boot(plan: &BootPlan, art_dir: &Path) -> Result<BootOutcome, String> {
     let vars_copy = art_dir.join("images").join(format!("OVMF_VARS-{base}.fd"));
     sys::copy(&vars, &vars_copy).map_err(|e| format!("copy OVMF vars: {e}"))?;
 
-    sys::ensure_dir(&art_dir.join("serial"))?;
+    sys::ensure_dir(&art_dir.join("serial")).map_err(|e| format!("create serial dir: {e}"))?;
     let serial_path = art_dir.join("serial").join(format!("{base}.log"));
     let debugcon = art_dir.join("serial").join(format!("{base}.debugcon.log"));
     let stderr_path = art_dir.join("serial").join(format!("{base}.qemu.stderr.log"));

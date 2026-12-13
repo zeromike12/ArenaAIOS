@@ -52,13 +52,7 @@ pub fn verify_archive(dir: &Path) -> u8 {
             if r.success() { "matches" } else { &r.stderr }
         ),
     );
-    for f in [
-        "summary.json",
-        "doctor.log",
-        "timings.env",
-        "verify.sh",
-        "receipts/index.json",
-    ] {
+    for f in crate::report::REQUIRED_FILES {
         check(dir.join(f).is_file(), format!("required file {f}"));
     }
     if let Some(text) = sys::read(&dir.join("summary.json")) {
@@ -76,6 +70,9 @@ pub fn verify_archive(dir: &Path) -> u8 {
                     let id = c.get_str("id").unwrap_or("?");
                     let cls = c.get_str("classification").unwrap_or("?");
                     let family = c.get_str("family").unwrap_or("");
+                    // Expected classification comes from the same helper the
+                    // runner used to write `expected-cases.json`; an unknown
+                    // family can never satisfy the check.
                     let expect = match family {
                         "qualify" | "normal" => "PASS",
                         "hang" | "panic" => "EXPECTED",

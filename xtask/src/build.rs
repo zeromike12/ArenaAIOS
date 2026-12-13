@@ -20,9 +20,6 @@ use crate::sys;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-/// Build kinds, in build order.
-pub const KINDS: [&str; 4] = ["normal", "qualify", "hang", "fault"];
-
 /// One measured build step.
 #[derive(Debug, Clone)]
 pub struct Timing {

@@ -150,6 +150,14 @@ impl From<bool> for Json {
         Json::Bool(b)
     }
 }
+impl From<u128> for Json {
+    fn from(v: u128) -> Self {
+        // Durations are far below 2^64 ms; clamp defensively rather than
+        // silently truncating a value a reviewer might trust.
+        Json::Num(v.min(u64::MAX as u128) as i128)
+    }
+}
+
 impl From<u64> for Json {
     fn from(n: u64) -> Self {
         Json::Num(n as f64)

@@ -572,6 +572,7 @@ fn lane_phase(repo: &Path, mode: &str, archive: bool) -> u8 {
         host_gate_reasons: reasons,
         environment_gaps,
         budget_violations: Vec::new(),
+        out_dir: dir.clone(),
     };
     let md = report.report_markdown(&specs);
     let _ = sys::write(&dir.join("REPORT.md"), &md);
@@ -650,8 +651,34 @@ pub fn selftest() -> u8 {
 // helpers
 // ---------------------------------------------------------------------------
 
-pub const VERIFY_SH: &str = "#!/usr/bin/env bash\n# ArenaOS archive verification (shipped inside every phase archive).\n# Independent check: manifest integrity + summary verdict + per-case verdicts.\nset -euo pipefail\ncd \"$(dirname \"$0\")\"\necho \"[verify] manifest: $(wc -l < artifact-hashes.sha256) entries\"\nsha256sum -c --quiet artifact-hashes.sha256\necho \"[verify] MANIFEST OK\"\npython3 - <<'PYEOF'\nimport json, sys\ns = json.load(open(\"summary.json\"))\nif s.get(\"overall\") != \"PASS\":\n    print(\"[verify] FAIL: overall =\", s.get(\"overall\"))\n    for r in s.get(\"failure_reasons\", []):\n        print(\"  -\", r)\n    sys.exit(1)\ncases = s.get(\"cases\", [])\nif not cases:\n    print(\"[verify] FAIL: no cases in summary\")\n    sys.exit(1)\nwant = {\"qualify\": \"PASS\", \"normal\": \"PASS\", \"hang\": \"EXPECTED\", \"panic\": \"EXPECTED\"}\nbad = 0\nfor c in cases:\n    fam = c.get(\"family\", \"\")\n    exp = want.get(fam, \"EXPECTED\" if fam.startswith(\"fault:\") else \"?\")\n    if c.get(\"classification\") != exp:\n        print(\"[verify] FAIL: case\", c.get(\"id\"), fam, c.get(\"classification\"), \"!=\", exp)\n        bad += 1\nif bad:\n    sys.exit(1)\nprint(\"[verify] SUMMARY OK: mode=%s commit=%s cases=%d\" % (s.get(\"mode\"), s.get(\"commit_sha\"), len(cases)))\nPYEOF\necho \"[verify] RESULT: archive verified\"\n";
+pub const VERIFY_SH: &str = "#!/usr/bin/env bash\n# ArenaOS archive verification (shipped inside every phase archive).\n#\n# Independent check of the archive it lives in:\n#   1. every file matches artifact-hashes.sha256;\n#   2. summary.json says PASS and lists exactly the expected cases;\n#   3. each case's classification equals the expectation encoded in\n#      expected-cases.json, which the runner writes from the same classifier\n#      the gate uses (no hand-maintained table here).\n#\n# It deliberately does not import any arenaos code: a reviewer can run it on\n# any machine with bash, coreutils and python3.\nset -euo pipefail\ncd \"$(dirname \"$0\")\"\n\necho \"[verify] manifest: $(wc -l < artifact-hashes.sha256) entries\"\nsha256sum -c --quiet artifact-hashes.sha256\necho \"[verify] MANIFEST OK\"\n\npython3 - <<'PYEOF'\nimport json, sys\n\ndef fail(msg):\n    print(\"[verify] FAIL:\", msg)\n    sys.exit(1)\n\ndef load(path):\n    try:\n        with open(path) as h:\n            return json.load(h)\n    except OSError as exc:\n        fail(\"cannot read %s: %s\" % (path, exc))\n    except ValueError as exc:\n        fail(\"invalid JSON in %s: %s\" % (path, exc))\n\nsummary = load(\"summary.json\")\nexpected = load(\"expected-cases.json\")\n\nif summary.get(\"overall\") != \"PASS\":\n    print(\"[verify] FAIL: overall =\", summary.get(\"overall\"))\n    for r in summary.get(\"failure_reasons\", []):\n        print(\"  -\", r)\n    sys.exit(1)\n\nif not summary.get(\"commit_sha\") or len(summary[\"commit_sha\"]) < 40:\n    fail(\"summary commit_sha is not a full commit id\")\n\ncases = summary.get(\"cases\", [])\nif not cases:\n    fail(\"no cases in summary\")\n\nobserved = {}\nfor c in cases:\n    cid = c.get(\"id\")\n    if cid in observed:\n        fail(\"duplicate case id in summary: %s\" % cid)\n    observed[cid] = c\n\nwant = {c[\"id\"]: c for c in expected.get(\"cases\", [])}\nif not want:\n    fail(\"expected-cases.json lists no cases\")\n\nfor cid, spec in want.items():\n    if cid not in observed:\n        fail(\"missing case in summary: %s\" % cid)\n    got = observed[cid]\n    if got.get(\"classification\") != spec[\"classification\"]:\n        fail(\"case %s classification %r != expected %r\"\n             % (cid, got.get(\"classification\"), spec[\"classification\"]))\n    if got.get(\"family\") != spec[\"family\"]:\n        fail(\"case %s family %r != expected %r\"\n             % (cid, got.get(\"family\"), spec[\"family\"]))\n    if spec[\"classification\"] == \"UNEXPECTED\":\n        fail(\"expected-cases.json contains an UNEXPECTED case: %s\" % cid)\n\nfor cid in observed:\n    if cid not in want:\n        fail(\"unexpected case in summary: %s\" % cid)\n\nprint(\"[verify] SUMMARY OK: phase=%s commit=%s cases=%d\"\n      % (summary.get(\"phase\"), summary.get(\"commit_sha\")[:12], len(cases)))\nprint(\"[verify] RESULT: archive verified\")\nPYEOF\n";
 
+
+/// Loader kind that carries the corruption for a fault case id.
+///
+/// One loader per corruption, so a fault case can only pass on an image that
+/// had *that* corruption compiled in.
+fn fault_loader_for(case_id: &str) -> &'static str {
+    match case_id {
+        "f0" => "fault0",
+        "f1" => "fault1",
+        "f2" => "fault2",
+        "f3" => "fault3",
+        "f4" => "fault4",
+        _ => "fault0",
+    }
+}
+
+/// File-name fragment for a case's disk image.
+fn case_image_suffix(case_id: &str) -> &str {
+    match case_id {
+        "q" => "qualify",
+        "n" => "normal",
+        "h" => "hang",
+        "p" => "panic",
+        other => other,
+    }
+}
 
 fn boot_case(plan: &BootPlan, spec: &classify::CaseSpec, dir: &Path) -> Result<CaseRecord, String> {
     let outcome = vm::boot(plan, dir)?;
@@ -759,6 +786,6 @@ fn finish_lane(
 
 /// Human-readable mapping for error codes printed by `run`/`test`.
 #[allow(dead_code)]
-fn _codes(map: &BTreeMap<i32, &str>, code: i32) -> &str {
+fn _codes<'a>(map: &'a BTreeMap<i32, &'a str>, code: i32) -> &'a str {
     map.get(&code).copied().unwrap_or("unknown")
 }

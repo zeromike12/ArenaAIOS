@@ -25,6 +25,7 @@ use crate::sys;
 use std::path::{Path, PathBuf};
 
 /// Per-case receipt content gathered by the caller.
+#[derive(Clone)]
 pub struct CaseRecord {
     pub spec: CaseSpec,
     pub verdict: Verdict,
@@ -40,6 +41,7 @@ pub struct CaseRecord {
 }
 
 /// One timing sample.
+#[derive(Clone)]
 pub struct TimingSample {
     pub label: String,
     pub ms: u128,
@@ -74,9 +76,32 @@ pub struct RunReport {
     pub out_dir: std::path::PathBuf,
 }
 
+/// Stable family name used in receipts, the summary and `verify.sh`.
+pub fn family_name(family: &CaseFamily) -> String {
+    match family {
+        CaseFamily::Qualify => "qualify".into(),
+        CaseFamily::Normal => "normal".into(),
+        CaseFamily::Hang => "hang".into(),
+        CaseFamily::Panic => "panic".into(),
+        CaseFamily::Fault(reason) => format!("fault:{reason}"),
+    }
+}
+
+/// Classification a passing run must produce for a family.
+///
+/// Positive families must be `PASS`; negative families (hang, panic, fault)
+/// must be `EXPECTED`. A family is never allowed to be expected-`UNEXPECTED`.
+pub fn expected_classification(family: &CaseFamily) -> &'static str {
+    match family {
+        CaseFamily::Qualify | CaseFamily::Normal => "PASS",
+        CaseFamily::Hang | CaseFamily::Panic | CaseFamily::Fault(_) => "EXPECTED",
+    }
+}
+
 /// Required artifact files (exact names) the summary gate demands.
-pub const REQUIRED_FILES: [&str; 6] = [
+pub const REQUIRED_FILES: [&str; 7] = [
     "summary.json",
+    "expected-cases.json",
     "receipts/index.json",
     "artifact-hashes.sha256",
     "doctor.log",
@@ -85,13 +110,9 @@ pub const REQUIRED_FILES: [&str; 6] = [
 ];
 
 fn case_json(rec: &CaseRecord) -> Json {
-    let family = match &rec.spec.family {
-        CaseFamily::Qualify => "qualify".to_string(),
-        CaseFamily::Normal => "normal".to_string(),
-        CaseFamily::Hang => "hang".to_string(),
-        CaseFamily::Panic => "panic".to_string(),
-        CaseFamily::Fault(reason) => format!("fault:{reason}"),
-    };
+    // One name source (`family_name`) for receipts, the summary and the
+    // shipped verifier's expectation table.
+    let family = family_name(&rec.spec.family);
     let mut guest = Vec::new();
     for (name, verdict) in &rec.verdict.guest_cases {
         guest.push(Json::obj().set("id", name.clone()).set("verdict", verdict.clone()));
@@ -220,6 +241,31 @@ impl RunReport {
         sys::write(
             &receipts_dir.join("index.json"),
             &Json::obj().set("cases", Json::Arr(index)).pretty(),
+        )
+        .map_err(|e| e.to_string())?;
+
+        // The expectation table the shipped verifier checks against is
+        // generated from the classifier the gate uses, so the two cannot
+        // drift apart. It is written before the summary so a failed run still
+        // ships the table it was judged against.
+        let mut expected_cases = Vec::new();
+        for spec in expected {
+            expected_cases.push(
+                Json::obj()
+                    .set("id", spec.id.clone())
+                    .set("family", family_name(&spec.family))
+                    .set("classification", expected_classification(&spec.family))
+                    .set("expect_status", spec.expect_status as i64)
+                    .set("expect_marker", spec.expect_marker.clone()),
+            );
+        }
+        sys::write(
+            &out.join("expected-cases.json"),
+            &Json::obj()
+                .set("schema_version", 1u32)
+                .set("phase", self.phase.clone())
+                .set("cases", Json::Arr(expected_cases))
+                .pretty(),
         )
         .map_err(|e| e.to_string())?;
 
