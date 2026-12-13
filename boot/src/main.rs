@@ -21,13 +21,13 @@ const FILE_INFO_GUID: Guid = Guid::new(0x09576e92,0x6d3f,0x11d2,[0x8e,0x39,0x00,
 #[repr(C)] #[derive(Clone,Copy)] struct Guid { a:u32,b:u16,c:u16,d:[u8;8] }
 impl Guid { const fn new(a:u32,b:u16,c:u16,d:[u8;8])->Self{Self{a,b,c,d}} }
 #[repr(C)] struct TableHeader { signature:u64, revision:u32, header_size:u32, crc32:u32, reserved:u32 }
-#[repr(C)] struct SystemTable {
+#[repr(C)] pub struct SystemTable {
     hdr:TableHeader, firmware_vendor:*mut u16, firmware_revision:u32,
     console_in_handle:Handle, con_in:*mut c_void, console_out_handle:Handle, con_out:*mut c_void,
     stderr_handle:Handle, std_err:*mut c_void, runtime_services:*mut c_void,
     boot_services:*mut BootServices, table_entries:usize, configuration_table:*mut c_void,
 }
-type Handle=*mut c_void; type Status=usize;
+pub type Handle=*mut c_void; pub type Status=usize;
 #[repr(C)] struct BootServices {
     hdr:TableHeader,
     raise_tpl:usize, restore_tpl:usize,
@@ -111,7 +111,7 @@ unsafe fn load_kernel(image:Handle,bs:*mut BootServices)->u64 {
     let mut root=ptr::null_mut(); if ((*(fsraw as *mut SimpleFs)).open_volume)(fsraw as *mut SimpleFs,&mut root)!=0 || root.is_null(){fail("BOOT FAIL volume open\n")}
     let mut file=ptr::null_mut();
     if ((*root).open)(root,&mut file,ELF_PATH.as_ptr(),1,0)!=0 || file.is_null(){fail("BOOT FAIL kernel.elf missing\n")}
-    let mut info_len=0usize; let mut dummy=ptr::null_mut();
+    let mut info_len=0usize; let dummy=ptr::null_mut();
     let _=(((*file).get_info)(file,&FILE_INFO_GUID,&mut info_len,dummy));
     if info_len<core::mem::size_of::<FileInfo>() || info_len>4096 {fail("BOOT FAIL invalid ELF file info\n")}
     let mut infobuf=ptr::null_mut(); if ((*bs).allocate_pool)(EFI_LOADER_DATA,info_len,&mut infobuf)!=0 || infobuf.is_null(){fail("BOOT FAIL file-info allocation\n")}
@@ -160,17 +160,17 @@ unsafe fn capture_gop(bs:*mut BootServices,info:&mut BootInfo) {
     say("ARENA-BOOT GOP captured\n");
 }
 unsafe fn exit_with_retry(bs:*mut BootServices,image:Handle,buffer:u64)->(usize,usize,u32) {
-    let mut size=MEMORY_MAP_CAPACITY; let mut key=0usize;let mut ds=0usize;let mut dv=0u32;let mut retried=false;
-    for attempt in 0..8 {
-        size=MEMORY_MAP_CAPACITY;
+    let mut key=0usize;let mut ds=0usize;let mut dv=0u32;let mut retried=false;
+    for _attempt in 0..8 {
+        let mut size=MEMORY_MAP_CAPACITY;
         let status=((*bs).get_memory_map)(&mut size,buffer as *mut c_void,&mut key,&mut ds,&mut dv);
         if status!=0 || ds<40 || size==0 || size>MEMORY_MAP_CAPACITY {fail("BOOT FAIL GetMemoryMap\n")}
         #[cfg(feature="test-stale-map")]
-        if attempt==0 { say("ARENA-BOOT TEST_STALE_MAP invalidate-key\n"); let _=alloc_pages(bs,ALLOCATE_ANY_PAGES,1,0); }
+        if _attempt==0 { say("ARENA-BOOT TEST_STALE_MAP invalidate-key\n"); let _=alloc_pages(bs,ALLOCATE_ANY_PAGES,1,0); }
         let exit_status=((*bs).exit_boot_services)(image,key);
         if exit_status==0 {
             #[cfg(feature="test-stale-map")]
-            if attempt==0 {say("ARENA-BOOT EBS_STALE_RETRY_FAIL unexpected-first-key-success\n");halt()}
+            if _attempt==0 {say("ARENA-BOOT EBS_STALE_RETRY_FAIL unexpected-first-key-success\n");halt()}
             if retried {say("ARENA-BOOT EBS_STALE_RETRY_PASS\n")}
             return(size,ds,dv)
         }

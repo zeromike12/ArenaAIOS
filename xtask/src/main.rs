@@ -38,7 +38,9 @@ fn build_loader(feature:&str,label:&str)->Result<(),String>{
  if !feature.is_empty(){args.push("--features");args.push(&feature)}
  cargo(&args)?;
  fs::create_dir_all("out/bin").map_err(|e|e.to_string())?;
- fs::copy("target/x86_64-unknown-uefi/release/arena_boot.efi",format!("out/bin/boot-{label}.efi")).map_err(|e|e.to_string())?;
+ let candidates=["target/x86_64-unknown-uefi/release/arena-boot.efi","target/x86_64-unknown-uefi/release/arena_boot.efi"];
+ let source=candidates.iter().find(|p|Path::new(p).is_file()).ok_or_else(||"UEFI linker output arena-boot.efi not found".to_string())?;
+ fs::copy(source,format!("out/bin/boot-{label}.efi")).map_err(|e|e.to_string())?;
  Ok(())
 }
 fn build_image(label:&str)->Result<(),String>{
