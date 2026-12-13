@@ -221,15 +221,18 @@ PY
 log "case=$CASE expect=$EXPECT classification=$CLASS qemu_exit=$RC duration_ms=$DUR_MS serial=$SERIAL receipt=$RECEIPT"
 # In CI, surface the verdict as an annotation (annotations remain readable via
 # api.github.com even when log/artifact hosts are unreachable from the sandbox).
+# Include artifact hashes so identity evidence is inspectable without downloads.
 if [ -n "${GITHUB_ACTIONS:-}" ]; then
+  SERIAL_SHA="$(sha256sum "$SERIAL" 2>/dev/null | cut -d' ' -f1 || true)"
+  HASHES="commit=$REPO_SHA efi_sha256=$EFI_SHA image_sha256=$IMG_SHA serial_sha256=${SERIAL_SHA:-missing} firmware_sha256=$FW_SHA"
   if [ "$CLASS" != "$EXPECT" ]; then
-    echo "::error::run-case $CASE: expect=$EXPECT got=$CLASS qemu_exit=$RC duration_ms=$DUR_MS"
+    echo "::error::run-case $CASE: expect=$EXPECT got=$CLASS qemu_exit=$RC duration_ms=$DUR_MS $HASHES"
     SER_ESC=$(head -c 1200 "$SERIAL" 2>/dev/null | tr '\n\r' '||' | sed 's/%/%25/g')
     QERR_ESC=$(tail -c 1600 "$QERR" 2>/dev/null | tr '\n\r' '||' | sed 's/%/%25/g')
     DBG_ESC=$(tail -c 1600 "$DBG" 2>/dev/null | tr '\n\r' '||' | sed 's/%/%25/g')
     echo "::error::run-case $CASE evidence: serial[${SER_ESC}] qemu_stderr[${QERR_ESC}] debugcon[${DBG_ESC}]"
   else
-    echo "::notice::run-case $CASE: classification=$CLASS qemu_exit=$RC duration_ms=$DUR_MS"
+    echo "::notice::run-case $CASE: classification=$CLASS qemu_exit=$RC duration_ms=$DUR_MS $HASHES"
   fi
 fi
 if [ "$CLASS" != "$EXPECT" ]; then

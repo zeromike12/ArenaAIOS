@@ -257,8 +257,11 @@ def main() -> int:
             print(f"::error::{enc(msg)}")
         else:
             print(
-                f"::notice::P00-E overall=PASS "
-                f"timings_ms=" + ",".join(f"{k}={v}" for k, v in summary["timings"].items() if v is not None)
+                f"::notice::P00-E overall=PASS commit={env_sha} "
+                f"cache={summary['cache_state']} doctor={doc} "
+                f"artifacts_hashed={len(hashes)} "
+                "timings_ms="
+                + ",".join(f"{k}={v}" for k, v in summary["timings"].items() if v is not None)
             )
 
     print(md)
