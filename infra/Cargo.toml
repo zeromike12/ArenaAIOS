@@ -1,0 +1,20 @@
+# P00-E infrastructure fixture workspace.
+#
+# These crates prove that the pinned toolchain, the x86_64-unknown-none /
+# x86_64-unknown-uefi targets, and the QEMU/OVMF runner all work.
+# They are CI FIXTURES and are NOT the ArenaOS kernel or any product code.
+
+[workspace]
+resolver = "2"
+members = [
+    "fixtures/freestanding",
+    "fixtures/uefi-app",
+]
+
+# Abort-on-panic for all fixture builds: no unwinding in freestanding/UEFI
+# contexts, and no eh_personality lang item requirements in no_std.
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"

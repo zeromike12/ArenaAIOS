@@ -1,0 +1,8 @@
+[package]
+name = "fixture-uefi-app"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "P00-E infrastructure fixture: minimal UEFI executables for QEMU/OVMF (NOT the ArenaOS kernel)"
+
+[dependencies]

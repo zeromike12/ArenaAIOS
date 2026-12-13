@@ -1,0 +1,223 @@
+# P00-E quick check — routine development feedback (NOT the full gate).
+#
+# Fast subset of the qualification: provisioning, doctor, locked builds,
+# verdict-classifier regression tests, and the success + intentional-failure
+# guest cases. It deliberately omits the intentional 30-second hang case so
+# ordinary branch iteration is not delayed by it.
+#
+# The full gate remains .github/workflows/qualification.yml (workflow_dispatch,
+# push to main, pull_request to main) — it runs the hang case and everything
+# here. Do not weaken the full gate in favor of this workflow.
+#
+# Same security posture as the qualification: contents: read, no secrets,
+# SHA-pinned official actions.
+
+name: P00-E quick check
+
+on:
+  push:
+    branches:
+      - main
+      - 'arena/**'
+    paths-ignore:
+      - 'docs/**'
+      - 'agents/**'
+      - '**.md'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: p00e-quick-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  quick:
+    name: quick (no hang case)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Prepare clean evidence directory
+        run: |
+          rm -rf out
+          mkdir -p out/qualification
+
+      - name: Cache Rust toolchain (rustup + cargo home)
+        id: cache_rust
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.rustup
+            ~/.cargo
+          key: ${{ runner.os }}-rust-${{ hashFiles('rust-toolchain.toml') }}
+
+      - name: Bootstrap (run 1)
+        id: bootstrap_1
+        timeout-minutes: 10
+        run: |
+          set +e
+          START=$(date +%s%N)
+          ./tools/bootstrap.sh
+          RC=$?
+          set -e
+          END=$(date +%s%N)
+          MS=$(( (END - START) / 1000000 ))
+          {
+            echo "bootstrap_1_ms=${MS}"
+            echo "bootstrap_1_rc=${RC}"
+            echo "cache_hit=${{ steps.cache_rust.outputs.cache-hit }}"
+          } >> out/qualification/timings.env
+          echo "::notice::quick bootstrap run 1: ${MS} ms (cache_hit=${{ steps.cache_rust.outputs.cache-hit }})"
+          exit "$RC"
+
+      - name: Bootstrap (run 2 — warm re-provision)
+        id: bootstrap_2
+        timeout-minutes: 10
+        run: |
+          set +e
+          START=$(date +%s%N)
+          ./tools/bootstrap.sh
+          RC=$?
+          set -e
+          END=$(date +%s%N)
+          MS=$(( (END - START) / 1000000 ))
+          {
+            echo "bootstrap_2_ms=${MS}"
+            echo "bootstrap_2_rc=${RC}"
+          } >> out/qualification/timings.env
+          echo "::notice::quick bootstrap run 2 (warm): ${MS} ms"
+          exit "$RC"
+
+      - name: Environment doctor
+        run: |
+          set +e
+          START=$(date +%s%N)
+          ./tools/doctor.sh | tee out/qualification/doctor.log
+          RC=${PIPESTATUS[0]}
+          set -e
+          END=$(date +%s%N)
+          MS=$(( (END - START) / 1000000 ))
+          {
+            echo "doctor_ms=${MS}"
+            echo "doctor_rc=${RC}"
+          } >> out/qualification/timings.env
+          if [ "$RC" -ne 0 ]; then
+            MSG=$(python3 -c 'import sys; print(sys.stdin.read().strip().replace("%","%25").replace("\n","%0A"))' < out/qualification/doctor.log)
+            echo "::error::Environment doctor failed (rc=$RC):%0A${MSG}"
+          fi
+          exit "$RC"
+
+      - name: Verdict classifier regression tests
+        run: ./infra/test-classify.sh | tee out/qualification/test-classify.log
+
+      - name: Compile freestanding fixture (cold, locked)
+        run: |
+          ./tools/timed.sh compile_freestanding_cold out/qualification/timings.env -- \
+            cargo build --locked --release -p fixture-freestanding \
+              --target x86_64-unknown-none \
+              --manifest-path infra/Cargo.toml
+
+      - name: Verify freestanding ELF
+        run: |
+          ELF=infra/target/x86_64-unknown-none/release/fixture-freestanding
+          test -f "$ELF"
+          readelf -h "$ELF" | tee out/qualification/freestanding.readelf.txt
+          readelf -h "$ELF" | grep -q 'Class:.*ELF64'
+          readelf -h "$ELF" | grep -q 'Machine:.*Advanced Micro Devices X86-64'
+          readelf -sW "$ELF" | grep -q -w '_start'
+
+      - name: Compile freestanding fixture (warm incremental, locked)
+        run: |
+          ./tools/timed.sh compile_freestanding_warm out/qualification/timings.env -- \
+            cargo build --locked --release -p fixture-freestanding \
+              --target x86_64-unknown-none \
+              --manifest-path infra/Cargo.toml
+
+      - name: Compile UEFI fixture (cold, locked)
+        run: |
+          ./tools/timed.sh compile_uefi_cold out/qualification/timings.env -- \
+            cargo build --locked --release -p fixture-uefi-app \
+              --target x86_64-unknown-uefi \
+              --manifest-path infra/Cargo.toml
+
+      - name: Verify UEFI executables
+        run: |
+          for b in success fail hang; do
+            EFI="infra/target/x86_64-unknown-uefi/release/${b}.efi"
+            test -f "$EFI"
+            file "$EFI" | tee "out/qualification/uefi.${b}.file.txt"
+            file "$EFI" | grep -q 'PE32'
+            objdump -f "$EFI" | tee "out/qualification/uefi.${b}.objdump.txt"
+            objdump -f "$EFI" | grep -q 'pei-x86-64'
+          done
+          cp infra/Cargo.lock out/qualification/Cargo.lock.after-build
+
+      - name: Compile UEFI fixture (warm incremental, locked)
+        run: |
+          ./tools/timed.sh compile_uefi_warm out/qualification/timings.env -- \
+            cargo build --locked --release -p fixture-uefi-app \
+              --target x86_64-unknown-uefi \
+              --manifest-path infra/Cargo.toml
+
+      - name: Lockfile stability check
+        run: |
+          if git diff --quiet -- infra/Cargo.lock; then
+            echo "lock_drift=false" | tee -a out/qualification/timings.env
+          else
+            echo "::error::cargo rewrote infra/Cargo.lock — check fails"
+            git diff -- infra/Cargo.lock | head -c 4000
+            echo "lock_drift=true" | tee -a out/qualification/timings.env
+            exit 1
+          fi
+
+      - name: Stage binaries and verifier into artifact
+        run: |
+          mkdir -p out/qualification/bin
+          cp infra/target/x86_64-unknown-none/release/fixture-freestanding \
+             out/qualification/bin/fixture-freestanding
+          for b in success fail hang; do
+            cp "infra/target/x86_64-unknown-uefi/release/${b}.efi" \
+               "out/qualification/bin/${b}.efi"
+          done
+          cp tools/verify-artifact.sh out/qualification/verify-artifact.sh
+          chmod +x out/qualification/verify-artifact.sh
+
+      - name: "Guest case: success (expect PASS)"
+        run: |
+          ./tools/timed.sh guest_success out/qualification/timings.env -- \
+            ./infra/run-case.sh success \
+              infra/target/x86_64-unknown-uefi/release/success.efi \
+              out/qualification PASS 90
+
+      - name: "Guest case: intentional failure (expect FAILED)"
+        run: |
+          ./tools/timed.sh guest_fail out/qualification/timings.env -- \
+            ./infra/run-case.sh fail \
+              infra/target/x86_64-unknown-uefi/release/fail.efi \
+              out/qualification FAILED 90
+
+      - name: Assemble summary (fail-closed gate)
+        if: always()
+        run: python3 tools/summarize.py --mode quick
+
+      - name: Verify shipped artifact (manifest + summary)
+        run: ./out/qualification/verify-artifact.sh out/qualification quick
+
+      - name: Upload quick-check artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: p00e-quick-a${{ github.run_attempt }}
+          path: out/qualification/
+          if-no-files-found: warn
+          retention-days: 14

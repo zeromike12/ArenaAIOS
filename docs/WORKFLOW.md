@@ -11,7 +11,10 @@ Workflow: M approves phase brief -> C records base SHA and tests -> engineer rea
 ```
 AGENTS.md
 README.md
+.github/workflows/  # qualification CI (P00-E)
 Cargo.toml / Cargo.lock / rust-toolchain.toml
+tools/              # bootstrap / doctor / timing / summary helpers
+infra/              # P00-E CI fixtures + VM case runner (NOT kernel code)
 boot/              # loader
 kernel/            # original privileged code
 crates/            # production shared logic, ABI types as needed
@@ -30,6 +33,10 @@ Keep actual layout small. Do not create dozens of empty crates or placeholder sy
 ## Phase acceptance record
 
 State includes accepted SHA, current candidate SHA and status; record tested commit separately if evidence-only docs follow. Review final tree and candidate; if source changes, rerun. Record required tests, exact receipts, differences from prior state, outstanding issues and M decision. Candidate that passes tests is not automatically accepted. If failed, mark `NEEDS_FIX` or `BLOCKED`, specify minimal repair. If a regression appears after acceptance, halt new phase and fix/revert through an authorized commit; record why. Never overwrite accepted history. Direct main commits are allowed only with M-approved policy and one owner; if remote push is not authorized, deliver local candidate. Protected main may require one short-lived PR, only by explicit approval, no parallel feature forks.
+
+## Engineering environment (P00-E)
+
+An agent does not require a locally installed compiler or emulator if it has access to an approved remote environment capable of producing genuine build and guest execution evidence. Environment diagnosis must be bounded: use `tools/bootstrap.sh` and `tools/doctor.sh` and the qualification workflow instead of repeatedly searching for alternative toolchain sources. Infrastructure files: `.github/workflows/qualification.yml`, `rust-toolchain.toml`, `tools/`, `infra/` (CI fixtures, not kernel code) and `docs/BUILD-ENVIRONMENT.md`. The platform candidate branch (`arena/...`) serves as the temporary review branch for CI runs; **`main` is the authoritative accepted development history**, and the qualification workflow is portable across future `arena/**` engineering branches (triggers: `workflow_dispatch`, push to `main`, same-repo pull requests targeting `main` — no per-branch workflow edits; `.github/workflows/quick.yml` gives routine branch pushes a fast path without the 30 s hang case, while the full gate stays mandatory for accepted evidence). Do not create long-lived infrastructure branches, force-push, or merge into `main` without approval. All original testing integrity and acceptance requirements remain in effect for remote evidence.
 
 ## Definition of done
 

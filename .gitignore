@@ -1,0 +1,17 @@
+# Generated outputs (build logs, receipts, serial logs, disk images)
+/out/
+
+# Cargo build artifacts (infrastructure fixtures today; P00 workspace later)
+/target/
+/infra/target/
+
+# Local firmware scratch copies (OVMF_VARS working copies etc.)
+*.fd
+
+# Editor / OS noise
+*.swp
+.DS_Store
+
+# Python bytecode (tools/*.py helpers)
+__pycache__/
+*.pyc

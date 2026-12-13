@@ -17,6 +17,10 @@ One runner, ideally `cargo xtask` or a single documented equivalent approved by 
 
 These are engineering targets, not measured results or promises; cold setup/build timings separate. A slow environment must report actual latency and explicit budget violations; do not silently exclude cases or treat timeout as pass. A larger campaign can use independently timed shards; report aggregate wall time as well as per shard. Stress/fuzz campaigns have their own declared budgets and are not run after each edit. Acceptance gates still require relevant qualification evidence. If a host cannot meet the target, report and propose a faster runner or specific fix.
 
+## Approved engineering environment (P00-E)
+
+An agent does not require a locally installed compiler or emulator if it has access to an approved remote environment capable of producing genuine build and guest execution evidence. Environment diagnosis must be bounded: use the established infrastructure (`tools/bootstrap.sh`, `tools/doctor.sh`, `.github/workflows/qualification.yml`; see `docs/BUILD-ENVIRONMENT.md`) rather than repeatedly searching for alternative toolchain sources. The qualification workflow provisions pinned Rust (`rust-toolchain.toml`), the `x86_64-unknown-none` and `x86_64-unknown-uefi` targets, QEMU/OVMF (TCG explicitly selected) and disk-image utilities on Ubuntu 24.04, and runs the same repository commands a local agent would run. All original testing integrity and acceptance requirements remain in effect for remote evidence: raw logs, receipts, artifact hashes, negative cases, timeouts and measured timings are mandatory exactly as for local runs, and a written workflow without an executed run is not evidence. Fixtures under `infra/` are CI fixtures, not the kernel.
+
 ## Strategy
 
 - Host tests for pure algorithms (allocator metadata, ELF parser, protocol codec, scheduler model, bounds/rights logic). Use same production logic via small modules, not substitute implementations. Property/fuzz tests for parsers/metadata. Hardware/privilege facts require guest or physical tests.

@@ -1,0 +1,276 @@
+# P00-E full infrastructure regression qualification (the gate).
+#
+# Purpose: prove — on an approved remote runner (Ubuntu 24.04) — that a fresh
+# checkout can provision pinned Rust + QEMU/OVMF (TCG), compile minimal
+# freestanding and UEFI fixtures with locked builds, boot them under OVMF with
+# machine-verifiable pass/fail/timeout outcomes, prove incorrect/missing guest
+# evidence is rejected, and upload a fully hash-manifested evidence archive.
+#
+# Trigger policy (portable — no per-branch edits needed):
+#   - workflow_dispatch: manual qualification of any branch;
+#   - push to main: authoritative accepted history re-qualification;
+#   - pull_request targeting main: gate before integration (same-repo heads
+#     only — untrusted fork contributions never execute this workflow's jobs).
+# Routine branch iteration uses .github/workflows/quick.yml (no 30 s hang).
+#
+# The fixtures under infra/ are CI fixtures, NOT the ArenaOS kernel.
+#
+# Security posture:
+#   - permissions: contents: read (least privilege); no secrets used.
+#   - actions pinned to full commit SHAs (version noted in comments).
+#   - official sources only: rustup (sh.rustup.rs), Ubuntu apt (qemu, ovmf).
+
+name: P00-E qualification
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'docs/**'
+      - 'agents/**'
+      - '**.md'
+  pull_request:
+    branches:
+      - main
+    paths-ignore:
+      - 'docs/**'
+      - 'agents/**'
+      - '**.md'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: p00e-qualification-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  qualify:
+    name: provision, fixtures, guest cases
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # Never run workflow jobs for untrusted fork pull requests.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Fail closed on stale output: the evidence directory is always rebuilt
+      # from scratch in this job; nothing from earlier runs can satisfy it.
+      - name: Prepare clean evidence directory
+        run: |
+          rm -rf out
+          mkdir -p out/qualification
+
+      - name: Cache Rust toolchain (rustup + cargo home)
+        id: cache_rust
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.rustup
+            ~/.cargo
+          key: ${{ runner.os }}-rust-${{ hashFiles('rust-toolchain.toml') }}
+
+      # Run 1 on a fresh VM without cache = cold provisioning measurement;
+      # on a cache hit it measures cached provisioning (cache_hit recorded).
+      - name: Bootstrap (run 1)
+        id: bootstrap_1
+        timeout-minutes: 10
+        run: |
+          set +e
+          START=$(date +%s%N)
+          ./tools/bootstrap.sh
+          RC=$?
+          set -e
+          END=$(date +%s%N)
+          MS=$(( (END - START) / 1000000 ))
+          {
+            echo "bootstrap_1_ms=${MS}"
+            echo "bootstrap_1_rc=${RC}"
+            echo "cache_hit=${{ steps.cache_rust.outputs.cache-hit }}"
+          } >> out/qualification/timings.env
+          echo "::notice::bootstrap run 1: ${MS} ms (cache_hit=${{ steps.cache_rust.outputs.cache-hit }})"
+          exit "$RC"
+
+      # Run 2 = idempotent warm re-provision on the same VM (no downloads).
+      - name: Bootstrap (run 2 — warm re-provision)
+        id: bootstrap_2
+        timeout-minutes: 10
+        run: |
+          set +e
+          START=$(date +%s%N)
+          ./tools/bootstrap.sh
+          RC=$?
+          set -e
+          END=$(date +%s%N)
+          MS=$(( (END - START) / 1000000 ))
+          {
+            echo "bootstrap_2_ms=${MS}"
+            echo "bootstrap_2_rc=${RC}"
+          } >> out/qualification/timings.env
+          echo "::notice::bootstrap run 2 (warm): ${MS} ms"
+          exit "$RC"
+
+      - name: Environment doctor
+        run: |
+          set +e
+          START=$(date +%s%N)
+          ./tools/doctor.sh | tee out/qualification/doctor.log
+          RC=${PIPESTATUS[0]}
+          set -e
+          END=$(date +%s%N)
+          MS=$(( (END - START) / 1000000 ))
+          {
+            echo "doctor_ms=${MS}"
+            echo "doctor_rc=${RC}"
+          } >> out/qualification/timings.env
+          # Route the full report through an annotation: sandbox egress blocks
+          # log/artifact download hosts, while annotations stay readable via
+          # api.github.com and the run page.
+          if [ "$RC" -ne 0 ]; then
+            MSG=$(python3 -c 'import sys; print(sys.stdin.read().strip().replace("%","%25").replace("\n","%0A"))' < out/qualification/doctor.log)
+            echo "::error::Environment doctor failed (rc=$RC):%0A${MSG}"
+          else
+            RES=$(grep '^doctor_result=' out/qualification/doctor.log || true)
+            echo "::notice::doctor ${RES}"
+          fi
+          exit "$RC"
+
+      # Verdict-logic regression tests (bounded, host-only, <1s): prove that
+      # missing/incorrect/mismatched guest evidence and non-timeout kills are
+      # rejected before any real guest runs.
+      - name: Verdict classifier regression tests
+        run: ./infra/test-classify.sh | tee out/qualification/test-classify.log
+
+      - name: Compile freestanding fixture (cold, locked)
+        run: |
+          ./tools/timed.sh compile_freestanding_cold out/qualification/timings.env -- \
+            cargo build --locked --release -p fixture-freestanding \
+              --target x86_64-unknown-none \
+              --manifest-path infra/Cargo.toml
+
+      - name: Verify freestanding ELF
+        run: |
+          ELF=infra/target/x86_64-unknown-none/release/fixture-freestanding
+          test -f "$ELF"
+          readelf -h "$ELF" | tee out/qualification/freestanding.readelf.txt
+          readelf -h "$ELF" | grep -q 'Class:.*ELF64'
+          readelf -h "$ELF" | grep -q 'Machine:.*Advanced Micro Devices X86-64'
+          readelf -sW "$ELF" | grep -q -w '_start'
+          echo "verified: $ELF (ELF64, x86-64, symbol _start present)"
+
+      - name: Compile freestanding fixture (warm incremental, locked)
+        run: |
+          ./tools/timed.sh compile_freestanding_warm out/qualification/timings.env -- \
+            cargo build --locked --release -p fixture-freestanding \
+              --target x86_64-unknown-none \
+              --manifest-path infra/Cargo.toml
+
+      - name: Compile UEFI fixture (cold, locked)
+        run: |
+          ./tools/timed.sh compile_uefi_cold out/qualification/timings.env -- \
+            cargo build --locked --release -p fixture-uefi-app \
+              --target x86_64-unknown-uefi \
+              --manifest-path infra/Cargo.toml
+
+      - name: Verify UEFI executables
+        run: |
+          for b in success fail hang; do
+            EFI="infra/target/x86_64-unknown-uefi/release/${b}.efi"
+            test -f "$EFI"
+            file "$EFI" | tee "out/qualification/uefi.${b}.file.txt"
+            file "$EFI" | grep -q 'PE32'
+            objdump -f "$EFI" | tee "out/qualification/uefi.${b}.objdump.txt"
+            objdump -f "$EFI" | grep -q 'pei-x86-64'
+            echo "verified: $EFI (PE32+ / pei-x86-64)"
+          done
+          cp infra/Cargo.lock out/qualification/Cargo.lock.after-build
+
+      - name: Compile UEFI fixture (warm incremental, locked)
+        run: |
+          ./tools/timed.sh compile_uefi_warm out/qualification/timings.env -- \
+            cargo build --locked --release -p fixture-uefi-app \
+              --target x86_64-unknown-uefi \
+              --manifest-path infra/Cargo.toml
+
+      # Unexpected lockfile drift is a qualification failure (fail closed).
+      - name: Lockfile stability check
+        run: |
+          if git diff --quiet -- infra/Cargo.lock; then
+            echo "lock_drift=false" | tee -a out/qualification/timings.env
+          else
+            echo "::error::cargo rewrote infra/Cargo.lock — qualification fails"
+            git diff -- infra/Cargo.lock | head -c 4000
+            echo "lock_drift=true" | tee -a out/qualification/timings.env
+            exit 1
+          fi
+
+      # Ship the hashed binaries inside the artifact itself so the manifest
+      # resolves from the extracted artifact directory.
+      - name: Stage binaries and verifier into artifact
+        run: |
+          mkdir -p out/qualification/bin
+          cp infra/target/x86_64-unknown-none/release/fixture-freestanding \
+             out/qualification/bin/fixture-freestanding
+          for b in success fail hang; do
+            cp "infra/target/x86_64-unknown-uefi/release/${b}.efi" \
+               "out/qualification/bin/${b}.efi"
+          done
+          cp tools/verify-artifact.sh out/qualification/verify-artifact.sh
+          chmod +x out/qualification/verify-artifact.sh
+          ls -l out/qualification/bin
+
+      # Machine-verifiable success: QEMU exit 33 + exact serial marker, decided
+      # by infra/classify.sh and asserted by infra/run-case.sh.
+      - name: "Guest case: success (expect PASS)"
+        run: |
+          ./tools/timed.sh guest_success out/qualification/timings.env -- \
+            ./infra/run-case.sh success \
+              infra/target/x86_64-unknown-uefi/release/success.efi \
+              out/qualification PASS 90
+
+      # Intentionally failing guest: must be detected as FAILED, never pass.
+      - name: "Guest case: intentional failure (expect FAILED)"
+        run: |
+          ./tools/timed.sh guest_fail out/qualification/timings.env -- \
+            ./infra/run-case.sh fail \
+              infra/target/x86_64-unknown-uefi/release/fail.efi \
+              out/qualification FAILED 90
+
+      # Hanging guest: bounded timeout must classify TIMEOUT (non-pass) and
+      # must include the guest's hang marker (firmware-only timeout fails).
+      - name: "Guest case: hang (expect TIMEOUT)"
+        run: |
+          ./tools/timed.sh guest_hang out/qualification/timings.env -- \
+            ./infra/run-case.sh hang \
+              infra/target/x86_64-unknown-uefi/release/hang.efi \
+              out/qualification TIMEOUT 30
+
+      # Fail-closed gate: exits non-zero on incomplete/inconsistent/stale
+      # evidence, so the job fails even if earlier steps passed.
+      - name: Assemble summary (fail-closed gate)
+        if: always()
+        run: python3 tools/summarize.py --mode full
+
+      # Independent verification of the exact bytes being uploaded, using the
+      # verifier shipped inside the artifact (manifest paths resolve from
+      # out/qualification/ itself).
+      - name: Verify shipped artifact (manifest + summary)
+        run: ./out/qualification/verify-artifact.sh out/qualification full
+
+      - name: Upload qualification artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: p00e-qualification-a${{ github.run_attempt }}
+          path: out/qualification/
+          if-no-files-found: warn
+          retention-days: 30
