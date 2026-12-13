@@ -10,12 +10,33 @@
 //! Every rejection maps to a stable reason token used in serial evidence
 //! (`ARENAOS-KERNEL-REJECT reason=<token>`), so qualification asserts the
 //! *specific* failure, not merely "something failed".
+//!
+//! # Unsafe invariants
+//!
+//! This module is the only place in `arena-abi` allowed to use `unsafe`,
+//! because the memory map and segment arrays are addressed by **physical
+//! address**, not by Rust references. Every unsafe block in this file relies
+//! on exactly one invariant, established by the checks that precede it:
+//!
+//! 1. `memory_map.entries .. entries + count * descriptor_size` lies inside
+//!    the validated arena bounds (`arena_start ..= arena_end`), is readable in
+//!    the kernel's current (identity) address space, and `descriptor_size` is
+//!    at least `size_of::<MemoryDescriptor>()` and at most
+//!    [`crate::elf::MAX_DESCRIPTOR_STRIDE`].
+//! 2. `kernel.segments .. + LOADER_MAX_SEGMENTS * size_of::<SegmentRecord>()`
+//!    lies inside the same arena bounds and is readable.
+//! 3. Both arrays were written by the loader before the jump and are never
+//!    mutated by the kernel during validation.
+//!
+//! Nothing in this module may be called with an unvalidated [`BootInfo`]; the
+//! checks that establish (1) and (2) are the first thing [`validate_in_region`]
+//! does with the map and segment fields.
 
-use crate::elf;
+use crate::elf::{self, MAX_DESCRIPTOR_STRIDE};
 use crate::handoff::{
     BootInfo, MemoryDescriptor, MemoryMapInfo, SegmentRecord, ABI_VERSION, BOOT_INFO_MAGIC,
-    BOOT_INFO_SIZE, FLAG_BOOT_VARIANT_VALID, MAX_DESCRIPTOR_STRIDE, MAX_MAPPED_PAGES,
-    MAX_MEMORY_MAP_ENTRIES, MIN_ACCEPTED_VERSION, SHA256_SIZE,
+    BOOT_INFO_SIZE, FLAG_BOOT_VARIANT_VALID, MAX_MAPPED_PAGES, MAX_MEMORY_MAP_ENTRIES,
+    MIN_ACCEPTED_VERSION, SHA256_SIZE,
 };
 
 /// All flags defined by ABI version 1.
@@ -268,7 +289,7 @@ pub fn validate_in_region(
         || mm.entries == 0
         || mm.entries % 8 != 0
         || mm.descriptor_size < core::mem::size_of::<MemoryDescriptor>() as u64
-        || mm.descriptor_size > MAX_DESCRIPTOR_STRIDE
+        || mm.descriptor_size > MAX_DESCRIPTOR_STRIDE as u64
         || mm.descriptor_size % 8 != 0
     {
         return Err(HandoffError::BadMemoryMap);

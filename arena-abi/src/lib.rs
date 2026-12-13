@@ -27,13 +27,26 @@
 //!   accepted ABI range. A loader and kernel that disagree must fail closed.
 
 #![no_std]
-#![forbid(unsafe_code)]
+// Every module is safe code except `validate`, which must read handoff-owned
+// descriptors and segment records through raw pointers (they are physical
+// addresses in identity-mapped memory, not Rust references). That single
+// module declaration is exempted below and every unsafe block in it states its
+// precondition; the rest of the crate forbids `unsafe` outright.
+#![deny(unsafe_code)]
+#![deny(unsafe_op_in_unsafe_fn)]
 #![deny(missing_docs)]
 
 pub mod elf;
 pub mod handoff;
 pub mod marker;
 pub mod ports;
+
+// `validate` is the only module permitted to use `unsafe` (raw reads of the
+// handoff's descriptor arrays, which are physical addresses). The attribute is
+// applied to that one module declaration, so a new `unsafe` block anywhere
+// else in the crate fails to compile. `forbid` would override the `allow`, so
+// the crate denies `unsafe_code` and exempts this module explicitly.
+#[allow(unsafe_code)]
 pub mod validate;
 
 /// Variant identifier used in serial evidence: the normal (non-test) product.
