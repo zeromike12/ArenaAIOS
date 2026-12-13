@@ -357,8 +357,15 @@ pub fn validate_in_region(
     }
 
     // ---- ACPI ------------------------------------------------------------
+    //
+    // The only ABI invariant is that the presence flag and the pointer agree.
+    // *Alignment* is deliberately not checked: the ACPI specification requires
+    // a 16-byte-aligned RSDP only for the legacy search window
+    // (EBDA/0xE0000..0xFFFFF). An RSDP found through the UEFI configuration
+    // table may be anywhere — OVMF reports 0xFB7E014 — and rejecting it would
+    // fail every real boot over a rule the specification does not state.
     if info.acpi_rsdp_present == 1 {
-        if info.acpi_rsdp == 0 || info.acpi_rsdp % 16 != 0 {
+        if info.acpi_rsdp == 0 {
             return Err(HandoffError::BadAcpi);
         }
     } else if info.acpi_rsdp != 0 {

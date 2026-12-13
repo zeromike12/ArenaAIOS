@@ -416,13 +416,21 @@ fn rejects_acpi_inconsistency() {
         HandoffError::BadAcpi,
     );
     expect_err(|i| i.acpi_rsdp = 0x5000, HandoffError::BadAcpi);
-    expect_err(
-        |i| {
-            i.acpi_rsdp_present = 1;
-            i.acpi_rsdp = 0x5008;
-        },
-        HandoffError::BadAcpi,
-    );
+}
+
+#[test]
+fn accepts_the_unaligned_rsdp_ovmf_actually_reports() {
+    // ACPI requires 16-byte alignment only for the legacy search window; an
+    // RSDP found through the UEFI configuration table may be anywhere. OVMF
+    // reports 0xFB7E014, and rejecting that once failed a real boot with
+    // `bad-acpi`.
+    let mut arena = Arena::new(ARENA_SIZE);
+    let mut info = valid_boot_info(&mut arena);
+    info.acpi_rsdp_present = 1;
+    info.acpi_rsdp = 0x0fb7_e014;
+    assert_eq!(info.acpi_rsdp % 16, 4, "the real value is not 16-byte aligned");
+    let v = validate_arena(&arena, &info).expect("unaligned configured RSDP is valid");
+    assert!(v.acpi_rsdp_present);
 }
 
 #[test]
