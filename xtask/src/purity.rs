@@ -172,6 +172,28 @@ pub fn check_qualification_kernel(repo: &Path) -> PurityReport {
             report.problems.push(e);
         }
     }
+    // Diagnostic: say what the artifact *does* contain, so a failure to find a
+    // marker is never a silent "missing" without evidence of what was read.
+    if !report.ok {
+        if let Ok(bytes) = std::fs::read(&path) {
+            let ar = contains_bytes(&bytes, b"ARENAOS-");
+            report.problems.push(format!(
+                "diagnostic: file {} bytes, contains ARENAOS- prefix: {}",
+                bytes.len(),
+                ar
+            ));
+            for probe in [
+                "ARENAOS-TEST",
+                "ARENAOS-KERNEL",
+                "ARENAOS-KERNEL-EXIT",
+                "suite-totals",
+                "post-exit-execution",
+            ] {
+                let present = contains_bytes(&bytes, probe.as_bytes());
+                report.problems.push(format!("diagnostic: {probe:?} present={present}"));
+            }
+        }
+    }
     report
 }
 
