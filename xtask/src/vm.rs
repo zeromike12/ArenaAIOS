@@ -134,7 +134,9 @@ pub fn boot(plan: &BootPlan, art_dir: &Path) -> Result<BootOutcome, String> {
     sys::ensure_dir(&art_dir.join("serial")).map_err(|e| format!("create serial dir: {e}"))?;
     let serial_path = art_dir.join("serial").join(format!("{base}.log"));
     let debugcon = art_dir.join("serial").join(format!("{base}.debugcon.log"));
-    let stderr_path = art_dir.join("serial").join(format!("{base}.qemu.stderr.log"));
+    let stderr_path = art_dir
+        .join("serial")
+        .join(format!("{base}.qemu.stderr.log"));
     for p in [&serial_path, &debugcon, &stderr_path] {
         let _ = std::fs::remove_file(p);
     }
@@ -209,7 +211,11 @@ pub fn boot(plan: &BootPlan, art_dir: &Path) -> Result<BootOutcome, String> {
         use std::os::unix::process::ExitStatusExt;
         128 + status.signal().unwrap_or(0)
     });
-    let qemu_status = if timed_out { RUNNER_TIMEOUT_STATUS } else { raw_status };
+    let qemu_status = if timed_out {
+        RUNNER_TIMEOUT_STATUS
+    } else {
+        raw_status
+    };
     let serial = sys::read(&serial_path).unwrap_or_default();
     let qemu_stderr = sys::read(&stderr_path).unwrap_or_default();
 

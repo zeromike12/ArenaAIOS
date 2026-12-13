@@ -113,6 +113,20 @@ pub unsafe fn run(
     serial::print(" image_end=");
     serial::print_hex(parsed.policy.image_end);
     serial::print("\n");
+    // One line per segment, so a layout rejection is diagnosable from the
+    // serial log alone (there is no other way to see inside a booting image).
+    for seg in parsed.segments.iter().take(parsed.segment_count) {
+        serial::print(marker::BOOT);
+        serial::print(" segment vaddr=");
+        serial::print_hex(seg.p_vaddr);
+        serial::print(" memsz=");
+        serial::print_hex(seg.p_memsz);
+        serial::print(" filesz=");
+        serial::print_hex(seg.p_filesz);
+        serial::print(" flags=");
+        serial::print_u64(seg.p_flags as u64);
+        serial::print("\n");
+    }
 
     // ---- reserve memory --------------------------------------------------
     let image_size = parsed.policy.image_end - parsed.policy.image_start;
