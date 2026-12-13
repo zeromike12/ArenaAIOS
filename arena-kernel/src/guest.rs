@@ -43,35 +43,33 @@ impl Suite {
         }
     }
 
+    // Each evidence line is written as one contiguous call.
+    //
+    // This matters beyond style: printing `marker`, then `" "`, then the name
+    // makes the `" "` a standalone literal, and the linker's string
+    // deduplication merges it into a shared suffix. The result is that the
+    // marker is no longer followed by its space in `.rodata`, which defeats
+    // both byte-scanning the artifact and any future audit for test strings.
+    // Writing whole lines keeps `marker + " " + ...` contiguous in the binary,
+    // so the *shipped artifact* can be checked for exactly the strings the
+    // purity gate looks for.
+
     /// Begin a case (exactly one terminal line must follow).
     pub fn begin(&mut self, name: &'static str) {
         self.current = name;
-        serial::print(marker::TEST_BEGIN);
-        serial::print(" ");
-        serial::print(name);
-        serial::print("\n");
+        serial::line3(marker::TEST_BEGIN, " ", name);
     }
 
     /// Record a pass.
     pub fn pass(&mut self, detail: &str) {
         self.passed += 1;
-        serial::print(marker::TEST_PASS);
-        serial::print(" ");
-        serial::print(self.current);
-        serial::print(" ");
-        serial::print(detail);
-        serial::print("\n");
+        serial::line5(marker::TEST_PASS, " ", self.current, " ", detail);
     }
 
     /// Record a failure.
     pub fn fail(&mut self, detail: &str) {
         self.failed += 1;
-        serial::print(marker::TEST_FAIL);
-        serial::print(" ");
-        serial::print(self.current);
-        serial::print(" ");
-        serial::print(detail);
-        serial::print("\n");
+        serial::line5(marker::TEST_FAIL, " ", self.current, " ", detail);
     }
 
     /// `(passed, failed)`.

@@ -50,12 +50,32 @@ pub const FORBIDDEN_LOADER_STRINGS: [&str; 5] = [
 
 /// Strings the qualification kernel must contain, proving the check above is
 /// not vacuous.
-pub const REQUIRED_QUALIFICATION_STRINGS: [&str; 5] = [
-    "ARENAOS-TEST-BEGIN",
-    "ARENAOS-TEST-PASS",
+///
+/// Each entry is the **complete literal** the guest emits: the marker plus the
+/// separator that follows it on that line. Checking the whole literal is
+/// deliberate — a bare marker prefix like `ARENAOS-TEST` can also be satisfied
+/// by a *different* longer marker, so a prefix check would not prove the
+/// intended string is present.
+pub const REQUIRED_QUALIFICATION_STRINGS: [&str; 6] = [
+    "ARENAOS-TEST-BEGIN ",
+    "ARENAOS-TEST-PASS ",
+    "ARENAOS-TEST-FAIL ",
     "ARENAOS-KERNEL-TESTPASS",
     "ARENAOS-KERNEL-TESTFAIL",
     "ARENAOS-KERNEL-EXIT",
+];
+
+/// Literals the production kernel must not contain.
+///
+/// For the same reason as above these are complete line prefixes: the marker
+/// *with* its separator, which is what the guest actually emits.
+pub const FORBIDDEN_KERNEL_LINES: [&str; 6] = [
+    "ARENAOS-TEST-BEGIN ",
+    "ARENAOS-TEST-PASS ",
+    "ARENAOS-TEST-FAIL ",
+    "ARENAOS-KERNEL-TESTPASS",
+    "ARENAOS-KERNEL-TESTFAIL",
+    "ARENAOS-KERNEL-HANG",
 ];
 
 /// Result of a purity check.
@@ -103,6 +123,10 @@ pub fn check_production_kernel(repo: &Path) -> PurityReport {
         &FORBIDDEN_KERNEL_STRINGS,
         "production kernel",
     );
+    // Exact emitted literals, in addition to the bare marker names.
+    let extra = check_absent(&kernel_path(repo, "normal"), &FORBIDDEN_KERNEL_LINES, "production kernel");
+    report.problems.extend(extra.problems);
+    report.ok = report.ok && extra.ok;
     let path = kernel_path(repo, "normal");
     if has_symbol(&path, "test_exit") {
         report.ok = false;
@@ -274,6 +298,22 @@ mod tests {
     fn prefix_of_a_marker_is_not_a_match() {
         // The check must not accept a truncated marker.
         assert!(!contains_bytes(b"ARENAOS-TEST-BEGI", b"ARENAOS-TEST-BEGIN"));
+    }
+
+    #[test]
+    fn line_literals_end_with_their_separator() {
+        // Guards the contract above: a forbidden/required line literal must be
+        // the marker plus something, otherwise byte-scanning could match a
+        // longer, different marker.
+        for literal in FORBIDDEN_KERNEL_LINES
+            .iter()
+            .chain(REQUIRED_QUALIFICATION_STRINGS.iter())
+        {
+            assert!(
+                literal.ends_with(' ') || literal.ends_with("PASS") || literal.ends_with("FAIL") || literal.ends_with("EXIT") || literal.ends_with("HANG"),
+                "unexpected literal shape: {literal:?}"
+            );
+        }
     }
 
     #[test]
