@@ -147,7 +147,8 @@ pub struct BootServices {
     pub install_protocol_interface: *mut core::ffi::c_void,
     pub reinstall_protocol_interface: *mut core::ffi::c_void,
     pub uninstall_protocol_interface: *mut core::ffi::c_void,
-    pub handle_protocol: *mut core::ffi::c_void,
+    pub handle_protocol:
+        unsafe extern "efiapi" fn(*mut core::ffi::c_void, *const Guid, *mut *mut core::ffi::c_void) -> usize,
     pub reserved: *mut core::ffi::c_void,
     pub register_protocol_notify: *mut core::ffi::c_void,
     pub locate_handle: *mut core::ffi::c_void,
@@ -233,6 +234,34 @@ pub struct GraphicsOutputProtocol {
     pub mode: *mut GraphicsOutputProtocolMode,
 }
 
+/// `EFI_LOADED_IMAGE_PROTOCOL`, only the fields the loader reads.
+///
+/// `ImageBase`/`ImageSize` describe where firmware placed this very loader;
+/// the loader uses them to explain a reservation conflict with itself.
+#[repr(C)]
+pub struct LoadedImageProtocol {
+    pub revision: u32,
+    pub parent_handle: *mut core::ffi::c_void,
+    pub system_table: *mut core::ffi::c_void,
+    pub device_handle: *mut core::ffi::c_void,
+    pub file_path: *mut core::ffi::c_void,
+    pub reserved: *mut core::ffi::c_void,
+    pub load_options_size: u32,
+    pub load_options: *mut core::ffi::c_void,
+    pub image_base: u64,
+    pub image_size: usize,
+}
+
+/// `EFI_LOADED_IMAGE_PROTOCOL` GUID `{5B1B31A1-9562-11d2-8E3F-00A0C969723B}`.
+pub const LOADED_IMAGE_PROTOCOL_GUID: Guid = Guid {
+    data1: 0x5b1b_31a1,
+    data2: 0x9562,
+    data3: 0x11d2,
+    data4: [0x8e, 0x3f, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b],
+};
+
+const _: () = assert!(core::mem::size_of::<LoadedImageProtocol>() == 64);
+const _: () = assert!(core::mem::offset_of!(LoadedImageProtocol, image_base) == 48);
 const _: () = assert!(core::mem::size_of::<EfiMemoryDescriptor>() == 40);
 const _: () = assert!(core::mem::size_of::<ConfigurationTable>() == 24);
 const _: () = assert!(core::mem::size_of::<GraphicsOutputModeInformation>() == 36);

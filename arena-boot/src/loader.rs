@@ -160,7 +160,7 @@ pub unsafe fn run(
         (elf_layout::HANDOFF_PHYS, PAGE_SIZE),
         (elf_layout::LOADER_ARENA_BASE, elf_layout::LOADER_ARENA_SIZE),
     ] {
-        if let Err(r) = reserve(bs, addr, len) {
+        if let Err(r) = reserve(bs, image_handle, addr, len) {
             return r;
         }
     }
@@ -372,7 +372,12 @@ fn load_error_token(e: LoadError) -> &'static str {
 }
 
 /// Reserve `[addr, addr+len)` at its exact address.
-fn reserve(bs: &BootServices, addr: u64, len: u64) -> Result<(), Outcome> {
+fn reserve(
+    bs: &BootServices,
+    image_handle: *mut core::ffi::c_void,
+    addr: u64,
+    len: u64,
+) -> Result<(), Outcome> {
     let pages = (len / PAGE_SIZE) as usize;
     let mut target = addr;
     // SAFETY: AllocateAddress is a documented boot service; `target` is the
@@ -397,16 +402,29 @@ fn reserve(bs: &BootServices, addr: u64, len: u64) -> Result<(), Outcome> {
         // free, which says nothing about *what* occupies it. Ask the firmware
         // for the descriptors covering the request: on a boot with no other
         // evidence channel this is the only way to see the conflict.
-        dump_map_overlaps(bs, addr, len);
+        dump_map_overlaps(bs, image_handle, addr, len);
         return Err(Outcome::Failed("reserve-failed"));
     }
     Ok(())
 }
 
-/// Print every memory-map descriptor intersecting `[addr, addr + len)`.
-fn dump_map_overlaps(bs: &BootServices, addr: u64, len: u64) {
-    // A generously sized scratch buffer inside the (not yet reserved) arena
-    // window; only the descriptors are read and only on the failure path.
+/// Print the firmware memory map, marking descriptors that intersect the
+/// failed request.
+///
+/// A failed `AllocateAddress` reports only `EFI_NOT_FOUND`, which says the
+/// range is occupied but not by what. The whole map is printed (bounded) so
+/// the conflict can be attributed: a `LoaderCode`/`LoaderData` descriptor is
+/// this very image, a `BootServicesData` one is a runtime allocation, and
+/// either way the operator can see which addresses are actually free.
+fn dump_map_overlaps(
+    bs: &BootServices,
+    image_handle: *mut core::ffi::c_void,
+    addr: u64,
+    len: u64,
+) {
+    let mut self_ptr: *mut core::ffi::c_void = core::ptr::null_mut();
+    // Scratch inside the arena window; only descriptors are read, and only on
+    // the failure path.
     let mut size: usize = MAP_BUFFER_BYTES;
     let buf = elf_layout::LOADER_ARENA_BASE as *mut EfiMemoryDescriptor;
     let mut key = 0usize;
@@ -428,12 +446,40 @@ fn dump_map_overlaps(bs: &BootServices, addr: u64, len: u64) {
         serial::print(marker::BOOT);
         serial::print(" stage=reserve-map-unavailable status=");
         serial::print_hex(status as u64);
+        serial::print_kv(" stride", descriptor_size as u64);
         serial::print("\n");
         return;
     }
+    // Where this loader's own image lives. If the request lands inside it,
+    // that is the conflict, and it is the loader's own fault (the image must
+    // not reserve a window over itself).
+    let mut self_addr: u64 = 0;
+    let mut self_pages: usize = 0;
+    // SAFETY: documented boot service; the output pointers are local.
+    let s_status = unsafe {
+        (bs.handle_protocol)(
+            image_handle,
+            &efivar::LOADED_IMAGE_PROTOCOL_GUID,
+            &mut self_ptr,
+        )
+    };
+    if s_status == efivar::EFI_SUCCESS && !self_ptr.is_null() {
+        // SAFETY: firmware returned a valid EFI_LOADED_IMAGE_PROTOCOL.
+        let li = unsafe { &*(self_ptr as *const efivar::LoadedImageProtocol) };
+        self_addr = li.image_base;
+        self_pages = li.image_size / PAGE_SIZE as usize;
+    }
     let want_end = addr.saturating_add(len);
     let count = size / descriptor_size;
-    let mut shown = 0u32;
+    serial::print(marker::BOOT);
+    serial::print(" stage=reserve-map");
+    serial::print_kv(" entries", count as u64);
+    serial::print_kv(" stride", descriptor_size as u64);
+    serial::print_kv(" want", addr);
+    serial::print_kv_hex(" loader_image", self_addr);
+    serial::print_kv(" loader_pages", self_pages as u64);
+    serial::print("\n");
+    let mut shown = 0usize;
     for i in 0..count {
         // SAFETY: `i < count` and each descriptor lies within `size` bytes.
         let d = unsafe {
@@ -441,22 +487,23 @@ fn dump_map_overlaps(bs: &BootServices, addr: u64, len: u64) {
         };
         let start = d.physical_start;
         let end = start.saturating_add(d.number_of_pages * PAGE_SIZE);
-        if start < want_end && end > addr {
-            serial::print(marker::BOOT);
-            serial::print(" reserve-conflict type=");
-            serial::print_u64(d.type_id as u64);
-            serial::print_kv_hex(" start", start);
-            serial::print_kv(" pages", d.number_of_pages);
-            serial::print("\n");
-            shown += 1;
-            if shown == 8 {
-                break;
-            }
+        let hits = start < want_end && end > addr;
+        if !hits && shown >= 48 {
+            continue;
         }
-    }
-    if shown == 0 {
         serial::print(marker::BOOT);
-        serial::print(" reserve-conflict none\n");
+        serial::print(if hits {
+            " reserve-conflict type="
+        } else {
+            " map type="
+        });
+        serial::print_u64(d.type_id as u64);
+        serial::print_kv_hex(" start", start);
+        serial::print_kv(" pages", d.number_of_pages);
+        serial::print("\n");
+        if !hits {
+            shown += 1;
+        }
     }
 }
 
