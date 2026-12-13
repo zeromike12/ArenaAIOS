@@ -51,8 +51,33 @@ pub enum Outcome {
 /// Maximum `ExitBootServices` attempts (1 initial + 4 stale-map retries).
 const EXIT_ATTEMPTS: u32 = 5;
 
-/// Arena layout (inside `LOADER_ARENA_BASE`).
-const MAP_BUFFER_BYTES: usize = 256 * 1024;
+/// Capacity of one memory-map buffer, in bytes.
+///
+/// OVMF reports about 126 descriptors of 48 bytes (~6 KiB) at boot, so this is
+/// a large margin. The map is always re-queried for its size and a larger map
+/// is rejected as `memory-map-invalid` rather than overrunning the buffer.
+const MAP_BUFFER_BYTES: usize = 32 * 1024;
+
+/// Scratch for `GetMemoryMap` calls that happen *before* the loader has
+/// reserved its own arena window.
+///
+/// The arena cannot be used for this: it is one of the ranges whose ownership
+/// is in question, so writing there before `AllocateAddress` succeeds would
+/// scribble on memory that may still belong to firmware. This buffer lives in
+/// the loader image's own data, which firmware has already allocated to us.
+#[repr(align(8))]
+struct EarlyMapScratch([u8; MAP_BUFFER_BYTES]);
+
+static mut EARLY_MAP_SCRATCH: EarlyMapScratch = EarlyMapScratch([0; MAP_BUFFER_BYTES]);
+
+/// Pointer to the loader-owned early map scratch.
+///
+/// A raw pointer is taken straight from the static's address, so no `&mut`
+/// reference to the `static mut` is ever created; only the firmware, through a
+/// documented call, writes through it.
+fn early_map_scratch() -> *mut EfiMemoryDescriptor {
+    core::ptr::addr_of_mut!(EARLY_MAP_SCRATCH.0) as *mut EfiMemoryDescriptor
+}
 const SEGMENTS_ARENA_OFFSET: u64 = 512 * 1024;
 
 /// Run the loader.
@@ -371,7 +396,25 @@ fn load_error_token(e: LoadError) -> &'static str {
     }
 }
 
-/// Reserve `[addr, addr+len)` at its exact address.
+/// Claim `[addr, addr+len)` for the loader, at its exact address.
+///
+/// ABI 1 fixes the kernel window at [`elf_layout::KERNEL_LOAD_BASE`] and the image
+/// is not relocatable, so the window cannot be moved — it has to be obtained.
+/// Firmware frequently owns exactly the low memory the ABI wants: on OVMF the
+/// FAT driver caches the boot medium as a single `EfiBootServicesData` block
+/// covering several megabytes starting below 16 MiB, which is why
+/// `AllocateAddress` returns `EFI_NOT_FOUND` for the kernel window.
+///
+/// `EfiBootServicesData` and `EfiBootServicesCode` are reclaimable *by
+/// definition* (they must be released before `ExitBootServices` anyway), and
+/// `EfiConventionalMemory` is already free, so pages of those types that
+/// intersect the request are released with `FreePages` and the range is then
+/// allocated as `EfiLoaderData`. Any other memory type means something the
+/// loader must not touch — the image itself, runtime services, ACPI NVS — and
+/// the request fails rather than freeing it.
+///
+/// This never weakens validation: the kernel window is unchanged, and an
+/// unrelocatable image still requires its exact link addresses.
 fn reserve(
     bs: &BootServices,
     image_handle: *mut core::ffi::c_void,
@@ -380,32 +423,144 @@ fn reserve(
 ) -> Result<(), Outcome> {
     let pages = (len / PAGE_SIZE) as usize;
     let mut target = addr;
+    let status = allocate_exact(bs, addr, pages, &mut target);
+    if status == efivar::EFI_SUCCESS && target == addr {
+        return Ok(());
+    }
+
+    // Not available as-is: try to reclaim what firmware (or a driver) holds.
+    let reclaimed = reclaim(bs, addr, len);
+    if reclaimed > 0 {
+        target = addr;
+        let again = allocate_exact(bs, addr, pages, &mut target);
+        if again == efivar::EFI_SUCCESS && target == addr {
+            serial::print(marker::BOOT);
+            serial::print(" stage=reserve-reclaimed");
+            serial::print_kv(" pages", reclaimed);
+            serial::print_kv_hex(" start", addr);
+            serial::print("\n");
+            return Ok(());
+        }
+    }
+
+    serial::print(marker::BOOT);
+    serial::print(" stage=reserve-failed addr=");
+    serial::print_hex(addr);
+    serial::print(" status=");
+    serial::print_hex(status as u64);
+    serial::print_kv(" pages", pages as u64);
+    serial::print_kv(" reclaimed", reclaimed);
+    serial::print("\n");
+    // A failed AllocateAddress reports only EFI_NOT_FOUND, which says the range
+    // is occupied but not by what. On a boot with no other evidence channel
+    // this dump is the only way to see the conflict.
+    dump_map_overlaps(bs, image_handle, addr, len);
+    Err(Outcome::Failed("reserve-failed"))
+}
+
+/// One `AllocateAddress` attempt for exactly `addr`.
+fn allocate_exact(bs: &BootServices, addr: u64, pages: usize, target: &mut u64) -> usize {
+    *target = addr;
     // SAFETY: AllocateAddress is a documented boot service; `target` is the
     // requested address and firmware validates it before writing back.
+    unsafe { (bs.allocate_pages)(ALLOCATE_ADDRESS, efivar::EFI_LOADER_DATA, pages, target) }
+}
+
+/// Release reclaimable pages intersecting `[addr, addr+len)`.
+///
+/// Returns the number of pages released. Only `EfiBootServicesData`,
+/// `EfiBootServicesCode` and `EfiConventionalMemory` (already free, nothing to
+/// do) are touched; a descriptor of any other type intersecting the request
+/// makes the whole reservation impossible and this returns 0 without freeing
+/// anything, so a partial reclaim can never leave the map half-modified.
+fn reclaim(bs: &BootServices, addr: u64, len: u64) -> usize {
+    let mut size: usize = MAP_BUFFER_BYTES;
+    let buf = early_map_scratch();
+    let mut key = 0usize;
+    let mut descriptor_size = 0usize;
+    let mut descriptor_version = 0u32;
+    // SAFETY: documented boot service; `buf` is loader-owned scratch.
     let status = unsafe {
-        (bs.allocate_pages)(
-            ALLOCATE_ADDRESS,
-            efivar::EFI_LOADER_DATA,
-            pages,
-            &mut target,
+        (bs.get_memory_map)(
+            &mut size,
+            buf,
+            &mut key,
+            &mut descriptor_size,
+            &mut descriptor_version,
         )
     };
-    if status != efivar::EFI_SUCCESS || target != addr {
-        serial::print(marker::BOOT);
-        serial::print(" stage=reserve-failed addr=");
-        serial::print_hex(addr);
-        serial::print(" status=");
-        serial::print_hex(status as u64);
-        serial::print_kv(" pages", pages as u64);
-        serial::print("\n");
-        // A failed AllocateAddress is EFI_NOT_FOUND when the range is not
-        // free, which says nothing about *what* occupies it. Ask the firmware
-        // for the descriptors covering the request: on a boot with no other
-        // evidence channel this is the only way to see the conflict.
-        dump_map_overlaps(bs, image_handle, addr, len);
-        return Err(Outcome::Failed("reserve-failed"));
+    let stride_ok = descriptor_size >= core::mem::size_of::<EfiMemoryDescriptor>();
+    if status != efivar::EFI_SUCCESS || !stride_ok {
+        return 0;
     }
-    Ok(())
+
+    let want_end = addr.saturating_add(len);
+    let count = size / descriptor_size;
+    // Two passes: the first only decides (nothing is freed unless the whole
+    // request is reclaimable), the second frees.
+    let mut conflicts = 0usize;
+    for i in 0..count {
+        // SAFETY: `i < count` and each descriptor lies within `size` bytes.
+        let d = unsafe {
+            &*((buf as *const u8).add(i * descriptor_size) as *const EfiMemoryDescriptor)
+        };
+        let start = d.physical_start;
+        let end = start.saturating_add(d.number_of_pages * PAGE_SIZE);
+        if start >= want_end || end <= addr {
+            continue;
+        }
+        match d.type_id {
+            efivar::EFI_BOOT_SERVICES_DATA
+            | efivar::EFI_BOOT_SERVICES_CODE
+            | efivar::EFI_CONVENTIONAL_MEMORY => {}
+            _ => {
+                serial::print(marker::BOOT);
+                serial::print(" reserve-unreclaimable type=");
+                serial::print_u64(d.type_id as u64);
+                serial::print_kv_hex(" start", start);
+                serial::print_kv(" pages", d.number_of_pages);
+                serial::print("\n");
+                return 0;
+            }
+        }
+        conflicts += 1;
+    }
+    if conflicts == 0 {
+        return 0;
+    }
+
+    let mut freed = 0usize;
+    for i in 0..count {
+        // SAFETY: as above.
+        let d = unsafe {
+            &*((buf as *const u8).add(i * descriptor_size) as *const EfiMemoryDescriptor)
+        };
+        let start = d.physical_start;
+        let end = start.saturating_add(d.number_of_pages * PAGE_SIZE);
+        if start >= want_end || end <= addr {
+            continue;
+        }
+        if d.type_id != efivar::EFI_BOOT_SERVICES_DATA
+            && d.type_id != efivar::EFI_BOOT_SERVICES_CODE
+        {
+            // Conventional memory is already free.
+            continue;
+        }
+        // SAFETY: documented boot service; the range is a whole descriptor
+        // that the map just reported as boot-services memory.
+        let s = unsafe { (bs.free_pages)(start, d.number_of_pages as usize) };
+        if s == efivar::EFI_SUCCESS {
+            freed += d.number_of_pages as usize;
+        } else {
+            serial::print(marker::BOOT);
+            serial::print(" reserve-free-failed status=");
+            serial::print_hex(s as u64);
+            serial::print_kv_hex(" start", start);
+            serial::print("\n");
+            return freed;
+        }
+    }
+    freed
 }
 
 /// Print the firmware memory map, marking descriptors that intersect the
@@ -426,12 +581,11 @@ fn dump_map_overlaps(
     // Scratch inside the arena window; only descriptors are read, and only on
     // the failure path.
     let mut size: usize = MAP_BUFFER_BYTES;
-    let buf = elf_layout::LOADER_ARENA_BASE as *mut EfiMemoryDescriptor;
+    let buf = early_map_scratch();
     let mut key = 0usize;
     let mut descriptor_size = 0usize;
     let mut descriptor_version = 0u32;
-    // SAFETY: documented boot service into a fixed scratch window; the
-    // firmware writes at most `size` bytes.
+    // SAFETY: documented boot service; `buf` is loader-owned scratch.
     let status = unsafe {
         (bs.get_memory_map)(
             &mut size,

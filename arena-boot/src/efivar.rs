@@ -30,10 +30,34 @@ pub const EFI_NOT_FOUND: usize = EFI_ERROR_BIT | 14;
 /// `EFI_SYSTEM_TABLE` signature (`"IBI SYST"`).
 pub const SYSTEM_TABLE_SIGNATURE: u64 = 0x5453_5953_2049_4249;
 
-/// `EfiLoaderData`.
-pub const EFI_LOADER_DATA: u32 = 4;
-/// `EfiConventionalMemory` as it appears in the memory map.
+// `EFI_MEMORY_TYPE`, in the order the specification defines it. The values
+// matter: they are what `AllocatePages` stores and what the memory map
+// reports, and an off-by-one here silently changes the owner of a page. The
+// comment on each line is the specification's name so the numbering can be
+// checked at a glance.
+
+/// `EfiReservedMemoryType`.
+pub const EFI_RESERVED_MEMORY: u32 = 0;
+/// `EfiLoaderCode`.
+pub const EFI_LOADER_CODE: u32 = 1;
+/// `EfiLoaderData` — the type the loader allocates its own pages as.
+pub const EFI_LOADER_DATA: u32 = 2;
+/// `EfiBootServicesCode` — boot-services/driver code; reclaimable.
+pub const EFI_BOOT_SERVICES_CODE: u32 = 3;
+/// `EfiBootServicesData` — boot-services/driver data; reclaimable.
+pub const EFI_BOOT_SERVICES_DATA: u32 = 4;
+/// `EfiRuntimeServicesCode`.
+pub const EFI_RUNTIME_SERVICES_CODE: u32 = 5;
+/// `EfiRuntimeServicesData`.
+pub const EFI_RUNTIME_SERVICES_DATA: u32 = 6;
+/// `EfiConventionalMemory` — free memory.
 pub const EFI_CONVENTIONAL_MEMORY: u32 = 7;
+/// `EfiUnusableMemory`.
+pub const EFI_UNUSABLE_MEMORY: u32 = 8;
+/// `EfiACPIReclaimMemory`.
+pub const EFI_ACPI_RECLAIM_MEMORY: u32 = 9;
+/// `EfiACPIMemoryNVS`.
+pub const EFI_ACPI_MEMORY_NVS: u32 = 10;
 
 /// `EFI_ALLOCATE_TYPE`.AllocateAddress.
 pub const ALLOCATE_ADDRESS: u32 = 2;
@@ -133,7 +157,7 @@ pub struct BootServices {
     pub raise_tpl: *mut core::ffi::c_void,
     pub restore_tpl: *mut core::ffi::c_void,
     pub allocate_pages: unsafe extern "efiapi" fn(u32, u32, usize, *mut u64) -> usize,
-    pub free_pages: *mut core::ffi::c_void,
+    pub free_pages: unsafe extern "efiapi" fn(u64, usize) -> usize,
     pub get_memory_map:
         unsafe extern "efiapi" fn(*mut usize, *mut EfiMemoryDescriptor, *mut usize, *mut usize, *mut u32) -> usize,
     pub allocate_pool: *mut core::ffi::c_void,
