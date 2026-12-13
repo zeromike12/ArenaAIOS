@@ -76,9 +76,19 @@ binaries, or unrelated hosts. That is wasted effort and a supply-chain risk.
 
 `.github/workflows/qualification.yml`
 
-- **Triggers:** push to the platform candidate review branch
-  (`arena/2aba2455-arenaaios`; `docs/**`, `agents/**`, `**.md`-only pushes are
-  ignored) and `workflow_dispatch`.
+- **Triggers (portable — no per-branch edits needed):** `workflow_dispatch`,
+  push to `main` (the authoritative accepted history), and pull_request
+  targeting `main` — jobs run only for same-repo heads, so untrusted fork
+  contributions never execute them (`docs/**`, `agents/**`, `**.md`-only
+  pushes are ignored).
+- **Routine vs. full:** `.github/workflows/quick.yml` (push to `arena/**`
+  and `main`, plus dispatch) runs provisioning, doctor, locked builds,
+  classifier regression tests and the success + intentional-failure guest
+  cases **without the 30 s hang case** — fast branch iteration. The full
+  gate keeps every check (including the hang) and is the only source of
+  accepted qualification evidence; quick never replaces or weakens it.
+- **Fresh evidence each run:** `rm -rf out` at job start — stale output
+  from earlier runs can never satisfy a new qualification.
 - **Least privilege:** `permissions: contents: read`. No secrets are used, and
   no credentials appear in logs or artifacts.
 - **Pinned actions:** `actions/checkout` v7.0.1, `actions/cache` v6.1.0,
@@ -88,9 +98,12 @@ binaries, or unrelated hosts. That is wasted effort and a supply-chain risk.
 - **Bounded timeouts:** job `timeout-minutes: 30`; bootstrap steps 10 min each;
   every guest run wrapped in `timeout --kill-after=10s <90|30>s`.
 - **Artifacts:** `p00e-qualification-a<attempt>` (30-day retention) containing
-  `doctor.log`, `timings.env`, per-case JSON receipts, raw serial logs, OVMF
-  debugcon logs, QEMU stderr, ESP images, `readelf`/`file`/`objdump` outputs,
-  `Cargo.lock.after-build`, `artifact-hashes.sha256`, `summary.json`.
+  `bin/` (freestanding ELF + all three UEFI executables), `verify-artifact.sh`,
+  `doctor.log` (incl. exact dpkg versions), `timings.env`, per-case JSON
+  receipts, raw serial logs, OVMF debugcon logs, QEMU stderr, ESP images,
+  `readelf`/`file`/`objdump` outputs, `test-classify.log`,
+  `Cargo.lock.after-build`, `artifact-hashes.sha256` (paths relative to the
+  artifact root), `summary.json`.
 
 ### What the run proves (and how)
 
@@ -105,9 +118,22 @@ binaries, or unrelated hosts. That is wasted effort and a supply-chain risk.
 | 7 | Timeout behavior | Fixture `hang` never signals; outer `timeout` kills QEMU; runner must classify `TIMEOUT`; a pass classification fails the CI step. |
 | 8 | Evidence retrieval | Artifacts downloadable with `gh run download <id> --name p00e-qualification-a<N>`; `artifact-hashes.sha256` enables independent verification. |
 
-Classification is derived from the QEMU exit status and raw serial content —
-never from a host-side marker or log text alone (a `PASS` requires exit 33
-*and* the marker).
+Classification (`infra/classify.sh`, host-testable) is derived from the real
+QEMU exit status **and exact whole-line serial markers** (CR-normalized) —
+never from a host-side marker or log text alone: `PASS` requires exit 33
+*and* `P00E-FIXTURE-PASS`, `FAILED` requires exit 35 *and* the fail marker,
+`TIMEOUT` requires our timeout (rc 124) *and* the hang marker (proving the
+guest started — firmware-only timeouts and rc 137 kills are rejected), rc 63
+with the panic marker is `PANIC`; anything else is `UNEXPECTED`.
+`infra/test-classify.sh` runs 29 bounded host-side negative regression
+tests (wrong rc, missing/wrong markers, kills, firmware-only timeout) as a
+CI step before any guest boots. **Actual guest execution remains the
+authoritative qualification mechanism** — the tests validate verdict logic,
+they do not replace boots. `tools/summarize.py` then fails the job
+(exit 1) on any incomplete/inconsistent/stale evidence: exact receipt set,
+classification + exit-code match, commit identity vs `GITHUB_SHA`, mandatory
+hashes, all step return codes, `doctor_result=OK`, `lock_drift=false`;
+artifact upload still runs (`if: always()`).
 
 ### Measurements
 
@@ -147,6 +173,48 @@ missing-OVMF-argument bug), the last two passed completely:
 | [49083822544](https://github.com/zeromike12/ArenaAIOS/actions/runs/49083822544) | `2d3b3f6` | FAIL | doctor OK, builds OK; guest timed out because OVMF pflash args were not passed (SeaBIOS booted) — debugcon evidence in annotation |
 | [49084205840](https://github.com/zeromike12/ArenaAIOS/actions/runs/49084205840) | `e7ed7bc` | **PASS ×2** | attempt 1 = cold provisioning, attempt 2 = cached provisioning |
 | [49084720085](https://github.com/zeromike12/ArenaAIOS/actions/runs/49084720085) | `86e29ab` | **PASS** | tested SHA; job wall 70 s; artifact `p00e-qualification-a1` (id 16663193295, 216103 B) |
+
+Corrective-pass runs on the corrected infrastructure (C's six items), all
+single-attempt green:
+
+| Run | Trigger | SHA | Result | Job wall | Artifact |
+| --- | --- | --- | --- | ---: | --- |
+| [49146034715](https://github.com/zeromike12/ArenaAIOS/actions/runs/49146034715) | `workflow_dispatch` (full gate) | `7499bbb` | **PASS** (19 steps incl. classifier tests) | 69 s (cache hit; hang 30.5 s) | `p00e-qualification-a1` id 16689616529, 221742 B |
+| [49146020615](https://github.com/zeromike12/ArenaAIOS/actions/runs/49146020615) | push (quick) | `7499bbb` | **PASS** (no hang case) | 39 s | `p00e-quick-a1` id 16688759027, 152336 B |
+| [49146395289](https://github.com/zeromike12/ArenaAIOS/actions/runs/49146395289) | pull_request → main | merge `5481389a` | **PASS** | 86 s (cold cache) | `p00e-qualification-a1` id 16689647884, 221736 B |
+
+Demonstrated on the corrected infrastructure: genuine success (exit 33 +
+marker), genuine intentional-failure detection (exit 35 + marker), genuine
+timeout detection (exit 124 + hang marker), and rejection of
+incorrect/missing guest evidence — 29 classifier regression tests green
+in-run, plus 10 synthetic fail-closed `summarize.py` tests executed locally
+(empty dir, stale receipt, wrong commit, wrong exit code, missing doctor,
+tampered artifact file, mode mismatches — each exits 1). Manifest sizes:
+43 entries (full), 36 (quick). Serial-log hashes were identical across all
+runs (`success a6b5b58e…`, `fail 380c6ef9…`, `hang e6b3a86d…`); UEFI PE and
+ESP image hashes vary per run — **no bit-for-bit reproducibility is
+claimed** across runs or runner updates; per-run identities live in the
+receipts and manifest.
+
+## Artifact integrity and verification
+
+Every full-gate artifact ships the hashed binaries (`bin/fixture-freestanding`,
+`bin/{success,fail,hang}.efi`) and `tools/verify-artifact.sh` itself. The
+manifest is written after `summary.json` with paths relative to the
+artifact root, so verification runs from the extracted directory:
+
+```bash
+./verify-artifact.sh . full        # full independent check
+# equivalent core check, run inside the extracted directory:
+sha256sum -c artifact-hashes.sha256
+```
+
+`verify-artifact.sh` checks required files, every manifest entry, and that
+`summary.json` reports `overall=PASS` with the expected case verdicts.
+`doctor.log` records exact installed dependency versions via `dpkg-query`
+(`pkg_qemu_system_x86`, `pkg_ovmf`, `pkg_mtools`, `pkg_dosfstools`,
+`pkg_binutils`, `pkg_file`). Builds use `cargo build --locked`; unexpected
+lockfile drift fails the job (`lock_drift=true` → step failure).
 
 Measured durations (ms), from `timings.env`/annotations:
 
