@@ -1,0 +1,34 @@
+# ArenaOS P00 product workspace.
+#
+# Members are the real product crates:
+#   arena-abi     shared, versioned boot-handoff + boot ABI definitions
+#   arena-boot    original UEFI bootloader (x86_64-unknown-uefi)
+#   arena-kernel  original freestanding kernel (x86_64-unknown-none)
+#   xtask         canonical engineering command runner (host tool)
+#
+# The P00-E fixtures under infra/ are a separate workspace on purpose and are
+# excluded here. No external dependencies are used by any product crate, so a
+# provisioned checkout builds fully offline.
+
+[workspace]
+resolver = "2"
+members = ["arena-abi", "arena-boot", "arena-kernel", "xtask"]
+exclude = ["infra"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "LicenseRef-Pending"
+publish = false
+
+[profile.dev]
+# No unwinding in freestanding/UEFI code: the loader and kernel must never
+# require eh_personality, and PANIC = abort keeps the failure path explicit.
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+
+# Host test harnesses need unwinding (panic=abort is rejected by libtest).
+[profile.test]
+panic = "unwind"

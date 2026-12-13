@@ -1,0 +1,97 @@
+//! Serial evidence marker formats.
+//!
+//! One definition shared by the kernel, the bootloader and host tooling
+//! (`xtask`), so evidence producers and consumers cannot drift apart.
+//!
+//! All markers are printed on COM1 as ASCII, one per line, with a `\r\n`
+//! terminator (`serial::Writer` translates `\n`).
+//!
+//! # Evidence grammar (ABI version 1)
+//!
+//! ```text
+//! ARENAOS-BOOT <field>=<value> ...        loader progress (boot services active)
+//! ARENAOS-BOOT-EXITOK <fields>            ExitBootServices returned EFI_SUCCESS
+//! ARENAOS-BOOT-EXITSTALE <n>              GetMemoryMap key changed; retried (n = attempts)
+//! ARENAOS-BOOT-FAIL reason=<token>        loader fatal failure before handoff
+//! ARENAOS-BOOT-EXITOK <fields>            ExitBootServices returned EFI_SUCCESS
+//! ARENAOS-KERNEL-ENTRY <fields>           kernel C entry reached (post exit services)
+//! ARENAOS-KERNEL-HANDOFF <fields>         handoff validated; fields echo the ABI
+//! ARENAOS-KERNEL-REJECT reason=<token>    handoff rejected (fault-injection images)
+//! ARENAOS-TEST-BEGIN <name>               guest test case starts
+//! ARENAOS-TEST-PASS <name> <detail>       guest test case passed
+//! ARENAOS-TEST-FAIL <name> <detail>       guest test case failed
+//! ARENAOS-KERNEL-PANIC <token>            explicit panic path taken
+//! ARENAOS-KERNEL-EXIT <fields>            test-only termination (never in production)
+//! ARENAOS-KERNEL-TESTPASS <fields>        qualification image: all tests passed
+//! ARENAOS-KERNEL-TESTFAIL <fields>        qualification image: at least one test failed
+//! ARENAOS-KERNEL-HANG <fields>            hang image: deliberately silent from here
+//! ARENAOS-KERNEL-IDLE <fields>            normal image: resident idle (no exit)
+//! ```
+
+/// Loader progress line prefix.
+pub const BOOT: &str = "ARENAOS-BOOT";
+/// Loader completed `ExitBootServices` (evidence line: `ARENAOS-BOOT-EXITOK ...`).
+pub const BOOT_EXITOK: &str = "ARENAOS-BOOT-EXITOK";
+/// Marker the classifier requires exactly once to prove boot services exited.
+/// Kept distinct from [`BOOT_EXITOK`] so classification never depends on the
+/// loader's free-form stage lines.
+pub const BOOT_SUCCESS_MARKER: &str = "ARENAOS-BOOT-EXITOK";
+/// Loader retried `ExitBootServices` after a stale map key.
+pub const BOOT_EXITSTALE: &str = "ARENAOS-BOOT-EXITSTALE";
+/// Loader fatal failure.
+pub const BOOT_FAIL: &str = "ARENAOS-BOOT-FAIL";
+/// Kernel entered (first serial output after the jump).
+pub const KERNEL_ENTRY: &str = "ARENAOS-KERNEL-ENTRY";
+/// Kernel validated the handoff.
+pub const KERNEL_HANDOFF: &str = "ARENAOS-KERNEL-HANDOFF";
+/// Kernel rejected the handoff.
+pub const KERNEL_REJECT: &str = "ARENAOS-KERNEL-REJECT";
+/// Guest test case started.
+pub const TEST_BEGIN: &str = "ARENAOS-TEST-BEGIN";
+/// Guest test case passed.
+pub const TEST_PASS: &str = "ARENAOS-TEST-PASS";
+/// Guest test case failed.
+pub const TEST_FAIL: &str = "ARENAOS-TEST-FAIL";
+/// Explicit kernel panic path.
+pub const KERNEL_PANIC: &str = "ARENAOS-KERNEL-PANIC";
+/// Test-only termination through the emulated exit device.
+pub const TEST_EXIT: &str = "ARENAOS-KERNEL-EXIT";
+/// Qualification image terminated successfully.
+pub const KERNEL_TESTPASS: &str = "ARENAOS-KERNEL-TESTPASS";
+/// Qualification image terminated with failures.
+pub const KERNEL_TESTFAIL: &str = "ARENAOS-KERNEL-TESTFAIL";
+/// Hang image announces deliberate silence.
+pub const KERNEL_HANG: &str = "ARENAOS-KERNEL-HANG";
+/// Normal image is now resident and idle.
+pub const KERNEL_IDLE: &str = "ARENAOS-KERNEL-IDLE";
+
+/// Guest test names (order matters: the guest runs them in this order and the
+/// parser requires exactly this set, each exactly once).
+pub const GUEST_TESTS: [&str; 13] = [
+    "post-exit-execution",
+    "handoff-magic-version-size",
+    "handoff-image-identity",
+    "handoff-memory-map",
+    "handoff-segment-layout",
+    "handoff-stack",
+    "handoff-framebuffer",
+    "handoff-acpi",
+    "framework-selfcheck",
+    "malformed-reject-magic",
+    "malformed-reject-version",
+    "malformed-reject-size",
+    "malformed-reject-flags",
+];
+
+/// Test-only QEMU exit values (`isa-debug-exit` value << 1 | 1).
+pub const EXIT_TEST_PASS_VALUE: u8 = 0x10; // status 33
+/// Qualification image reported a failed assertion.
+pub const EXIT_TEST_FAIL_VALUE: u8 = 0x11; // status 35
+/// Explicit panic path (matches the P00-E fixture convention).
+pub const EXIT_PANIC_VALUE: u8 = 0x1f; // status 63
+/// Fault-injection image reproduced the expected rejection.
+pub const EXIT_INJECT_OK_VALUE: u8 = 0x12; // status 37
+/// Fault-injection image failed to reject the malformed handoff.
+pub const EXIT_INJECT_FAIL_VALUE: u8 = 0x13; // status 39
+/// The kernel observed `test_behavior` inconsistent with its build.
+pub const EXIT_BEHAVIOR_FAIL_VALUE: u8 = 0x14; // status 41
