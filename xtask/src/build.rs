@@ -278,16 +278,16 @@ pub fn build_loader(repo: &Path, kind: &str, log: &mut BuildLog) -> Result<PathB
         "--target",
         crate::env::BOOT_TARGET,
     ];
-    let mut envs: Vec<(&str, String)> = vec![
+    // A fault loader compiles the corruption in; every other loader gets an
+    // empty token and therefore contains no corruption code at all.
+    let envs: Vec<(&str, String)> = vec![
         ("ARENA_KERNEL_KIND", kkind.to_string()),
         ("ARENA_KERNEL_ELF", elf.display().to_string()),
+        (
+            "ARENA_FAULT",
+            fault_token(kind).unwrap_or_default().to_string(),
+        ),
     ];
-    // A fault loader compiles the corruption in; every other loader does not
-    // even contain the string.
-    match fault_token(kind) {
-        Some(token) => envs.push(("ARENA_FAULT", token.to_string())),
-        None => envs.push(("ARENA_FAULT", String::new())),
-    }
     let start = Instant::now();
     let run = sys::stream("cargo", &args, Some(repo), &envs);
     let ms = start.elapsed().as_millis();

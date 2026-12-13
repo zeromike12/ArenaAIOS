@@ -177,7 +177,7 @@ pub fn check_qualification_kernel(repo: &Path) -> PurityReport {
 
 /// Check that each forbidden string is absent; returns missing/unreadable ones
 /// as problems so a caller can see exactly which check failed.
-fn check_absent(path: &Path, forbidden: &[&str], what: &str) -> PurityReport {
+fn check_absent(path: &Path, forbidden: &[&'static str], what: &str) -> PurityReport {
     let mut report = PurityReport {
         ok: true,
         problems: Vec::new(),
@@ -190,7 +190,6 @@ fn check_absent(path: &Path, forbidden: &[&str], what: &str) -> PurityReport {
             .push(format!("{what} artifact missing: {}", path.display()));
         return report;
     }
-    let statics: Vec<&'static str> = forbidden.to_vec();
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
         Err(e) => {
@@ -199,7 +198,7 @@ fn check_absent(path: &Path, forbidden: &[&str], what: &str) -> PurityReport {
             return report;
         }
     };
-    for needle in statics {
+    for needle in forbidden {
         if contains_bytes(&bytes, needle.as_bytes()) {
             report.ok = false;
             report

@@ -206,7 +206,7 @@ impl RunReport {
     }
 
     /// Write receipts + summary + manifest. Returns the summary path.
-    pub fn write_summary(mut self, expected: &[CaseSpec], out: &Path) -> Result<PathBuf, String> {
+    pub fn write_summary(self, expected: &[CaseSpec], out: &Path) -> Result<PathBuf, String> {
         let mut reasons = self.gate_reasons(expected);
         if self.commit_sha.len() < 40 || self.commit_sha == "unknown" {
             reasons.push(format!("commit identity missing ({})", self.commit_sha));
