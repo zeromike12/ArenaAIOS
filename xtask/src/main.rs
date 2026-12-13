@@ -19,7 +19,7 @@ fn run()->Result<(),String>{
 fn exec(program:&str,args:&[&str])->Result<(),String>{let status=Command::new(program).args(args).status().map_err(|e|format!("start {program}: {e}"))?;if status.success(){Ok(())}else{Err(format!("{program} {args:?} failed: {status}"))}}
 fn cargo(args:&[&str])->Result<(),String>{exec("cargo",args)}
 fn cargo_kernel(args:&[&str])->Result<(),String>{
- let status=Command::new("cargo").args(args).env("RUSTFLAGS","-C link-arg=-Tkernel/linker.ld").status().map_err(|e|format!("start cargo: {e}"))?;
+ let status=Command::new("cargo").args(args).env("RUSTFLAGS","-C relocation-model=static -C link-arg=-Tkernel/linker.ld").status().map_err(|e|format!("start cargo: {e}"))?;
  if status.success(){Ok(())}else{Err(format!("cargo kernel build {args:?} failed: {status}"))}
 }
 fn host_tests()->Result<(),String>{cargo(&["test","--locked","-p","arena-boot-abi"])?;exec("python3", &["tools/product-summary.py","--self-test","--mode","quick"])}
@@ -28,6 +28,9 @@ fn build_kernel(features:&str,label:&str)->Result<(),String>{
  let feat=if features.is_empty(){String::new()}else{features.to_owned()};
  if !feat.is_empty(){args.push("--features");args.push(&feat)}
  let started=Instant::now();cargo_kernel(&args)?;record_time(&format!("compile_{label}_ms"),started.elapsed().as_millis());
+ let elf=Command::new("readelf").args(["-h","target/x86_64-unknown-none/release/arena-kernel"]).output().map_err(|e|e.to_string())?;
+ let header=String::from_utf8_lossy(&elf.stdout);
+ if !elf.status.success() || !header.contains("Class:") || !header.contains("ELF64") || !header.contains("Type:") || !header.contains("EXEC") || !header.contains("Advanced Micro Devices X86-64") {return Err(format!("kernel ELF must be ELF64 x86-64 ET_EXEC; readelf says: {header}"))}
  fs::create_dir_all("out/bin").map_err(|e|e.to_string())?;
  fs::copy("target/x86_64-unknown-none/release/arena-kernel",format!("out/bin/kernel-{label}.elf")).map_err(|e|e.to_string())?;
  Ok(())
