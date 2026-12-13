@@ -104,7 +104,7 @@ elif CASE=="failure" and rc==35 and exactly(markers["handoff"]) and exactly(mark
 elif CASE=="panic" and rc==63 and exactly(markers["handoff"]) and exactly(markers["panic"]) and not any(x in lines for x in (markers["pass"],markers["failure"],markers["hang"])): classification="PANIC"
 elif CASE=="hang" and timed_out and rc==124 and exactly(markers["handoff"]) and exactly(markers["hang"]) and not any(x in lines for x in (markers["pass"],markers["failure"],markers["panic"])): classification="TIMEOUT"
 elif CASE=="malformed" and rc==35 and exactly(markers["entry"]) and exactly(markers["malformed"]) and markers["handoff"] not in lines: classification="REJECTED"
-elif CASE=="normal" and stopped_for_ready and exactly(markers["handoff"]) and exactly(markers["ready"]) and rc==-15: classification="NORMAL_READY"
+elif CASE=="normal" and stopped_for_ready and exactly(markers["handoff"]) and exactly(markers["ready"]) and rc in (0,-15): classification="NORMAL_READY"
 expected=EXPECTED[CASE]
 # Serial evidence must explicitly prove that kernel entry followed ExitBootServices.
 receipt={"schema_version":1,"product":"ArenaOS P00","case":CASE,"expected":expected,"classification":classification,
@@ -113,7 +113,7 @@ receipt={"schema_version":1,"product":"ArenaOS P00","case":CASE,"expected":expec
  "qemu_version":subprocess.check_output([qemu,"--version"],text=True).splitlines()[0],"firmware_sha256":sha(firmware),
  "image_path":IMAGE.relative_to(OUT).as_posix(),"image_sha256":image_sha,"boot_sha256":manifest["boot_sha256"],"kernel_sha256":manifest["kernel_sha256"],
  "serial_path":serial.relative_to(OUT).as_posix(),"serial_sha256":sha(serial) if serial.exists() else None,"stderr_path":stderr.relative_to(OUT).as_posix(),"debugcon_path":debug.relative_to(OUT).as_posix(),
- "qemu_exit_code":rc,"timed_out":timed_out,"duration_ms":elapsed,"timeout_budget_ms":BUDGET_MS,"command":cmd}
+ "qemu_exit_code":rc,"timed_out":timed_out,"stopped_for_ready":stopped_for_ready,"duration_ms":elapsed,"timeout_budget_ms":BUDGET_MS,"command":cmd}
 (OUT/f"{CASE}.json").write_text(json.dumps(receipt,indent=2,sort_keys=True)+"\n")
 print(f"product case={CASE} verdict={classification} qemu_exit={rc} duration_ms={elapsed} image_sha256={image_sha}")
 if classification!=expected: fail(f"expected {expected}, got {classification}; serial={serial}")

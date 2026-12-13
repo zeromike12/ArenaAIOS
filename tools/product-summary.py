@@ -4,7 +4,7 @@ import argparse, hashlib, json, os, pathlib, re, sys
 
 CASES={"success":("PASS",33,"ARENA-KERNEL TEST_PASS"),"failure":("FAILED",35,"ARENA-KERNEL TEST_FAIL intentional"),
        "panic":("PANIC",63,"ARENA-KERNEL PANIC"),"hang":("TIMEOUT",124,"ARENA-KERNEL TEST_HANG entered"),
-       "malformed":("REJECTED",35,"ARENA-KERNEL HANDOFF_REJECT version"),"normal":("NORMAL_READY",-15,"ARENA-KERNEL normal_boot=ready")}
+       "malformed":("REJECTED",35,"ARENA-KERNEL HANDOFF_REJECT version"),"normal":("NORMAL_READY",None,"ARENA-KERNEL normal_boot=ready")}
 QUICK={"success":CASES["success"]}
 HASH=re.compile(r"^[0-9a-f]{64}$")
 
@@ -30,7 +30,11 @@ def check(root,commit,mode):
   if not r:continue
   if r.get("classification")!=want: errors.append(f"{name}: classification mismatch")
   if r.get("expected")!=want: errors.append(f"{name}: expected verdict mismatch")
-  if r.get("qemu_exit_code")!=exit_code: errors.append(f"{name}: exit code mismatch")
+  if name=="normal":
+   if r.get("qemu_exit_code") not in (0,-15) or r.get("stopped_for_ready") is not True or r.get("timed_out") is not False:errors.append("normal: QEMU did not stop cleanly after READY")
+  elif r.get("qemu_exit_code")!=exit_code: errors.append(f"{name}: exit code mismatch")
+  if name!="normal" and r.get("timed_out")!=(name=="hang"):errors.append(f"{name}: timeout state mismatch")
+  if name!="normal" and r.get("stopped_for_ready") is not False:errors.append(f"{name}: unexpected host-stopped normal image marker")
   if r.get("commit_sha")!=commit:errors.append(f"{name}: stale commit identity")
   if r.get("backend_actual")!="tcg" or r.get("backend_requested")!="tcg":errors.append(f"{name}: backend mismatch")
   for key in ("image_sha256","boot_sha256","kernel_sha256","serial_sha256","firmware_sha256"):
@@ -70,7 +74,7 @@ def self_test():
   serial.write_text("ARENA-KERNEL entry post_exit_boot_services=true\nARENA-KERNEL HANDOFF_VALID version=1\nARENA-KERNEL MEMORY_MAP_VALID\nARENA-KERNEL FRAMEBUFFER_UNAVAILABLE\nARENA-KERNEL TEST_PASS\nARENA-BOOT TEST_STALE_MAP invalidate-key\nARENA-BOOT EBS_STALE_RETRY_PASS\n")
   meta={"case":"success","image_sha256":sha(image),"boot_path":str(boot),"boot_sha256":sha(boot),"kernel_path":str(kernel),"kernel_sha256":sha(kernel)}
   image.with_suffix(".img.json").write_text(json.dumps(meta))
-  good={"case":"success","expected":"PASS","classification":"PASS","qemu_exit_code":33,"commit_sha":"synthetic","backend_actual":"tcg","backend_requested":"tcg","image_path":str(image),"image_sha256":sha(image),"boot_sha256":sha(boot),"kernel_sha256":sha(kernel),"serial_path":str(serial),"serial_sha256":sha(serial),"firmware_sha256":"a"*64}
+  good={"case":"success","expected":"PASS","classification":"PASS","qemu_exit_code":33,"commit_sha":"synthetic","backend_actual":"tcg","backend_requested":"tcg","image_path":str(image),"image_sha256":sha(image),"boot_sha256":sha(boot),"kernel_sha256":sha(kernel),"serial_path":str(serial),"serial_sha256":sha(serial),"firmware_sha256":"a"*64,"timed_out":False,"stopped_for_ready":False}
   (root/"success.json").write_text(json.dumps(good))
   assert check(root,"synthetic","quick")["overall"]=="PASS"
   serial.write_text(serial.read_text()+"ARENA-KERNEL TEST_FAIL intentional\n");good["serial_sha256"]=sha(serial);(root/"success.json").write_text(json.dumps(good))
