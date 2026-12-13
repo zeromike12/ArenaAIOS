@@ -418,7 +418,8 @@ pub fn check_kernel_elf(elf: &Path) -> Result<Vec<String>, String> {
     }
     facts.push("elf64-exec-x86_64".into());
     let l = sys::run("readelf", &["-lW", &elf.display().to_string()], None, &[]);
-    let load_count = l.stdout.matches("LOAD").count();
+    let loads = parse_load_segments(&l.stdout)?;
+    let load_count = loads.len();
     if load_count == 0 || load_count > 8 {
         return Err(format!(
             "kernel {} has {load_count} PT_LOAD segments (expected 1..=8)",
@@ -426,6 +427,12 @@ pub fn check_kernel_elf(elf: &Path) -> Result<Vec<String>, String> {
         ));
     }
     facts.push(format!("pt_load={load_count}"));
+    // The loader maps whole pages, so two segments sharing a page is a
+    // rejection (and a real hazard: a second mapping of a page would zero-fill
+    // the first segment's bytes). Checking it here names the offending pair
+    // instead of surfacing later as an unexplained boot failure.
+    check_page_disjoint(&loads).map_err(|e| format!("kernel {}: {e}", elf.display()))?;
+    facts.push("segments-page-disjoint".into());
     let s = sys::run("readelf", &["-sW", &elf.display().to_string()], None, &[]);
     if !s.stdout.contains("_start") {
         return Err(format!("kernel {} has no _start symbol", elf.display()));
@@ -437,6 +444,70 @@ pub fn check_kernel_elf(elf: &Path) -> Result<Vec<String>, String> {
         facts.push("warning:segment-near-handoff".into());
     }
     Ok(facts)
+}
+
+/// One `PT_LOAD` segment as printed by `readelf -lW`.
+#[derive(Debug, Clone, Copy)]
+struct LoadSegment {
+    vaddr: u64,
+    memsz: u64,
+}
+
+/// Parse the `LOAD` rows of `readelf -lW`.
+///
+/// A row looks like:
+/// `  LOAD           0x001000 0x0000000001000000 0x0000000001000000`
+/// `                 0x00329f 0x00329f R E 0x1000`
+/// so the columns are matched by position after the `LOAD` tag rather than by
+/// whitespace guesses.
+fn parse_load_segments(readelf_stdout: &str) -> Result<Vec<LoadSegment>, String> {
+    let mut out = Vec::new();
+    for line in readelf_stdout.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("LOAD") else {
+            continue;
+        };
+        let cols: Vec<&str> = rest.split_whitespace().collect();
+        // offset, vaddr, paddr, filesz, memsz, ...
+        if cols.len() < 5 {
+            return Err(format!("cannot parse LOAD row: {line:?}"));
+        }
+        let num = |t: &str| -> Result<u64, String> {
+            let t = t.trim_start_matches("0x");
+            u64::from_str_radix(t, 16).map_err(|e| format!("bad hex {t:?} in {line:?}: {e}"))
+        };
+        out.push(LoadSegment {
+            vaddr: num(cols[1])?,
+            memsz: num(cols[4])?,
+        });
+    }
+    Ok(out)
+}
+
+/// Fail unless the page-aligned ranges of the segments are disjoint.
+fn check_page_disjoint(segments: &[LoadSegment]) -> Result<(), String> {
+    const PAGE: u64 = 4096;
+    let mut ranges: Vec<(u64, u64)> = segments
+        .iter()
+        .map(|s| {
+            let start = s.vaddr & !(PAGE - 1);
+            let end = (s.vaddr + s.memsz + PAGE - 1) & !(PAGE - 1);
+            (start, end)
+        })
+        .collect();
+    ranges.sort_unstable();
+    for pair in ranges.windows(2) {
+        let (a_start, a_end) = pair[0];
+        let (b_start, b_end) = pair[1];
+        if b_start < a_end {
+            return Err(format!(
+                "segments share a page: [{a_start:#x},{a_end:#x}) and \
+                 [{b_start:#x},{b_end:#x}); every output section must be \
+                 assigned in the linker script"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Verify the shape of a built loader EFI binary.
@@ -475,4 +546,52 @@ fn tail(stdout: &str, stderr: &str) -> String {
         s.push('\n');
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `readelf -lW` of the kernel that the loader rejected, verbatim except
+    /// for the surrounding rows. `.rodata` ends at 0x01004dc and `.got` starts
+    /// at 0x010044e0 — the bytes do not overlap, but both live in the page
+    /// starting at 0x01004000.
+    const REJECTED: &str = "\
+Program Headers:
+  Type           Offset   VirtAddr           PhysAddr           FileSiz  MemSiz   Flg Align
+  LOAD           0x001000 0x0000000001000000 0x0000000001000000 0x00329f 0x00329f R E 0x1000
+  LOAD           0x005000 0x0000000001004000 0x0000000001004000 0x0004dc 0x0004dc R   0x1000
+  LOAD           0x0054e0 0x00000000010044e0 0x00000000010044e0 0x000048 0x000048 RW  0x1000
+  LOAD           0x006000 0x0000000001005000 0x0000000001005000 0x000038 0x000038 RW  0x1000
+";
+
+    #[test]
+    fn rejects_the_layout_that_failed_on_hardware() {
+        let segs = parse_load_segments(REJECTED).expect("parse");
+        assert_eq!(segs.len(), 4);
+        let err = check_page_disjoint(&segs).expect_err("must reject");
+        assert!(err.contains("share a page"), "{err}");
+        assert!(err.contains("0x1004000"), "{err}");
+        assert!(err.contains("0x1005000"), "{err}");
+    }
+
+    #[test]
+    fn accepts_the_layout_once_got_moves_into_data() {
+        // `.got` merged into `.data` at 0x01005000, so each segment owns its
+        // own page.
+        const FIXED: &str = "\
+  LOAD           0x001000 0x0000000001000000 0x0000000001000000 0x00329f 0x00329f R E 0x1000
+  LOAD           0x005000 0x0000000001004000 0x0000000001004000 0x0004dc 0x0004dc R   0x1000
+  LOAD           0x006000 0x0000000001005000 0x0000000001005000 0x000080 0x000080 RW  0x1000
+";
+        let segs = parse_load_segments(FIXED).expect("parse");
+        check_page_disjoint(&segs).expect("page-disjoint layout must pass");
+    }
+
+    #[test]
+    fn parses_addresses_as_hex_not_decimal() {
+        let segs = parse_load_segments(REJECTED).expect("parse");
+        assert_eq!(segs[0].vaddr, 0x0100_0000);
+        assert_eq!(segs[1].memsz, 0x4dc);
+    }
 }
