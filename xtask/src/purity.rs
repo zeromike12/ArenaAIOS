@@ -95,6 +95,16 @@ pub fn file_contains(path: &Path, needle: &str) -> Result<bool, String> {
     Ok(contains_bytes(&bytes, needle.as_bytes()))
 }
 
+/// Index of the first occurrence of `needle` in `haystack`.
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
 /// Byte-level substring search (empty needle is never a match).
 fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     if needle.is_empty() || needle.len() > haystack.len() {
@@ -196,51 +206,42 @@ pub fn check_qualification_kernel(repo: &Path) -> PurityReport {
             report.problems.push(e);
         }
     }
-    // Diagnostic: say what the artifact *does* contain, so a failure to find a
-    // marker is never a silent "missing" without evidence of what was read.
+    // Diagnostic: report, for every required literal, the exact bytes that
+    // follow its marker in the artifact. This distinguishes "marker absent"
+    // from "marker present but not adjacent to its separator", which are
+    // different bugs and were previously indistinguishable.
     if !report.ok {
         if let Ok(bytes) = std::fs::read(&path) {
-            let ar = contains_bytes(&bytes, b"ARENAOS-");
-            report.problems.push(format!(
-                "diagnostic: file {} bytes, contains ARENAOS- prefix: {}",
-                bytes.len(),
-                ar
-            ));
-            for probe in [
-                "ARENAOS-TEST",
-                "ARENAOS-KERNEL",
+            report.problems.push(format!("diagnostic: file {} bytes", bytes.len()));
+            for marker_name in [
+                "ARENAOS-TEST-BEGIN",
+                "ARENAOS-TEST-PASS",
+                "ARENAOS-TEST-FAIL",
                 "ARENAOS-KERNEL-EXIT",
-                "suite-totals",
-                "post-exit-execution",
             ] {
-                let present = contains_bytes(&bytes, probe.as_bytes());
-                report.problems.push(format!("diagnostic: {probe:?} present={present}"));
-            }
-            // Every printable run containing "ARENAOS" or "test=" so a missing
-            // literal can be diagnosed from evidence instead of guessed at.
-            let mut runs: Vec<String> = Vec::new();
-            let mut start = None;
-            for (i, b) in bytes.iter().enumerate() {
-                let printable = (0x20..0x7f).contains(b);
-                match (printable, start) {
-                    (true, None) => start = Some(i),
-                    (false, Some(s0)) => {
-                        if i - s0 >= 6 {
-                            let text = String::from_utf8_lossy(&bytes[s0..i]).to_string();
-                            if text.contains("ARENAOS") || text.contains("test=") {
-                                runs.push(text);
-                            }
-                        }
-                        start = None;
+                let idx = find_bytes(&bytes, marker_name.as_bytes());
+                match idx {
+                    None => report
+                        .problems
+                        .push(format!("diagnostic: {marker_name} ABSENT")),
+                    Some(i) => {
+                        let from = i + marker_name.len();
+                        let to = (from + 24).min(bytes.len());
+                        let tail: String = bytes[from..to]
+                            .iter()
+                            .map(|b| {
+                                if (0x20..0x7f).contains(b) {
+                                    (*b as char).to_string()
+                                } else {
+                                    format!("<{b:02x}>")
+                                }
+                            })
+                            .collect();
+                        report.problems.push(format!(
+                            "diagnostic: {marker_name} at +{i} followed by {tail:?}"
+                        ));
                     }
-                    _ => {}
                 }
-            }
-            report
-                .problems
-                .push(format!("diagnostic: {} candidate strings", runs.len()));
-            for run in runs.iter().take(40) {
-                report.problems.push(format!("diagnostic-str: {run:?}"));
             }
         }
     }
