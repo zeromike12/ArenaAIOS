@@ -114,6 +114,10 @@ jobs:
           echo "accept_ms=${MS}" >> out/ci/timings.env
           echo "accept_rc=${RC}" >> out/ci/timings.env
           echo "::notice::product acceptance: rc=${RC} duration_ms=${MS}"
+          # Surface the gate's own reasons as annotations: this is the only
+          # channel reviewable from a restricted network, and a failing gate
+          # must explain itself without access to the job log.
+          python3 tools/annotate-gate.py out/phase/summary.json || true
           exit "$RC"
 
       # Independent verification of the exact archive being uploaded, using
