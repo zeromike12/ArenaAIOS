@@ -66,24 +66,30 @@ pub fn halt() {
     }
 }
 
-/// CPU vendor string (12 bytes) from CPUID leaves 0, filled at runtime.
+/// CPU vendor string (12 bytes) from CPUID leaf 0.
+///
+/// LLVM reserves `ebx` (it holds the GOT base in position-independent code), so
+/// `ebx` cannot be an operand. The canonical workaround: stash `rbx` in a
+/// scratch register, run `cpuid`, then `xchg` the result into the Rust variable
+/// and the original value back into `rbx`. The block therefore leaves `rbx`
+/// exactly as it found it. Vendor layout is `EBX, EDX, ECX`.
 pub fn cpu_vendor() -> [u8; 12] {
-    let mut out = [0u8; 12];
-    let mut ebx: u32;
-    let mut ecx: u32;
-    let mut edx: u32;
-    // SAFETY: CPUID leaf 0 is universally available on x86-64; llvm reserves
-    // ebx for position-independent code, hence the explicit registers.
+    let (ebx, edx, ecx): (u32, u32, u32);
+    // SAFETY: CPUID leaf 0 exists on every x86-64 CPU. Only the declared
+    // outputs and `ebx` (restored by the `xchg`) are modified.
     unsafe {
         core::arch::asm!(
+            "mov {saved:r}, rbx",
             "cpuid",
+            "xchg {saved:r}, rbx",
+            saved = out(reg) ebx,
             inout("eax") 0u32 => _,
-            lateout("ebx") ebx,
-            lateout("ecx") ecx,
-            lateout("edx") edx,
-            options(nomem, nostack, preserves_flags)
+            out("ecx") ecx,
+            out("edx") edx,
+            options(nomem, nostack),
         );
     }
+    let mut out = [0u8; 12];
     out[0..4].copy_from_slice(&ebx.to_le_bytes());
     out[4..8].copy_from_slice(&edx.to_le_bytes());
     out[8..12].copy_from_slice(&ecx.to_le_bytes());

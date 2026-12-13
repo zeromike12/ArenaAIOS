@@ -27,8 +27,8 @@
 //! user-visible loader UI, or a kernel that runs multiple cores. See
 //! `docs/BOOT-ABI.md` and `docs/LIMITATIONS.md`.
 
-#![no_std]
-#![no_main]
+#![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(test), no_main)]
 #![deny(missing_docs)]
 
 mod arch;
@@ -42,9 +42,12 @@ mod sha256;
 
 use arena_abi::marker;
 
-/// Kernel image code name, supplied by the build (`-*-image=...`).
-pub(crate) const fn image_kind() -> &'static str {
-    option_env!("ARENA_KERNEL_KIND").unwrap_or("unknown")
+/// Kernel image code name, supplied by the build (`ARENA_KERNEL_KIND`).
+pub(crate) fn image_kind() -> &'static str {
+    match option_env!("ARENA_KERNEL_KIND") {
+        Some(k) => k,
+        None => "unknown",
+    }
 }
 
 /// Kernel ELF bytes embedded at build time (see `kernel_blob.rs`).
@@ -60,6 +63,7 @@ pub(crate) fn embedded_kernel() -> &'static [u8] {
 /// # Safety
 ///
 /// Called by firmware with a valid image handle and system table pointer.
+#[cfg(not(test))]
 #[no_mangle]
 pub extern "efiapi" fn efi_main(
     image_handle: *mut core::ffi::c_void,
@@ -85,7 +89,7 @@ pub extern "efiapi" fn efi_main(
     // ExitBootServices.
     let st = unsafe { &*(system_table as *const efivar::SystemTable) };
     // SAFETY: same contract as above; the signature is checked first.
-    let sig = unsafe { st.hdr.signature };
+    let sig = st.hdr.signature;
     if sig != efivar::SYSTEM_TABLE_SIGNATURE {
         return failure("bad-system-table-signature");
     }
@@ -105,6 +109,7 @@ pub extern "efiapi" fn efi_main(
     }
 }
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
     serial::print(marker::KERNEL_PANIC);

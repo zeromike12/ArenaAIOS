@@ -65,7 +65,9 @@ pub unsafe fn run(
     image_handle: *mut core::ffi::c_void,
     st: &SystemTable,
     blob: &[u8],
-    kind: &str,
+    // `'static`: the kind is a compile-time constant from `option_env!`, and
+    // the handoff record keeps it for the boot's duration.
+    kind: &'static str,
 ) -> Outcome {
     // SAFETY: firmware guarantees a valid boot services table for the lifetime
     // of an application; dereferencing it before ExitBootServices is allowed.
@@ -393,7 +395,7 @@ struct CapturedMap {
 /// safe because nothing reads the map while it is being captured.
 fn capture_memory_map(bs: &BootServices) -> Result<CapturedMap, Outcome> {
     let buf_addr = elf_layout::LOADER_ARENA_BASE;
-    let mut size = MAP_BUFFER_BYTES;
+    let mut size;
     let mut key = 0usize;
     let mut descriptor_size = 0usize;
     let mut descriptor_version = 0u32;

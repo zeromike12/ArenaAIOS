@@ -150,6 +150,9 @@ pub fn digest(data: &[u8]) -> [u8; DIGEST_LEN] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::format;
+    use std::string::String;
+    use std::vec::Vec;
 
     fn hex(d: &[u8; 32]) -> String {
         let mut s = String::new();

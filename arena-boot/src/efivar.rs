@@ -188,7 +188,10 @@ const _: () = assert!(core::mem::offset_of!(BootServices, stall) == 248);
 const _: () = assert!(core::mem::offset_of!(BootServices, set_watchdog_timer) == 256);
 const _: () = assert!(core::mem::offset_of!(BootServices, locate_protocol) == 320);
 const _: () = assert!(core::mem::offset_of!(SystemTable, boot_services) == 96);
-const _: () = assert!(core::mem::offset_of!(SystemTable, configuration_table) == 120);
+// EFI_SYSTEM_TABLE: Hdr(24) + FirmwareVendor(8) + FirmwareRevision(4+4 pad) =
+// 40, then eight pointers (40..104), BootServices at 96, then
+// NumberOfTableEntries (usize, 8) at 104 and ConfigurationTable at 112.
+const _: () = assert!(core::mem::offset_of!(SystemTable, configuration_table) == 112);
 
 /// `EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE`.
 #[repr(C)]
