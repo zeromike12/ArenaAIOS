@@ -216,6 +216,32 @@ pub fn check_qualification_kernel(repo: &Path) -> PurityReport {
                 let present = contains_bytes(&bytes, probe.as_bytes());
                 report.problems.push(format!("diagnostic: {probe:?} present={present}"));
             }
+            // Every printable run containing "ARENAOS" or "test=" so a missing
+            // literal can be diagnosed from evidence instead of guessed at.
+            let mut runs: Vec<String> = Vec::new();
+            let mut start = None;
+            for (i, b) in bytes.iter().enumerate() {
+                let printable = (0x20..0x7f).contains(b);
+                match (printable, start) {
+                    (true, None) => start = Some(i),
+                    (false, Some(s0)) => {
+                        if i - s0 >= 6 {
+                            let text = String::from_utf8_lossy(&bytes[s0..i]).to_string();
+                            if text.contains("ARENAOS") || text.contains("test=") {
+                                runs.push(text);
+                            }
+                        }
+                        start = None;
+                    }
+                    _ => {}
+                }
+            }
+            report
+                .problems
+                .push(format!("diagnostic: {} candidate strings", runs.len()));
+            for run in runs.iter().take(40) {
+                report.problems.push(format!("diagnostic-str: {run:?}"));
+            }
         }
     }
     report
