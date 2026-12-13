@@ -312,13 +312,14 @@ fn rejects_bad_memory_map() {
 #[test]
 fn accepts_loader_reserved_regions_typed_as_loader_data() {
     // The loader reserves its regions with AllocatePages, so a real firmware
-    // map reports them as EfiLoaderData (type 4), not type 7. The ownership
-    // rule must accept both, otherwise every real boot would be rejected.
+    // map reports them as EfiLoaderData (type 2, per the specification's
+    // ordering), not type 7. The ownership rule must accept both, otherwise
+    // every real boot would be rejected.
     let mut arena = Arena::new(ARENA_SIZE);
     let mut info = valid_boot_info(&mut arena);
     let map = vec![
         MemoryDescriptor {
-            type_id: 4,
+            type_id: 2,
             physical_start: 0x0010_0000,
             virtual_start: 0x0010_0000,
             number_of_pages: 0xbd00,
@@ -761,4 +762,14 @@ fn exit_values_map_to_expected_statuses() {
     assert_eq!((marker::EXIT_INJECT_OK_VALUE << 1) | 1, 37);
     assert_eq!((marker::EXIT_INJECT_FAIL_VALUE << 1) | 1, 39);
     assert_eq!((marker::EXIT_BEHAVIOR_FAIL_VALUE << 1) | 1, 41);
+}
+
+#[test]
+fn memory_type_numbers_match_the_specification() {
+    // These values are the wire format between firmware and the kernel. They
+    // were once numbered one higher than the specification (EfiLoaderData was
+    // called 4, which is EfiBootServicesData), and every real boot was then
+    // rejected with `bad-memory-map`. Pin them against the spec's ordering.
+    assert_eq!(crate::validate::MEMORY_TYPE_LOADER_DATA, 2);
+    assert_eq!(crate::validate::MEMORY_TYPE_CONVENTIONAL, 7);
 }

@@ -217,7 +217,14 @@ pub const MEMORY_TYPE_CONVENTIONAL: u32 = 7;
 
 /// UEFI `EfiLoaderData` — what `AllocatePages` returns for the regions the
 /// loader reserves (image window, stack, handoff page, arena).
-pub const MEMORY_TYPE_LOADER_DATA: u32 = 4;
+///
+/// The specification numbers the memory types as
+/// `Reserved=0, LoaderCode=1, LoaderData=2, BootServicesCode=3,
+/// BootServicesData=4, ...`, so `EfiLoaderData` is **2**, not 4. An earlier
+/// value of 4 named `EfiBootServicesData` and made the kernel reject every
+/// real map with `bad-memory-map`, because no reserved region was ever of the
+/// type it was looking for.
+pub const MEMORY_TYPE_LOADER_DATA: u32 = 2;
 
 /// True when a descriptor type is memory the loader reserved and handed to the
 /// kernel (type 4) or free conventional RAM (type 7).
