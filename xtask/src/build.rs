@@ -185,7 +185,7 @@ pub fn build_kernel(
         args.push("--features");
         args.push(&feature_vec[0]);
     }
-    let mut envs: Vec<(&str, String)> = vec![
+    let envs: Vec<(&str, String)> = vec![
         ("ARENA_KERNEL_KIND", kind.to_string()),
         ("ARENA_KERNEL_SOURCE_SHA256", sha.clone()),
         ("ARENA_KERNEL_BUILD_KIND", kind.to_string()),

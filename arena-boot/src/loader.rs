@@ -76,7 +76,9 @@ static mut EARLY_MAP_SCRATCH: EarlyMapScratch = EarlyMapScratch([0; MAP_BUFFER_B
 /// reference to the `static mut` is ever created; only the firmware, through a
 /// documented call, writes through it.
 fn early_map_scratch() -> *mut EfiMemoryDescriptor {
-    core::ptr::addr_of_mut!(EARLY_MAP_SCRATCH.0) as *mut EfiMemoryDescriptor
+    // SAFETY: no reference is created and no aliasing `&mut` exists; the
+    // address is only ever handed to firmware on a failure path.
+    unsafe { core::ptr::addr_of_mut!(EARLY_MAP_SCRATCH.0) as *mut EfiMemoryDescriptor }
 }
 const SEGMENTS_ARENA_OFFSET: u64 = 512 * 1024;
 
@@ -436,7 +438,7 @@ fn reserve(
         if again == efivar::EFI_SUCCESS && target == addr {
             serial::print(marker::BOOT);
             serial::print(" stage=reserve-reclaimed");
-            serial::print_kv(" pages", reclaimed);
+            serial::print_kv(" pages", reclaimed as u64);
             serial::print_kv_hex(" start", addr);
             serial::print("\n");
             return Ok(());
@@ -449,7 +451,7 @@ fn reserve(
     serial::print(" status=");
     serial::print_hex(status as u64);
     serial::print_kv(" pages", pages as u64);
-    serial::print_kv(" reclaimed", reclaimed);
+    serial::print_kv(" reclaimed", reclaimed as u64);
     serial::print("\n");
     // A failed AllocateAddress reports only EFI_NOT_FOUND, which says the range
     // is occupied but not by what. On a boot with no other evidence channel

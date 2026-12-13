@@ -423,6 +423,7 @@ pub fn phase_cases() -> Vec<CaseSpec> {
 }
 
 /// Quick-lane case set: qualification + panic probe only.
+#[cfg(test)]
 pub fn quick_cases() -> Vec<CaseSpec> {
     let mut cases = phase_cases();
     cases.retain(|c| matches!(c.family, CaseFamily::Qualify | CaseFamily::Panic));

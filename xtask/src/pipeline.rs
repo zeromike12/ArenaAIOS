@@ -44,10 +44,6 @@ fn get_flag(args: &[String], name: &str) -> Option<String> {
         .and_then(|i| args.get(i + 1).cloned())
 }
 
-fn has_flag(args: &[String], name: &str) -> bool {
-    args.iter().any(|a| a == name)
-}
-
 fn git_sha(repo: &Path) -> String {
     let r = sys::run("git", &["rev-parse", "HEAD"], Some(repo), &[]);
     if r.success() {
@@ -148,8 +144,10 @@ fn do_build(repo: &Path, full: bool, timings: &mut Vec<TimingSample>) -> Result<
     purity_notes.push(format!("loader-normal: {}", loader_facts.join(" ")));
     let pk = purity::check_production_kernel(repo);
     let pl = purity::check_production_loader(repo);
-    purity_notes.push(format!("purity kernel: ok={}", pk.ok));
-    purity_notes.push(format!("purity loader: ok={}", pl.ok));
+    // Record *what* was audited, not just the verdict: a passing purity check
+    // is only meaningful if it names the file it read.
+    purity_notes.push(format!("purity kernel: ok={} files={:?}", pk.ok, pk.checked));
+    purity_notes.push(format!("purity loader: ok={} files={:?}", pl.ok, pl.checked));
     if !pk.ok || !pl.ok {
         return Err(format!(
             "product purity check failed: {:?} {:?}",
