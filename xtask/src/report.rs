@@ -136,10 +136,29 @@ fn case_json(rec: &CaseRecord) -> Json {
         let keep = boot_lines.len() - 40;
         boot_lines.drain(..keep);
     }
+    // QEMU's own diagnostics, when it produced any: an empty serial plus a
+    // QEMU error is a completely different failure from an empty serial with
+    // silent QEMU, and only the latter implicates the image.
+    let qemu_stderr = std::fs::read_to_string(
+        rec.serial_path.with_file_name(format!(
+            "{}.qemu.stderr.log",
+            rec.serial_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("unknown")
+        )),
+    )
+    .unwrap_or_default();
+    let stderr_tail: String = {
+        let lines: Vec<&str> = qemu_stderr.lines().filter(|l| !l.trim().is_empty()).collect();
+        let start = lines.len().saturating_sub(6);
+        lines[start..].join(" | ")
+    };
     Json::obj()
         .set("id", rec.spec.id.clone())
         .set("family", family)
         .set("boot_lines", Json::Arr(boot_lines))
+        .set("qemu_stderr_tail", stderr_tail)
         .set("expected_status", rec.spec.expect_status)
         .set("actual_status", rec.qemu_status)
         .set("timed_out", rec.timed_out)

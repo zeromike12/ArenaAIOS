@@ -69,6 +69,10 @@ def main(argv):
             ),
         )
     for case in cases:
+        err = case.get("qemu_stderr_tail") or ""
+        if err:
+            annotate("error", f"qemu-stderr {case.get('id')}", err[:1500])
+    for case in cases:
         lines = case.get("boot_lines") or []
         if lines:
             annotate(
