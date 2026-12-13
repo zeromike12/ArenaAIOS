@@ -1,0 +1,8 @@
+# P00-E: pinned Rust toolchain for every build in this repository.
+# Provisioned by tools/bootstrap.sh; inspected by tools/doctor.sh.
+# Prefer stable; a nightly pin requires documented technical justification (ADR).
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+targets = ["x86_64-unknown-none", "x86_64-unknown-uefi"]
+components = ["rust-src", "llvm-tools", "rustfmt", "clippy"]
