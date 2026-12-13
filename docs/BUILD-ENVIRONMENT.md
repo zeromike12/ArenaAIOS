@@ -7,9 +7,7 @@ require a locally installed compiler or emulator when it has access to an
 approved remote environment capable of producing genuine build and guest
 execution evidence.**
 
-Status: P00-E infrastructure. The fixtures under `infra/` are **CI fixtures,
-NOT the ArenaOS kernel** or any product code. Original P00 kernel work has not
-started; C must review this infrastructure first.
+Status: approved P00-E infrastructure plus the P00 product implementation candidate. The fixtures under `infra/` remain **CI fixtures, NOT the ArenaOS kernel** or product code; P00 product evidence is collected separately under the full and quick workflows. Both infrastructure qualification and actual ArenaOS guest testing are mandatory.
 
 ## Pinned environment
 
@@ -33,31 +31,22 @@ host system changes.
 ## Canonical commands (identical locally and in CI)
 
 ```bash
-# Provision (idempotent; safe to rerun; no downloads when already provisioned)
-tools/bootstrap.sh                 # flags: --skip-rust, --skip-apt
+# Environment inspection; it never installs packages
+./tools/doctor.sh
 
-# Inspect environment: versions, targets, QEMU, firmware, acceleration, gaps
-tools/doctor.sh                    # exit 0 = ready; exit 1 = MISSING list
+# Canonical product task runner (the doctor subcommand delegates to above)
+cargo run --locked --release -p xtask -- doctor
+cargo run --locked --release -p xtask -- build   # normal kernel + loader + image
+cargo run --locked --release -p xtask -- run     # normal OVMF/TCG boot smoke
+cargo run --locked --release -p xtask -- quick   # ABI/evidence host tests + product guest pass
+cargo run --locked --release -p xtask -- guest   # full genuine guest matrix
+cargo run --locked --release -p xtask -- accept  # complete P00 phase acceptance
 
-# Build the infrastructure fixtures (same commands in CI)
-cargo build --release -p fixture-freestanding \
-  --target x86_64-unknown-none    --manifest-path infra/Cargo.toml
-cargo build --release -p fixture-uefi-app \
-  --target x86_64-unknown-uefi    --manifest-path infra/Cargo.toml
-
-# Boot one fixture case under QEMU/OVMF (TCG) with a JSON receipt
-#   <case>: success | fail | hang     <expect>: PASS | FAILED | TIMEOUT
-./infra/run-case.sh success \
-  infra/target/x86_64-unknown-uefi/release/success.efi \
-  out/qualification PASS 90
+# Idempotent provisioning, when authorized on the selected host
+./tools/bootstrap.sh
 ```
 
-Timing helper used by every measured step: `tools/timed.sh <label> <timings-file> -- <cmd>`
-(appends `<label>_ms` / `<label>_rc`).
-
-When P00 lands, its canonical `doctor/build/run/quick/guest/phase` runner
-(per `docs/TESTING.md`) sits on top of this same environment; the fixture
-commands above are P00-E scope only.
+The P00-E fixtures remain separate and are still executed by the CI workflow; the above product runner does not replace them. Timing helper: `tools/timed.sh <label> <timings-file> -- <cmd>` appends `<label>_ms` / `<label>_rc`. The full product runner records kernel compilation (cold + warm no-op), variant compilation, each image construction, each guest execution, and acceptance wall time under `out/qualification/product/`.
 
 ## Environment diagnosis is bounded
 
@@ -82,11 +71,12 @@ binaries, or unrelated hosts. That is wasted effort and a supply-chain risk.
   contributions never execute them (`docs/**`, `agents/**`, `**.md`-only
   pushes are ignored).
 - **Routine vs. full:** `.github/workflows/quick.yml` (push to `arena/**`
-  and `main`, plus dispatch) runs provisioning, doctor, locked builds,
-  classifier regression tests and the success + intentional-failure guest
-  cases **without the 30 s hang case** — fast branch iteration. The full
-  gate keeps every check (including the hang) and is the only source of
-  accepted qualification evidence; quick never replaces or weakens it.
+  and `main`, plus dispatch) runs provisioning, doctor, locked P00-E builds
+  and fixture guest cases, then `xtask quick` adds ABI/evidence host
+  regressions and a genuine ArenaOS success guest with stale-key EBS retry.
+  The full gate preserves all P00-E fixtures and adds product success,
+  failure, panic, guest-started timeout, malformed-handoff rejection and
+  normal image READY. Product quick never replaces or weakens the full gate.
 - **Fresh evidence each run:** `rm -rf out` at job start — stale output
   from earlier runs can never satisfy a new qualification.
 - **Least privilege:** `permissions: contents: read`. No secrets are used, and
@@ -103,7 +93,11 @@ binaries, or unrelated hosts. That is wasted effort and a supply-chain risk.
   receipts, raw serial logs, OVMF debugcon logs, QEMU stderr, ESP images,
   `readelf`/`file`/`objdump` outputs, `test-classify.log`,
   `Cargo.lock.after-build`, `artifact-hashes.sha256` (paths relative to the
-  artifact root), `summary.json`.
+  artifact root), `summary.json`, and `product/` containing every ArenaOS
+  loader/kernel variant, boot image + sidecar identity, per-case raw logs and
+  receipts, build/guest timings, `product-hashes.sha256`, and the independent
+  `verify-product.sh`. The outer summary and verifier require this product
+  evidence, so fixtures cannot yield an acceptance pass by themselves.
 
 ### What the run proves (and how)
 
@@ -116,7 +110,12 @@ binaries, or unrelated hosts. That is wasted effort and a supply-chain risk.
 | 5 | Machine-verifiable success | QEMU exit status **33** (`isa-debug-exit` value `0x10` → `(v<<1)|1`) **and** exact serial marker `P00E-FIXTURE-PASS` **and** receipt `classification=PASS`. |
 | 6 | Failure detection | Fixture `fail` signals exit **35**; runner must classify `FAILED`; any `PASS` classification fails the CI step. |
 | 7 | Timeout behavior | Fixture `hang` never signals; outer `timeout` kills QEMU; runner must classify `TIMEOUT`; a pass classification fails the CI step. |
-| 8 | Evidence retrieval | Artifacts downloadable with `gh run download <id> --name p00e-qualification-a<N>`; `artifact-hashes.sha256` enables independent verification. |
+| 8 | Evidence retrieval | Artifact includes outer manifest plus independently verified product manifest and complete hashed product binaries/images/logs. |
+| 9 | Original UEFI loader and separate kernel | `xtask accept` boots the product PE loader, loads `kernel.elf`, exits boot services and asserts exact post-EBS kernel markers. |
+| 10 | Handoff + metadata | Kernel validates ABI version/size, UEFI descriptor stride/version/ranges and optional GOP metadata; receipts require the matching markers. |
+| 11 | Product failure behavior | Separate real images qualify fail, panic/isa-debug-exit, guest-started timeout and malformed-handoff rejection; contradictory/missing/duplicate/stale evidence is a gate failure. |
+| 12 | Normal product boot | Uninstrumented image reaches `ARENA-KERNEL normal_boot=ready` and is stopped by the host harness; it does not use the test exit path. |
+| 13 | Artifact retrieval | Full artifacts downloadable with `gh run download <id> --name p00e-qualification-a<N>`; both nested and outer SHA-256 manifests are independently checked. |
 
 Classification (`infra/classify.sh`, host-testable) is derived from the real
 QEMU exit status **and exact whole-line serial markers** (CR-normalized) —

@@ -29,7 +29,8 @@ bad() { printf '[verify] FAIL: %s\n' "$*" >&2; FAIL=1; }
 # ---- required files --------------------------------------------------------
 for f in \
   bin/fixture-freestanding bin/success.efi bin/fail.efi bin/hang.efi \
-  doctor.log timings.env verify-artifact.sh; do
+  doctor.log timings.env verify-artifact.sh \
+  product/product-summary.json product/product-hashes.sha256 product/verify-product.sh; do
   [ -f "$f" ] && ok "present: $f" || bad "missing: $f"
 done
 
@@ -45,6 +46,14 @@ if sha256sum -c --quiet artifact-hashes.sha256; then
   ok "sha256sum -c: all $(wc -l < artifact-hashes.sha256) manifest entries match"
 else
   bad "sha256sum -c reported mismatches"
+fi
+
+# Verify the independently manifested genuine product evidence as well as the
+# outer P00-E infrastructure archive.
+if bash product/verify-product.sh product "$MODE"; then
+  ok "ArenaOS product evidence verified"
+else
+  bad "ArenaOS product evidence verification failed"
 fi
 
 # ---- summary verdict -------------------------------------------------------

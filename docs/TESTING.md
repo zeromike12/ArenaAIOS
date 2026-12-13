@@ -6,7 +6,7 @@ Fast enough to run constantly, rigorous enough to trust. Design for finite agent
 
 ## Canonical commands (contract for P00)
 
-One runner, ideally `cargo xtask` or a single documented equivalent approved by C: `doctor`, `build`, `run`, `test --lane quick`, `test --lane guest`, `test --lane phase`, `test --lane release`. P00 must implement doctor/build/run/quick/guest/phase with real scoped tests; release may explicitly return unsupported until defined (never green placeholder). Commands accept a documented backend and case filter when applicable. Setup installs pinned artifacts explicitly; normal runs require no internet. Provide a single CI entrypoint using same runner.
+The canonical runner is `cargo run --locked --release -p xtask -- <command>`: `doctor`, `build`, `run`, `quick`, `guest`, and `accept` (phase acceptance). Release packaging remains undefined and is not a green placeholder. Product guest claims use QEMU/OVMF with explicit TCG; the infrastructure fixtures are run separately by the established CI scripts. Setup installs pinned artifacts explicitly; normal runs require no internet.
 
 | Lane | Proposed warm target | Hard initial budget | Contents |
 |---|---:|---:|---|
@@ -20,6 +20,12 @@ These are engineering targets, not measured results or promises; cold setup/buil
 ## Approved engineering environment (P00-E)
 
 An agent does not require a locally installed compiler or emulator if it has access to an approved remote environment capable of producing genuine build and guest execution evidence. Environment diagnosis must be bounded: use the established infrastructure (`tools/bootstrap.sh`, `tools/doctor.sh`, `.github/workflows/qualification.yml`; see `docs/BUILD-ENVIRONMENT.md`) rather than repeatedly searching for alternative toolchain sources. The qualification workflow provisions pinned Rust (`rust-toolchain.toml`), the `x86_64-unknown-none` and `x86_64-unknown-uefi` targets, QEMU/OVMF (TCG explicitly selected) and disk-image utilities on Ubuntu 24.04, and runs the same repository commands a local agent would run. All original testing integrity and acceptance requirements remain in effect for remote evidence: raw logs, receipts, artifact hashes, negative cases, timeouts and measured timings are mandatory exactly as for local runs, and a written workflow without an executed run is not evidence. Fixtures under `infra/` are CI fixtures, not the kernel.
+
+## P00 product matrix and evidence
+
+`cargo run --locked --release -p xtask -- quick` runs host-only shared-ABI and fail-closed evidence regressions plus a genuine success boot. `guest` and `accept` run the full product matrix: success with deliberate stale `ExitBootServices` key/retry, intentional kernel failure, deliberate panic, guest-started timeout, malformed versioned handoff rejection, and normal product image READY smoke. Normal, test and malformed images are distinct identities. The kernel checks map descriptor invariants and framebuffer metadata; marker-only host tests are never guest evidence. Each QEMU receipt contains tested commit, actual/requested TCG backend, fixed machine, QEMU/OVMF identity, loader/kernel/image/serial hashes, exit result, timeout budget, command and raw serial/debug/QEMU logs.
+
+The product verdict parser rejects contradictory or duplicate markers, wrong exits, missing/extra case receipts, stale commit/image/component/log identity, wrong image labels and incomplete artifacts. `tools/product-summary.py --self-test` is explicitly host-synthetic and tests rejection of missing, duplicate, wrong-result, stale-image and incorrect-image inputs. The product archive has its own SHA-256 manifest and `verify-product.sh`; the P00-E outer summary and artifact verifier require this independent product gate. A successful P00-E fixture run alone is not acceptance. CI runs product quick on branch pushes and the full product matrix alongside (not instead of) P00-E qualification.
 
 ## Strategy
 

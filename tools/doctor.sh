@@ -7,7 +7,7 @@ set -uo pipefail
 # firmware paths, acceleration capabilities and missing dependencies as
 # grep-able `key=value` lines. Diagnosis only — never installs anything.
 #
-# Exit 0 when the environment can build fixtures and run guest cases;
+# Exit 0 when the environment can build the pinned targets and run fixture/product guest cases;
 # exit 1 with `doctor_result=MISSING:...` listing every gap.
 #
 # Bounded diagnosis rule: run this once, then either fix the listed gaps with
@@ -227,7 +227,7 @@ fi
 # ---- verdict ----------------------------------------------------------------
 if [ "${#MISSING[@]}" -eq 0 ]; then
   kv doctor_result OK
-  echo "doctor: OK — environment can build fixtures and run guest cases"
+  echo "doctor: OK — environment can build the pinned targets and run fixture/product guest cases"
   exit 0
 else
   kv doctor_result "MISSING:${MISSING[*]}"

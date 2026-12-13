@@ -37,6 +37,10 @@ Choose simple structures and correct algorithms, then profile. Avoid blanket zer
 
 New language/compiler, custom boot firmware, full POSIX, broad GPU drivers, Wi-Fi, gaming, hypervisor, model inference, browser, package ecosystem, custom filesystems without rationale, general ARM port, entire Unix tool suite. No desktop running on a host OS counted as an ArenaOS desktop. No source reuse from the former project.
 
+## P00 implementation contract
+
+The current P00 candidate defines the concrete UEFI-to-kernel interface in `docs/P00-FOUNDATION.md` and records the reversible choices in `docs/decisions/ADR-0002-p00-boot-contract.md`. It is limited to x86-64 UEFI, separate ELF64 kernel, versioned handoff, memory-map/GOP capture, EBS and serial test evidence. These concrete P00 assumptions do not change the later roadmap gates: no allocator, scheduler, IDT/TSS, user mode, driver framework, desktop or Linux personality is implemented here. Review the ELF physical address and identity-map assumption before P02; the handoff v1 remains stable unless an approved ABI revision is recorded.
+
 ## Architecture decision record policy
 
 Each ADR: ID, status, context, constraints, alternatives (incl. simplest), decision, consequences, affected interfaces/tests and reconsideration trigger. Early choices requiring M review: license; native syscall and capability semantics; filesystem; driver privilege split; graphics protocol; Linux runtime target; physical reference hardware; model/provider integration. Prioritize reversible decisions; do not write speculative implementation.

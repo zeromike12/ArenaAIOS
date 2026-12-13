@@ -1,0 +1,21 @@
+[package]
+name = "arena-kernel"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+arena-boot-abi = { path = "../crates/boot-abi" }
+
+[features]
+default = []
+test-guest = []
+test-failure = []
+test-panic = []
+test-hang = []
+test-malformed-handoff = []
+
+[[bin]]
+name = "arena-kernel"
+path = "src/main.rs"
+test = false
+bench = false

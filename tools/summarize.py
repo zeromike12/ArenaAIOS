@@ -44,6 +44,7 @@ MODES = {
             "bin/fixture-freestanding", "bin/success.efi", "bin/fail.efi", "bin/hang.efi",
         ],
         "serials": ["serial-success.log", "serial-fail.log", "serial-hang.log"],
+        "product_cases": ["success", "failure", "panic", "hang", "malformed", "normal"],
     },
     "quick": {
         "expects": {"success": ("PASS", 33), "fail": ("FAILED", 35)},
@@ -57,6 +58,7 @@ MODES = {
             "bin/fixture-freestanding", "bin/success.efi", "bin/fail.efi", "bin/hang.efi",
         ],
         "serials": ["serial-success.log", "serial-fail.log"],
+        "product_cases": ["success"],
     },
 }
 
@@ -234,11 +236,47 @@ def main() -> int:
     if timings.get("lock_drift") != "false":
         reasons.append(f"lock_drift={timings.get('lock_drift')!r} (must be 'false')")
 
+    # --- product verdict is an independent mandatory gate -----------------
+    product_root = os.path.join(OUT, "product")
+    product_mode = args.mode
+    product_cases = spec["product_cases"]
+    product_expected = set(product_cases)
+    product_summary_path = os.path.join(product_root, "product-summary.json")
+    try:
+        with open(product_summary_path, encoding="utf-8") as f:
+            product_summary = json.load(f)
+        if product_summary.get("overall") != "PASS" or product_summary.get("mode") != product_mode:
+            reasons.append(f"product summary not PASS for {product_mode}")
+        if product_summary.get("commit_sha") != env_sha:
+            reasons.append("product summary commit does not match workflow commit")
+        if set((product_summary.get("cases") or {}).keys()) != product_expected:
+            reasons.append("product summary case set mismatch")
+        verifier = subprocess.run(["bash", os.path.join(product_root, "verify-product.sh"), product_root, product_mode],
+                                  text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if verifier.returncode != 0:
+            reasons.append(f"product artifact verifier failed: {verifier.stdout[-2000:]}")
+    except (OSError, ValueError) as e:
+        reasons.append(f"product summary missing/invalid: {e}")
+
+    product_files = ["product/product-summary.json", "product/product-hashes.sha256", "product/verify-product.sh",
+                     "product/timings.env"]
+    product_files += [f"product/{c}.json" for c in product_cases]
+    image_labels = ["normal", "success"] if args.mode == "quick" else ["normal", "success", "failure", "panic", "hang", "malformed"]
+    product_files += [f"product/images/{c}.img" for c in image_labels]
+    product_files += [f"product/images/{c}.img.json" for c in image_labels]
+    product_files += [f"product/bin/kernel-{c}.elf" for c in image_labels]
+    product_files += ["product/bin/boot-normal.efi", "product/bin/boot-success.efi"]
+    if args.mode == "full":
+        product_files += ["product/bin/boot-malformed.efi"]
+    for c in product_cases:
+        product_files += [f"product/raw/serial-{c}.log", f"product/raw/qemu-{c}.stderr", f"product/raw/debugcon-{c}.log"]
+
     # --- mandatory files in this artifact ---------------------------------
     required_files = (
         spec["binaries"]
         + spec["serials"]
         + [f"receipts/{c}.json" for c in expects]
+        + product_files
         + ["doctor.log", "timings.env", "summary.json", "verify-artifact.sh"]
     )
     for rel in required_files:
