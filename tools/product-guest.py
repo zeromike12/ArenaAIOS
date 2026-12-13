@@ -15,7 +15,14 @@ def sha(path):
         for block in iter(lambda:f.read(1024*1024),b""): h.update(block)
     return h.hexdigest()
 
-def fail(msg): raise SystemExit(f"product guest FAIL case={CASE}: {msg}")
+def fail(msg):
+    print(f"product guest FAIL case={CASE}: {msg}",file=sys.stderr)
+    for label,var in (("serial",globals().get("serial")),("qemu-stderr",globals().get("stderr")),("debugcon",globals().get("debug"))):
+        try:
+            p=pathlib.Path(var)
+            if p.is_file(): print(f"--- {label} ({p}) ---\n"+p.read_text(errors="replace")[-1800:],file=sys.stderr)
+        except Exception: pass
+    raise SystemExit(1)
 if not IMAGE.is_file(): fail(f"image missing: {IMAGE}")
 sidecar=IMAGE.with_suffix(IMAGE.suffix+".json")
 try: manifest=json.loads(sidecar.read_text())
