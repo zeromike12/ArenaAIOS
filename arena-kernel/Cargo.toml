@@ -1,0 +1,20 @@
+[package]
+name = "arena-kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "ArenaOS original freestanding kernel: validates the boot handoff, runs guest qualification, idles normally"
+
+[[bin]]
+name = "arena-kernel"
+path = "src/main.rs"
+
+[dependencies]
+arena-abi = { path = "../arena-abi" }
+
+[features]
+# Test-only terminator (isa-debug-exit). Qualification, hang and fault
+# images are built with it; the production image (arenaos.img) is built
+# without it, and `xtask` proves the exit port is not referenced there.
+test-exit = []

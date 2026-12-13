@@ -1,0 +1,10 @@
+[package]
+name = "arena-boot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "ArenaOS original UEFI bootloader: embeds, validates, maps and transfers control to the kernel ELF"
+
+[dependencies]
+arena-abi = { path = "../arena-abi" }
