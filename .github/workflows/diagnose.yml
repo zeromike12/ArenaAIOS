@@ -1,0 +1,112 @@
+name: Diagnose (developer aid)
+
+# Temporary: surfaces compiler diagnostics through check-run annotations,
+# which is the only evidence channel this environment can read. Not part of
+# the product gate; deleted before the P00 review.
+on:
+  push:
+    branches:
+      - 'arena/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: diagnose-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: build diagnostics
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Cache Rust toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.rustup
+            ~/.cargo
+          key: ${{ runner.os }}-rust-${{ hashFiles('rust-toolchain.toml') }}
+
+      - name: Bootstrap
+        run: ./tools/bootstrap.sh
+
+      - name: Annotate host-target diagnostics
+        run: |
+          set +e
+          cargo build --workspace --all-targets --locked > out.build.log 2>&1
+          RC=$?
+          python3 - <<'PY'
+import json, os, re, urllib.request
+lines = open('out.build.log', errors='replace').read().splitlines()
+# Collect compiler diagnostics with a file:line:col prefix.
+cur = []
+diags = []
+for ln in lines:
+    m = re.match(r'^(error(\[[A-Za-z0-9]+\])?|warning: unused)\b', ln)
+    if m and cur:
+        diags.append(cur)
+        cur = []
+    if m or cur:
+        cur.append(ln)
+    if len(cur) > 40:
+        diags.append(cur)
+        cur = []
+if cur:
+    diags.append(cur)
+errs = [d for d in diags if d[0].startswith('error')]
+print(f"::notice::diagnostics: {len(diags)} groups, {len(errs)} errors")
+for d in errs[:40]:
+    head = d[0][:400]
+    tail = ' / '.join(x.strip() for x in d[1:12])[:1200]
+    print(f"::error title=build::{head} >>> {tail}")
+PY
+          exit 0
+
+      - name: Annotate kernel target diagnostics
+        run: |
+          set +e
+          cargo build -p arena-kernel --target x86_64-unknown-none --release --locked > out.kernel.log 2>&1
+          cargo build -p arena-boot --target x86_64-unknown-uefi --release --locked > out.boot.log 2>&1
+          python3 - <<'PY'
+import re
+def emit(path, tag):
+    try:
+        lines = open(path, errors='replace').read().splitlines()
+    except OSError:
+        return
+    cur, diags = [], []
+    for ln in lines:
+        if re.match(r'^error\b', ln) and cur:
+            diags.append(cur); cur = []
+        if re.match(r'^error\b', ln) or cur:
+            cur.append(ln)
+        if len(cur) > 40:
+            diags.append(cur); cur = []
+    if cur:
+        diags.append(cur)
+    print(f"::notice::{tag}: {len(diags)} error groups")
+    for d in diags[:40]:
+        head = d[0][:400]
+        tail = ' / '.join(x.strip() for x in d[1:12])[:1200]
+        print(f"::error title={tag}::{head} >>> {tail}")
+emit('out.kernel.log', 'kernel')
+emit('out.boot.log', 'loader')
+PY
+          exit 0
+
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: diag-${{ github.run_attempt }}
+          path: |
+            out.build.log
+            out.kernel.log
+            out.boot.log
+          if-no-files-found: warn
+          retention-days: 3
