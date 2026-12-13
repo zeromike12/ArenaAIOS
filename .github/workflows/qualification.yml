@@ -109,6 +109,16 @@ jobs:
             echo "doctor_ms=${MS}"
             echo "doctor_rc=${RC}"
           } >> out/qualification/timings.env
+          # Route the full report through an annotation: sandbox egress blocks
+          # log/artifact download hosts, while annotations stay readable via
+          # api.github.com and the run page.
+          if [ "$RC" -ne 0 ]; then
+            MSG=$(python3 -c 'import sys; print(sys.stdin.read().strip().replace("%","%25").replace("\n","%0A"))' < out/qualification/doctor.log)
+            echo "::error::Environment doctor failed (rc=$RC):%0A${MSG}"
+          else
+            RES=$(grep '^doctor_result=' out/qualification/doctor.log || true)
+            echo "::notice::doctor ${RES}"
+          fi
           exit "$RC"
 
       - name: Compile freestanding fixture (cold)

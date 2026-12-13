@@ -168,6 +168,10 @@ def main() -> int:
             "ref": os.environ.get("GITHUB_REF", ""),
         },
         "cache_hit": timings.get("cache_hit"),
+        "cache_state": {
+            "true": "hit",
+            "false": "hit(stale-key)",
+        }.get(timings.get("cache_hit", ""), "miss"),
         "timings": {
             "bootstrap_1_ms": as_int(timings.get("bootstrap_1_ms")),
             "bootstrap_2_ms": as_int(timings.get("bootstrap_2_ms")),
@@ -230,6 +234,32 @@ def main() -> int:
     if step_summary:
         with open(step_summary, "a", encoding="utf-8") as f:
             f.write(md)
+
+    # Annotations: the only evidence channel reachable from sandboxes that
+    # block results-receiver / blob-storage hosts (see docs/BUILD-ENVIRONMENT.md).
+    if os.environ.get("GITHUB_ACTIONS"):
+        def enc(text: str) -> str:
+            return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+        if overall != "PASS":
+            # Include the full doctor report on failure (it is small).
+            doctor_text = ""
+            dpath = os.path.join(OUT, "doctor.log")
+            if os.path.exists(dpath):
+                with open(dpath, encoding="utf-8", errors="replace") as f:
+                    doctor_text = f.read().strip()
+            msg = (
+                f"P00-E overall={overall} doctor={doc} "
+                f"cases=" + ",".join(f"{c}:{v['classification']}" for c, v in cases.items())
+            )
+            if doctor_text:
+                msg += "\n--- doctor.log ---\n" + doctor_text
+            print(f"::error::{enc(msg)}")
+        else:
+            print(
+                f"::notice::P00-E overall=PASS "
+                f"timings_ms=" + ",".join(f"{k}={v}" for k, v in summary["timings"].items() if v is not None)
+            )
 
     print(md)
     print(f"summary: {summary_path}", file=sys.stderr)

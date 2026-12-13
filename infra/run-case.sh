@@ -216,6 +216,15 @@ PY
 
 # ---- verdict ---------------------------------------------------------------
 log "case=$CASE expect=$EXPECT classification=$CLASS qemu_exit=$RC duration_ms=$DUR_MS serial=$SERIAL receipt=$RECEIPT"
+# In CI, surface the verdict as an annotation (annotations remain readable via
+# api.github.com even when log/artifact hosts are unreachable from the sandbox).
+if [ -n "${GITHUB_ACTIONS:-}" ]; then
+  if [ "$CLASS" != "$EXPECT" ]; then
+    echo "::error::run-case $CASE: expect=$EXPECT got=$CLASS qemu_exit=$RC duration_ms=$DUR_MS"
+  else
+    echo "::notice::run-case $CASE: classification=$CLASS qemu_exit=$RC duration_ms=$DUR_MS"
+  fi
+fi
 if [ "$CLASS" != "$EXPECT" ]; then
   log "MISMATCH: expected $EXPECT, got $CLASS (see $QERR and $DBG)"
   exit 1
