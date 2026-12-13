@@ -28,7 +28,7 @@ pub const EFI_BUFFER_TOO_SMALL: usize = EFI_ERROR_BIT | 5;
 pub const EFI_NOT_FOUND: usize = EFI_ERROR_BIT | 14;
 
 /// `EFI_SYSTEM_TABLE` signature (`"IBI SYST"`).
-pub const SYSTEM_TABLE_SIGNATURE: u64 = 0x5453_5953_4942_4955;
+pub const SYSTEM_TABLE_SIGNATURE: u64 = 0x5453_5953_2049_4249;
 
 /// `EfiLoaderData`.
 pub const EFI_LOADER_DATA: u32 = 4;
@@ -240,3 +240,18 @@ const _: () = assert!(core::mem::size_of::<GraphicsOutputProtocolMode>() == 40);
 const _: () = assert!(core::mem::size_of::<GraphicsOutputProtocol>() == 32);
 const _: () = assert!(core::mem::offset_of!(GraphicsOutputProtocol, mode) == 24);
 const _: () = assert!(core::mem::offset_of!(GraphicsOutputProtocolMode, frame_buffer_base) == 24);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_table_signature_spells_ibi_syst_little_endian() {
+        // UEFI stores the signature as the bytes "IBI SYST" in memory, and
+        // x86-64 reads the first byte into the least significant position.
+        // Checking the value only against a magic number is how this was once
+        // wrong by two byte positions ("UIBISYST"), so the test compares the
+        // *bytes* a firmware would place there.
+        assert_eq!(SYSTEM_TABLE_SIGNATURE.to_le_bytes(), *b"IBI SYST");
+    }
+}
