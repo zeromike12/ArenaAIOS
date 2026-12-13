@@ -1,18 +1,26 @@
 //! Product purity checks.
 //!
-//! P00 makes two structural claims that a reviewer should not have to take on
-//! trust, so they are machine-checked on the *built binaries*:
+//! P00 makes structural claims that a reviewer should not have to take on
+//! trust, so they are machine-checked on the **built binaries**:
 //!
-//! 1. **The production kernel contains no test-only path.** Its ELF must not
+//! 1. The production kernel contains no test-only path: its ELF must not
 //!    contain the test marker strings (`ARENAOS-TEST-BEGIN/PASS/FAIL`, the
-//!    testp/fail terminators, the hang marker) and must not reference the
-//!    `isa-debug-exit` port value or the exit routine.
-//! 2. **The production loader is the only image that must not use the test
-//!    port**, and it, too, must not embed test markers.
+//!    test terminators, the hang marker, the deliberate-failure probe text) and
+//!    must not carry a `test_exit` symbol or the test exit port value.
+//! 2. The production loader likewise must not contain test markers or the
+//!    test exit path.
+//! 3. The **negative** of (1) must not be vacuous: a qualification kernel
+//!    *does* contain those strings, so a check that passes only because the
+//!    strings never exist anywhere is caught.
 //!
-//! These are checked with `objdump`/`strings` on the real artifacts, so a
-//! future change that leaks test instrumentation into `arenaos.img` fails the
-//! gate instead of shipping quietly.
+//! # Why raw bytes, not `strings`
+//!
+//! Scanning is done on the file bytes directly. Parsing `strings`/`objdump -s`
+//! output is not equivalent: `objdump -s` prints 16 bytes per row with the
+//! ASCII in a separate column, so a long marker is split across rows and a
+//! substring search on that text silently misses it — exactly the failure that
+//! would let instrumentation ship. A byte scan cannot be fooled that way, has
+//! no external dependency, and works the same on every host.
 
 use crate::build::{kernel_path, loader_path};
 use crate::sys;
@@ -27,7 +35,7 @@ pub const FORBIDDEN_KERNEL_STRINGS: [&str; 9] = [
     "ARENAOS-KERNEL-TESTFAIL",
     "ARENAOS-KERNEL-HANG",
     "deliberate-false-assertion",
-    "architecture-selfcheck",
+    "false-assertion-caught",
     "isa-debug-exit",
 ];
 
@@ -40,6 +48,16 @@ pub const FORBIDDEN_LOADER_STRINGS: [&str; 5] = [
     "isa-debug-exit",
 ];
 
+/// Strings the qualification kernel must contain, proving the check above is
+/// not vacuous.
+pub const REQUIRED_QUALIFICATION_STRINGS: [&str; 5] = [
+    "ARENAOS-TEST-BEGIN",
+    "ARENAOS-TEST-PASS",
+    "ARENAOS-KERNEL-TESTPASS",
+    "ARENAOS-KERNEL-TESTFAIL",
+    "ARENAOS-KERNEL-EXIT",
+];
+
 /// Result of a purity check.
 pub struct PurityReport {
     pub ok: bool,
@@ -47,46 +65,91 @@ pub struct PurityReport {
     pub checked: Vec<String>,
 }
 
-fn strings_of(path: &Path) -> Result<String, String> {
-    // `strings` ships with binutils; fall back to objdump -s when absent.
-    if sys::have("strings") {
-        let r = sys::run("strings", &["-a", &path.display().to_string()], None, &[]);
-        if r.success() {
-            return Ok(r.stdout);
-        }
-    }
-    let r = sys::run("objdump", &["-s", &path.display().to_string()], None, &[]);
-    if r.success() {
-        Ok(r.stdout)
-    } else {
-        Err(format!("cannot extract strings from {}", path.display()))
-    }
+/// True when the file's raw bytes contain `needle`.
+///
+/// A plain byte scan over the whole file (not just `.rodata`): a marker must
+/// not be reachable from the shipped artifact by any linker trickery, and a
+/// false positive is far cheaper than a false negative here.
+pub fn file_contains(path: &Path, needle: &str) -> Result<bool, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    Ok(contains_bytes(&bytes, needle.as_bytes()))
 }
 
-fn symbol_presence(path: &Path, needle: &str) -> bool {
+/// Byte-level substring search (empty needle is never a match).
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
+/// Symbols must not be present in the production kernel.
+fn has_symbol(path: &Path, name: &str) -> bool {
     let r = sys::run(
         "readelf",
         &["-sW", &path.display().to_string()],
         None,
         &[],
     );
-    r.stdout.contains(needle)
+    r.success() && r.stdout.lines().any(|l| l.split_whitespace().any(|f| f == name))
 }
 
 /// Check the production kernel for test-only leakage.
 pub fn check_production_kernel(repo: &Path) -> PurityReport {
+    let mut report = check_absent(
+        &kernel_path(repo, "normal"),
+        &FORBIDDEN_KERNEL_STRINGS,
+        "production kernel",
+    );
     let path = kernel_path(repo, "normal");
-    check_forbidden(&path, &FORBIDDEN_KERNEL_STRINGS, "kernel")
+    if has_symbol(&path, "test_exit") {
+        report.ok = false;
+        report
+            .problems
+            .push("production kernel carries a `test_exit` symbol".into());
+    }
+    if has_symbol(&path, "qualification_boot") || has_symbol(&path, "hang_boot") {
+        report.ok = false;
+        report
+            .problems
+            .push("production kernel carries a test-only boot path symbol".into());
+    }
+    report
 }
 
 /// Check the production loader for test-only leakage.
 pub fn check_production_loader(repo: &Path) -> PurityReport {
+    let mut report = check_absent(
+        &loader_path(repo, "normal"),
+        &FORBIDDEN_LOADER_STRINGS,
+        "production loader",
+    );
     let path = loader_path(repo, "normal");
-    check_forbidden(&path, &FORBIDDEN_LOADER_STRINGS, "loader")
+    // The fault-injection module must be inert in every non-fault loader; its
+    // evidence strings would otherwise appear in the product image.
+    for needle in ["stage=fault-inject", "stage=fault-applied"] {
+        match file_contains(&path, needle) {
+            Ok(true) => {
+                report.ok = false;
+                report
+                    .problems
+                    .push(format!("production loader contains {needle:?}"));
+            }
+            Ok(false) => {}
+            Err(e) => {
+                report.ok = false;
+                report.problems.push(e);
+            }
+        }
+    }
+    report
 }
 
-/// Check that a qualification kernel *does* contain its markers, i.e. the
-/// negative check above is not passing merely because the strings never exist.
+/// Check that the qualification kernel contains its markers, i.e. that
+/// [`check_production_kernel`] is not passing merely because the strings never
+/// exist in any build.
 pub fn check_qualification_kernel(repo: &Path) -> PurityReport {
     let path = kernel_path(repo, "qualify");
     let mut report = PurityReport {
@@ -94,15 +157,14 @@ pub fn check_qualification_kernel(repo: &Path) -> PurityReport {
         problems: Vec::new(),
         checked: vec![path.display().to_string()],
     };
-    match strings_of(&path) {
-        Ok(s) => {
-            for needle in ["ARENAOS-TEST-BEGIN", "ARENAOS-KERNEL-TESTPASS"] {
-                if !s.contains(needle) {
-                    report.ok = false;
-                    report
-                        .problems
-                        .push(format!("qualification kernel missing marker {needle:?}"));
-                }
+    match absent_needles(&path, &REQUIRED_QUALIFICATION_STRINGS) {
+        Ok(missing) => {
+            for needle in missing {
+                report.ok = false;
+                report.problems.push(format!(
+                    "qualification kernel missing marker {needle:?} (checked {})",
+                    path.display()
+                ));
             }
         }
         Err(e) => {
@@ -113,7 +175,9 @@ pub fn check_qualification_kernel(repo: &Path) -> PurityReport {
     report
 }
 
-fn check_forbidden(path: &Path, forbidden: &[&str], what: &str) -> PurityReport {
+/// Check that each forbidden string is absent; returns missing/unreadable ones
+/// as problems so a caller can see exactly which check failed.
+fn check_absent(path: &Path, forbidden: &[&str], what: &str) -> PurityReport {
     let mut report = PurityReport {
         ok: true,
         problems: Vec::new(),
@@ -121,33 +185,39 @@ fn check_forbidden(path: &Path, forbidden: &[&str], what: &str) -> PurityReport 
     };
     if !path.is_file() {
         report.ok = false;
-        report.problems.push(format!("{what} artifact missing: {}", path.display()));
-        return report;
-    }
-    match strings_of(path) {
-        Ok(s) => {
-            for needle in forbidden {
-                if s.contains(needle) {
-                    report.ok = false;
-                    report
-                        .problems
-                        .push(format!("{what} contains test-only string {needle:?}"));
-                }
-            }
-        }
-        Err(e) => {
-            report.ok = false;
-            report.problems.push(e);
-        }
-    }
-    // Symbol-level check: the test exit path must not be linked in.
-    if symbol_presence(path, "test_exit") && what == "kernel" {
-        report.ok = false;
         report
             .problems
-            .push("kernel carries a `test_exit` symbol".into());
+            .push(format!("{what} artifact missing: {}", path.display()));
+        return report;
+    }
+    let statics: Vec<&'static str> = forbidden.to_vec();
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) => {
+            report.ok = false;
+            report.problems.push(format!("read {}: {e}", path.display()));
+            return report;
+        }
+    };
+    for needle in statics {
+        if contains_bytes(&bytes, needle.as_bytes()) {
+            report.ok = false;
+            report
+                .problems
+                .push(format!("{what} contains test-only string {needle:?}"));
+        }
     }
     report
+}
+
+/// Which of `needles` are absent from `path` (read once).
+fn absent_needles(path: &Path, needles: &[&'static str]) -> Result<Vec<&'static str>, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    Ok(needles
+        .iter()
+        .copied()
+        .filter(|needle| !contains_bytes(&bytes, needle.as_bytes()))
+        .collect())
 }
 
 #[cfg(test)]
@@ -156,12 +226,53 @@ mod tests {
 
     #[test]
     fn forbidden_lists_are_nonempty_and_unique() {
-        for list in [FORBIDDEN_KERNEL_STRINGS.to_vec(), FORBIDDEN_LOADER_STRINGS.to_vec()] {
+        for list in [
+            FORBIDDEN_KERNEL_STRINGS.to_vec(),
+            FORBIDDEN_LOADER_STRINGS.to_vec(),
+        ] {
             let mut seen = std::collections::BTreeSet::new();
             for s in &list {
                 assert!(!s.is_empty());
                 assert!(seen.insert(*s), "duplicate forbidden string");
             }
         }
+    }
+
+    #[test]
+    fn byte_search_finds_split_across_rows_and_misses_near_matches() {
+        // A marker stored with neighbouring text, as a linker would place it.
+        let blob = b"\x00\x00ARENAOS-TEST-BEGIN framework-selfcheck\x00\x00";
+        assert!(contains_bytes(blob, b"ARENAOS-TEST-BEGIN"));
+        assert!(contains_bytes(blob, b"framework-selfcheck"));
+        assert!(!contains_bytes(blob, b"ARENAOS-TEST-PASS"));
+        assert!(!contains_bytes(blob, b""));
+        assert!(!contains_bytes(b"short", b"much-longer-needle"));
+    }
+
+    #[test]
+    fn prefix_of_a_marker_is_not_a_match() {
+        // The check must not accept a truncated marker.
+        assert!(!contains_bytes(b"ARENAOS-TEST-BEGI", b"ARENAOS-TEST-BEGIN"));
+    }
+
+    #[test]
+    fn required_markers_are_unique_and_nonempty() {
+        let mut seen = std::collections::BTreeSet::new();
+        for needle in REQUIRED_QUALIFICATION_STRINGS {
+            assert!(!needle.is_empty());
+            assert!(seen.insert(needle), "duplicate required marker");
+        }
+    }
+
+    #[test]
+    fn absent_needles_reads_the_file_once_and_reports_each_gap() {
+        let dir = std::env::temp_dir().join("arenaos-purity-test");
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("blob.bin");
+        std::fs::write(&file, b"...ARENAOS-TEST-BEGIN...").expect("write fixture");
+        let found = absent_needles(&file, &["ARENAOS-TEST-BEGIN", "ARENAOS-TEST-PASS"])
+            .expect("read fixture");
+        assert_eq!(found, vec!["ARENAOS-TEST-PASS"]);
+        assert!(absent_needles(&dir.join("missing.bin"), &["x"]).is_err());
     }
 }
