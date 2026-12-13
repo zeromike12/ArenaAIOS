@@ -151,7 +151,6 @@ pub unsafe fn jump_to_kernel(entry: u64, handoff: u64, stack_top: u64) -> ! {
     unsafe {
         core::arch::asm!(
             "mov rsp, {stack}",
-            "mov rdi, {handoff}",
             "xor ebx, ebx",
             "xor ecx, ecx",
             "xor edx, edx",
@@ -166,9 +165,9 @@ pub unsafe fn jump_to_kernel(entry: u64, handoff: u64, stack_top: u64) -> ! {
             "xor r15, r15",
             "mov rax, r9",
             "jmp rax",
-            stack = in(reg) stack_top,
-            handoff = in(reg) handoff,
-            entry = in("r9") entry,
+            stack = in("rsi") stack_top,
+            handoff = in("rdi") handoff,
+            in("r9") entry,
             options(noreturn, nostack)
         );
     }
