@@ -121,9 +121,25 @@ fn case_json(rec: &CaseRecord) -> Json {
     for (k, v) in &rec.verdict.markers {
         markers = markers.set(k, *v as u64);
     }
+    // The loader's own progress/failure lines, verbatim (bounded): without
+    // these a "bootloader reported a failure" verdict cannot be diagnosed from
+    // annotations, and the job log may be unreachable.
+    let mut boot_lines: Vec<Json> = Vec::new();
+    if let Ok(serial) = std::fs::read_to_string(&rec.serial_path) {
+        for line in serial.lines() {
+            if line.contains("ARENAOS-BOOT") {
+                boot_lines.push(Json::Str(line.trim_end().to_string()));
+            }
+        }
+    }
+    if boot_lines.len() > 40 {
+        let keep = boot_lines.len() - 40;
+        boot_lines.drain(..keep);
+    }
     Json::obj()
         .set("id", rec.spec.id.clone())
         .set("family", family)
+        .set("boot_lines", Json::Arr(boot_lines))
         .set("expected_status", rec.spec.expect_status)
         .set("actual_status", rec.qemu_status)
         .set("timed_out", rec.timed_out)
@@ -319,19 +335,24 @@ impl RunReport {
         Ok(summary_path)
     }
 
-    /// Write `artifact-hashes.sha256` for every file under `out`.
+    /// Write `artifact-hashes.sha256` and check every required file exists.
+    ///
+    /// The manifest is written **first** and the required-file check runs
+    /// against the directory afterwards: a manifest cannot contain its own
+    /// hash, so listing required files from the manifest entries would always
+    /// report `artifact-hashes.sha256` missing.
     pub fn manifest(&self, out: &Path) -> Result<(), String> {
         let entries = sys::hash_tree(out, &["artifact-hashes.sha256"])
             .map_err(|e| format!("hash tree: {e}"))?;
+        sys::write_manifest(&out.join("artifact-hashes.sha256"), &entries)
+            .map_err(|e| e.to_string())?;
         let missing: Vec<&str> = REQUIRED_FILES
             .iter()
             .copied()
-            .filter(|f| !entries.iter().any(|(p, _)| p == f))
+            .filter(|f| !out.join(f).exists())
             .collect();
-        sys::write_manifest(&out.join("artifact-hashes.sha256"), &entries)
-            .map_err(|e| e.to_string())?;
         if !missing.is_empty() {
-            return Err(format!("manifest missing required files: {missing:?}"));
+            return Err(format!("archive missing required files: {missing:?}"));
         }
         Ok(())
     }

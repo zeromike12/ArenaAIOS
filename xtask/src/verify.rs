@@ -252,7 +252,9 @@ pub fn run_transport_fixtures(dir: &Path) -> Vec<String> {
     // negative tests below prove nothing.
     let ok_dir = fixtures.join("ok");
     let _ = sys::mkdir_clean(&ok_dir);
-    let _ = std::fs::write(ok_dir.join("verify.sh"), "fixture");
+    // Every required file, or the baseline could never pass and the negative
+    // tests below would prove nothing.
+    let _ = sys::write(&ok_dir.join("verify.sh"), crate::pipeline::VERIFY_SH);
     let _ = sys::write(&ok_dir.join("doctor.log"), "doctor_result=OK\n");
     let _ = sys::write(&ok_dir.join("timings.env"), "fixture_ms=1\n");
     let base = base_report(fixture_records(), commit.clone(), &ok_dir);

@@ -68,6 +68,14 @@ def main(argv):
                 str(case.get("serial_sha256"))[:16],
             ),
         )
+    for case in cases:
+        lines = case.get("boot_lines") or []
+        if lines:
+            annotate(
+                "notice",
+                f"boot {case.get('id')}",
+                " | ".join(lines)[:4000],
+            )
     for reason in summary.get("failure_reasons", []):
         annotate("error", "gate-reason", reason)
     for violation in summary.get("budget_violations", []):

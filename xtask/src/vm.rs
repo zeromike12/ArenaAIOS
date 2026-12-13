@@ -192,9 +192,8 @@ pub fn boot(plan: &BootPlan, art_dir: &Path) -> Result<BootOutcome, String> {
                 if start.elapsed() > deadline {
                     timed_out = true;
                     let _ = child.kill();
-                    break child
-                        .wait()
-                        .map_err(|e| format!("wait after kill: {e}"))?;
+                    let reaped = child.wait().map_err(|e| format!("wait after kill: {e}"))?;
+                    break reaped;
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
