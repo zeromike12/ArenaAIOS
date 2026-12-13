@@ -16,11 +16,15 @@ set -euo pipefail
 #   OVMF_CODE  firmware code image path   (auto-detected otherwise)
 #   OVMF_VARS  firmware vars template     (auto-detected otherwise)
 #
-# Classification:
-#   TIMEOUT  outer `timeout` killed QEMU (rc 124/137)         -> non-pass
-#   PASS     QEMU exit 33 AND exact serial marker present
-#   FAILED   QEMU exit 35 (guest failure signal) or 63 (guest panic)
-#   UNEXPECTED anything else (crash, firmware boot failure, rc 0, ...)
+# Classification is delegated to infra/classify.sh (host-testable, covered by
+# infra/test-classify.sh) and is fail-closed:
+#   PASS      rc=33      + exact success marker line
+#   FAILED    rc=35      + exact failure marker line
+#   TIMEOUT   rc=124     + exact hang marker line (proves the guest started;
+#             firmware-only timeouts and unrelated kills rc!=124 are rejected)
+#   PANIC     rc=63      + exact panic marker line (never a pass)
+#   UNEXPECTED anything else
+# Only the guest's real QEMU exit status and real raw serial log are used.
 
 CASE="${1:?usage: run-case.sh <success|fail|hang> <efi> <workdir> <expect> [timeout_s]}"
 EFI="${2:?usage: run-case.sh <success|fail|hang> <efi> <workdir> <expect> [timeout_s]}"
@@ -128,23 +132,24 @@ END_NS="$(date +%s%N)"
 DUR_MS=$(( (END_NS - START_NS) / 1000000 ))
 
 # ---- classify --------------------------------------------------------------
-TIMED_OUT=false
-if [ "$RC" -eq 124 ] || [ "$RC" -eq 137 ]; then
+CLASS="$("$REPO_ROOT/infra/classify.sh" "$CASE" "$RC" "$SERIAL")"
+if [ "$RC" -eq 124 ]; then
   TIMED_OUT=true
-  CLASS="TIMEOUT"
 else
-  case "$RC" in
-    33)
-      if grep -q 'P00E-FIXTURE-PASS' "$SERIAL" 2>/dev/null; then
-        CLASS="PASS"
-      else
-        CLASS="UNEXPECTED"
-      fi
-      ;;
-    35) CLASS="FAILED" ;;
-    63) CLASS="FAILED" ;;
-    *)  CLASS="UNEXPECTED" ;;
-  esac
+  TIMED_OUT=false
+fi
+
+# Marker facts for the receipt (same exact-line rule as classify.sh).
+case "$CASE" in
+  success) EXPECT_MARKER='P00E-FIXTURE-PASS case=success' ;;
+  fail)    EXPECT_MARKER='P00E-FIXTURE-FAIL case=fail' ;;
+  hang)    EXPECT_MARKER='P00E-FIXTURE-HANG case=hang' ;;
+esac
+SER_NORM="$(tr -d '\r' < "$SERIAL" 2>/dev/null || true)"
+if printf '%s\n' "$SER_NORM" | grep -qxF -- "$EXPECT_MARKER"; then
+  MARKER_PRESENT=true
+else
+  MARKER_PRESENT=false
 fi
 
 # ---- receipt ---------------------------------------------------------------
@@ -156,6 +161,7 @@ OVERALL="PASS"
 CASE_NAME="$CASE" CLASS="$CLASS" EXPECT="$EXPECT" OVERALL="$OVERALL" \
 RECEIPT="$RECEIPT" REPO_SHA="$REPO_SHA" QEMU_VERSION="$QEMU_VERSION" \
 FW_PATH="$FW_PATH" FW_SHA="$FW_SHA" FW_ARGS_STR="$FW_ARGS_STR" \
+EXPECT_MARKER="$EXPECT_MARKER" MARKER_PRESENT="$MARKER_PRESENT" \
 EFI="$EFI" EFI_SHA="$EFI_SHA" \
 IMG="$IMG" IMG_SHA="$IMG_SHA" SERIAL="$SERIAL" QERR="$QERR" DBG="$DBG" \
 RC="$RC" TIMED_OUT="$TIMED_OUT" DUR_MS="$DUR_MS" TMO="$TMO" \
@@ -182,6 +188,8 @@ receipt = {
     "case": e["CASE_NAME"],
     "expect": e["EXPECT"],
     "classification": e["CLASS"],
+    "expected_marker": e["EXPECT_MARKER"],
+    "marker_present": e["MARKER_PRESENT"] == "true",
     "overall": e["OVERALL"],
     "commit_sha": e["REPO_SHA"],
     "start_utc": e["START_UTC"],
@@ -200,6 +208,7 @@ receipt = {
         "image_sha256": e["IMG_SHA"],
         "serial_sha256": serial_sha,
     },
+    "verdict_source": "infra/classify.sh (exact-line marker + qemu exit status)",
     "log_paths": {
         "serial": e["SERIAL"],
         "qemu_stderr": e["QERR"],

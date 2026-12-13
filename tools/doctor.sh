@@ -198,6 +198,18 @@ else
   MISSING+=("file")
 fi
 
+# ---- exact installed package versions (Debian/Ubuntu) -----------------------
+if command -v dpkg-query >/dev/null 2>&1; then
+  for p in qemu-system-x86 ovmf mtools dosfstools binutils file; do
+    key="pkg_$(printf '%s' "$p" | tr '-' '_')"
+    if V="$(dpkg-query -W -f='${Version}' "$p" 2>/dev/null)" && [ -n "$V" ]; then
+      kv "$key" "$V"
+    else
+      kv "$key" "not-installed"
+    fi
+  done
+fi
+
 # ---- misc host tools --------------------------------------------------------
 if command -v git >/dev/null 2>&1; then
   kv git "$(git --version)"

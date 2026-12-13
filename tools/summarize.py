@@ -1,29 +1,66 @@
 #!/usr/bin/env python3
-"""Assemble the P00-E qualification summary from collected evidence.
+"""Assemble and GATE the P00-E qualification summary (fail closed).
 
-Reads out/qualification/{timings.env,doctor.log,receipts/*.json,...},
-hashes every evidence artifact, writes:
-  - out/qualification/artifact-hashes.sha256
-  - out/qualification/summary.json
-  - a markdown table on $GITHUB_STEP_SUMMARY (when set)
+usage: tools/summarize.py [--mode full|quick]
 
-Never fails the job by itself: case expectations are enforced by
-infra/run-case.sh at execution time; this only reports.
+Reads out/qualification/{timings.env,doctor.log,receipts/*.json,...} and:
+  1. validates the mandatory evidence set for the mode (exact receipt set,
+     classifications, expected QEMU exit codes, commit identity, return
+     codes, doctor result, lockfile stability, mandatory hashes/files);
+  2. writes out/qualification/summary.json;
+  3. writes out/qualification/artifact-hashes.sha256 with paths relative to
+     out/qualification/ so `sha256sum -c` works from the extracted artifact
+     directory (tools/verify-artifact.sh);
+  4. exits 0 ONLY when overall=PASS — incomplete, inconsistent, stale or
+     failed mandatory evidence exits 1 so the qualification job fails.
+
+Artifact upload runs after this step with if: always(), so failure still
+ships the evidence for debugging.
 """
 from __future__ import annotations
 
+import argparse
 import datetime
-import glob
 import hashlib
 import json
 import os
+import re
+import subprocess
 import sys
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(REPO, "out", "qualification")
-os.makedirs(OUT, exist_ok=True)
 
-EXPECT = {"success": "PASS", "fail": "FAILED", "hang": "TIMEOUT"}
+MODES = {
+    "full": {
+        "expects": {"success": ("PASS", 33), "fail": ("FAILED", 35), "hang": ("TIMEOUT", 124)},
+        "timing_keys": [
+            "bootstrap_1_rc", "bootstrap_2_rc", "doctor_rc",
+            "compile_freestanding_cold_rc", "compile_freestanding_warm_rc",
+            "compile_uefi_cold_rc", "compile_uefi_warm_rc",
+            "guest_success_rc", "guest_fail_rc", "guest_hang_rc",
+        ],
+        "binaries": [
+            "bin/fixture-freestanding", "bin/success.efi", "bin/fail.efi", "bin/hang.efi",
+        ],
+        "serials": ["serial-success.log", "serial-fail.log", "serial-hang.log"],
+    },
+    "quick": {
+        "expects": {"success": ("PASS", 33), "fail": ("FAILED", 35)},
+        "timing_keys": [
+            "bootstrap_1_rc", "bootstrap_2_rc", "doctor_rc",
+            "compile_freestanding_cold_rc", "compile_freestanding_warm_rc",
+            "compile_uefi_cold_rc", "compile_uefi_warm_rc",
+            "guest_success_rc", "guest_fail_rc",
+        ],
+        "binaries": [
+            "bin/fixture-freestanding", "bin/success.efi", "bin/fail.efi", "bin/hang.efi",
+        ],
+        "serials": ["serial-success.log", "serial-fail.log"],
+    },
+}
+
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def sha256_file(path: str) -> str | None:
@@ -50,17 +87,32 @@ def read_timings() -> dict[str, str]:
     return timings
 
 
-def read_receipts() -> dict[str, dict]:
+def read_receipts() -> tuple[dict[str, dict], list[str]]:
     receipts: dict[str, dict] = {}
-    for rp in sorted(glob.glob(os.path.join(OUT, "receipts", "*.json"))):
-        name = os.path.basename(rp)
+    problems: list[str] = []
+    for rp in sorted(glob_receipts()):
+        stem = os.path.splitext(os.path.basename(rp))[0]
         try:
             with open(rp, encoding="utf-8") as f:
                 r = json.load(f)
-            receipts[r.get("case", name)] = r
         except (OSError, ValueError) as e:
-            receipts[name] = {"error": str(e)}
-    return receipts
+            problems.append(f"unreadable receipt {os.path.basename(rp)}: {e}")
+            continue
+        case = r.get("case")
+        if case != stem:
+            problems.append(f"receipt file/name mismatch: {os.path.basename(rp)} case={case!r}")
+            continue
+        if case in receipts:
+            problems.append(f"duplicate receipt for case {case}")
+            continue
+        receipts[case] = r
+    return receipts, problems
+
+
+def glob_receipts():
+    import glob
+
+    return glob.glob(os.path.join(OUT, "receipts", "*.json"))
 
 
 def doctor_result() -> str:
@@ -76,71 +128,139 @@ def doctor_result() -> str:
 
 
 def collect_hashes() -> dict[str, str]:
-    patterns = [
-        "infra/Cargo.lock",
-        "infra/target/x86_64-unknown-none/release/fixture-freestanding",
-        "infra/target/x86_64-unknown-uefi/release/*.efi",
-        "out/qualification/doctor.log",
-        "out/qualification/freestanding.readelf.txt",
-        "out/qualification/uefi.*.txt",
-        "out/qualification/serial-*.log",
-        "out/qualification/debugcon-*.log",
-        "out/qualification/qemu-*.stderr",
-        "out/qualification/esp-*.img",
-        "out/qualification/mkimage-*.log",
-        "out/qualification/receipts/*.json",
-    ]
+    """Hash every file under OUT with paths relative to OUT (artifact root).
+
+    summary.json and the manifest itself are handled separately so the
+    manifest always contains the hash of the FINAL summary.json.
+    """
     hashes: dict[str, str] = {}
-    for pat in patterns:
-        for p in sorted(glob.glob(os.path.join(REPO, pat))):
+    for root, _dirs, files in os.walk(OUT):
+        for name in files:
+            p = os.path.join(root, name)
+            rel = os.path.relpath(p, OUT)
+            if rel in ("artifact-hashes.sha256", "summary.json"):
+                continue
             digest = sha256_file(p)
             if digest:
-                hashes[os.path.relpath(p, REPO)] = digest
+                hashes[rel] = digest
     return hashes
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--mode", choices=("full", "quick"), default="full")
+    args = parser.parse_args()
+    spec = MODES[args.mode]
+    expects = spec["expects"]
+
+    os.makedirs(OUT, exist_ok=True)
+    reasons: list[str] = []
+
     timings = read_timings()
-    receipts = read_receipts()
+    receipts, receipt_problems = read_receipts()
+    reasons.extend(receipt_problems)
     doc = doctor_result()
-    hashes = collect_hashes()
 
-    hashes_path = os.path.join(OUT, "artifact-hashes.sha256")
-    with open(hashes_path, "w", encoding="utf-8") as f:
-        for rel, digest in sorted(hashes.items()):
-            f.write(f"{digest}  {rel}\n")
-
-    cases: dict[str, dict] = {}
-    for case, expect in EXPECT.items():
-        r = receipts.get(case)
-        if r is None:
-            cases[case] = {"expect": expect, "classification": "NOT_RUN"}
-        else:
-            cases[case] = {
-                "expect": expect,
-                "classification": r.get("classification", "UNKNOWN"),
-                "qemu_exit_code": r.get("qemu_exit_code"),
-                "duration_ms": r.get("duration_ms"),
-                "timed_out": r.get("timed_out"),
-                "efi_sha256": (r.get("artifact_hashes") or {}).get("efi_sha256"),
-                "image_sha256": (r.get("artifact_hashes") or {}).get("image_sha256"),
-                "serial_sha256": (r.get("artifact_hashes") or {}).get("serial_sha256"),
-                "firmware_sha256": r.get("firmware_sha256"),
-                "receipt": f"receipts/{case}.json",
-            }
-
-    cases_ok = all(c["classification"] == c["expect"] for c in cases.values())
-    rcs_ok = all(v == "0" for k, v in timings.items() if k.endswith("_rc"))
-    doctor_ok = doc == "OK"
-    overall = "PASS" if (cases_ok and rcs_ok and doctor_ok) else "FAIL"
-
+    # --- commit identity ---------------------------------------------------
     env_sha = os.environ.get("GITHUB_SHA") or ""
     if not env_sha:
-        import subprocess
-
         env_sha = subprocess.check_output(
             ["git", "rev-parse", "HEAD"], cwd=REPO, text=True
         ).strip()
+
+    # --- exact receipt set (missing + unexpected/stale both fail) ----------
+    expected_names = set(expects)
+    actual_names = set(receipts)
+    for missing in sorted(expected_names - actual_names):
+        reasons.append(f"missing receipt: {missing}")
+    for extra in sorted(actual_names - expected_names):
+        reasons.append(f"unexpected (stale?) receipt: {extra}")
+
+    cases: dict[str, dict] = {}
+    for case, (expect, want_exit) in expects.items():
+        r = receipts.get(case)
+        if r is None:
+            cases[case] = {"expect": expect, "classification": "NOT_RUN"}
+            continue
+        entry = {
+            "expect": expect,
+            "classification": r.get("classification", "UNKNOWN"),
+            "qemu_exit_code": r.get("qemu_exit_code"),
+            "duration_ms": r.get("duration_ms"),
+            "timed_out": r.get("timed_out"),
+            "marker_present": r.get("marker_present"),
+            "commit_sha": r.get("commit_sha"),
+            "efi_sha256": (r.get("artifact_hashes") or {}).get("efi_sha256"),
+            "image_sha256": (r.get("artifact_hashes") or {}).get("image_sha256"),
+            "serial_sha256": (r.get("artifact_hashes") or {}).get("serial_sha256"),
+            "firmware_sha256": r.get("firmware_sha256"),
+            "receipt": f"receipts/{case}.json",
+        }
+        cases[case] = entry
+        if entry["classification"] != expect:
+            reasons.append(
+                f"{case}: classification {entry['classification']} != expected {expect}"
+            )
+        if entry["qemu_exit_code"] != want_exit:
+            reasons.append(
+                f"{case}: qemu_exit_code {entry['qemu_exit_code']} != expected {want_exit}"
+            )
+        if r.get("commit_sha") != env_sha:
+            reasons.append(
+                f"{case}: receipt commit {r.get('commit_sha')} != run commit {env_sha}"
+            )
+        if not r.get("marker_present"):
+            reasons.append(f"{case}: expected guest marker not present")
+        ah = r.get("artifact_hashes") or {}
+        for key in ("efi_sha256", "image_sha256", "serial_sha256"):
+            if not SHA256_RE.match(str(ah.get(key) or "")):
+                reasons.append(f"{case}: mandatory hash {key} missing/invalid")
+        if not SHA256_RE.match(str(r.get("firmware_sha256") or "")):
+            reasons.append(f"{case}: firmware_sha256 missing/invalid")
+
+    # --- step return codes -------------------------------------------------
+    for key in spec["timing_keys"]:
+        if key not in timings:
+            reasons.append(f"missing timing: {key}")
+        elif timings[key] != "0":
+            reasons.append(f"{key}={timings[key]} (must be 0)")
+    for key, value in sorted(timings.items()):
+        if key.endswith("_rc") and key not in spec["timing_keys"] and value != "0":
+            reasons.append(f"{key}={value} (must be 0)")
+
+    # --- doctor / lockfile -------------------------------------------------
+    if doc != "OK":
+        reasons.append(f"doctor_result={doc} (must be OK)")
+    if timings.get("lock_drift") != "false":
+        reasons.append(f"lock_drift={timings.get('lock_drift')!r} (must be 'false')")
+
+    # --- mandatory files in this artifact ---------------------------------
+    required_files = (
+        spec["binaries"]
+        + spec["serials"]
+        + [f"receipts/{c}.json" for c in expects]
+        + ["doctor.log", "timings.env", "summary.json", "verify-artifact.sh"]
+    )
+    for rel in required_files:
+        if rel == "summary.json":
+            continue  # written below; presence asserted by the write itself
+        if not os.path.exists(os.path.join(OUT, rel)):
+            reasons.append(f"missing required artifact file: {rel}")
+
+    # --- manifest coverage (before the summary is written) -----------------
+    hashes = collect_hashes()
+    for rel in required_files:
+        if rel == "summary.json":
+            continue
+        if rel not in hashes:
+            reasons.append(f"not covered by manifest: {rel}")
+
+    # --- summary + manifest ------------------------------------------------
+    def as_int(v):
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            return None
 
     run_id = os.environ.get("GITHUB_RUN_ID", "")
     run_url = ""
@@ -149,15 +269,11 @@ def main() -> int:
     if server and repo and run_id:
         run_url = f"{server}/{repo}/actions/runs/{run_id}"
 
-    def as_int(v):
-        try:
-            return int(v)
-        except (TypeError, ValueError):
-            return None
-
+    overall = "PASS" if not reasons else "FAIL"
     summary = {
-        "schema_version": 1,
+        "schema_version": 2,
         "phase": "P00-E",
+        "mode": args.mode,
         "scope": "infrastructure fixture — NOT the ArenaOS kernel",
         "commit_sha": env_sha,
         "run": {
@@ -172,61 +288,64 @@ def main() -> int:
             "true": "hit",
             "false": "hit(stale-key)",
         }.get(timings.get("cache_hit", ""), "miss"),
-        "timings": {
-            "bootstrap_1_ms": as_int(timings.get("bootstrap_1_ms")),
-            "bootstrap_2_ms": as_int(timings.get("bootstrap_2_ms")),
-            "doctor_ms": as_int(timings.get("doctor_ms")),
-            "compile_freestanding_cold_ms": as_int(timings.get("compile_freestanding_cold_ms")),
-            "compile_freestanding_warm_ms": as_int(timings.get("compile_freestanding_warm_ms")),
-            "compile_uefi_cold_ms": as_int(timings.get("compile_uefi_cold_ms")),
-            "compile_uefi_warm_ms": as_int(timings.get("compile_uefi_warm_ms")),
-            "guest_success_ms": as_int(timings.get("guest_success_ms")),
-            "guest_fail_ms": as_int(timings.get("guest_fail_ms")),
-            "guest_hang_ms": as_int(timings.get("guest_hang_ms")),
-        },
-        "step_return_codes": {k: v for k, v in timings.items() if k.endswith("_rc")},
+        "timings": {k: as_int(v) for k, v in sorted(timings.items()) if k.endswith("_ms")},
+        "step_return_codes": {k: v for k, v in sorted(timings.items()) if k.endswith("_rc")},
         "lock_drift": timings.get("lock_drift"),
         "doctor_result": doc,
         "cases": cases,
-        "artifact_hashes_path": "out/qualification/artifact-hashes.sha256",
-        "n_artifacts_hashed": len(hashes),
+        "manifest_path": "artifact-hashes.sha256",
+        "failure_reasons": reasons,
         "overall": overall,
         "generated_utc": datetime.datetime.now(datetime.timezone.utc)
         .replace(microsecond=0)
         .isoformat()
         .replace("+00:00", "Z"),
     }
-
     summary_path = os.path.join(OUT, "summary.json")
     with open(summary_path, "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2, sort_keys=True)
         f.write("\n")
 
+    # Hash the final summary.json now that it is written, then the manifest.
+    summary_digest = sha256_file(summary_path)
+    if summary_digest:
+        hashes["summary.json"] = summary_digest
+
+    hashes_path = os.path.join(OUT, "artifact-hashes.sha256")
+    with open(hashes_path, "w", encoding="utf-8") as f:
+        for rel, digest in sorted(hashes.items()):
+            f.write(f"{digest}  {rel}\n")
+
+    # --- report ------------------------------------------------------------
     lines = [
-        "## P00-E qualification summary",
+        f"## P00-E qualification summary ({args.mode})",
         "",
         f"- **overall:** {overall}",
-        f"- **commit:** `{env_sha}`"
-        + (f" ([run]({run_url}))" if run_url else ""),
+        f"- **commit:** `{env_sha}`" + (f" ([run]({run_url}))" if run_url else ""),
         f"- **doctor:** {doc}",
         f"- **cache_hit:** {summary['cache_hit']}",
         f"- **lock_drift:** {summary['lock_drift']}",
-        f"- **artifacts hashed:** {len(hashes)} → `artifact-hashes.sha256`",
+        f"- **manifest entries:** {len(hashes)} → `artifact-hashes.sha256`",
+    ]
+    if reasons:
+        lines += ["", "**Failure reasons:**", ""] + [f"- {r}" for r in reasons]
+    lines += [
         "",
-        "| step | ms |",
+        "| timing | ms |",
         "| --- | ---: |",
     ]
     for k, v in summary["timings"].items():
         lines.append(f"| {k} | {v if v is not None else 'NOT_RUN'} |")
     lines += [
         "",
-        "| case | expect | classification | qemu exit | duration ms |",
-        "| --- | --- | --- | ---: | ---: |",
+        "| case | expect | classification | qemu exit | marker | duration ms |",
+        "| --- | --- | --- | ---: | --- | ---: |",
     ]
     for case, c in cases.items():
         lines.append(
             f"| {case} | {c['expect']} | {c['classification']} "
-            f"| {c.get('qemu_exit_code', '-')} | {c.get('duration_ms', '-')} |"
+            f"| {c.get('qemu_exit_code', '-')} | {c.get('marker_present', '-')} "
+            f"| {c.get('duration_ms', '-')} |"
         )
     md = "\n".join(lines) + "\n"
 
@@ -235,37 +354,31 @@ def main() -> int:
         with open(step_summary, "a", encoding="utf-8") as f:
             f.write(md)
 
-    # Annotations: the only evidence channel reachable from sandboxes that
-    # block results-receiver / blob-storage hosts (see docs/BUILD-ENVIRONMENT.md).
     if os.environ.get("GITHUB_ACTIONS"):
         def enc(text: str) -> str:
             return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 
         if overall != "PASS":
-            # Include the full doctor report on failure (it is small).
-            doctor_text = ""
-            dpath = os.path.join(OUT, "doctor.log")
-            if os.path.exists(dpath):
-                with open(dpath, encoding="utf-8", errors="replace") as f:
-                    doctor_text = f.read().strip()
-            msg = (
-                f"P00-E overall={overall} doctor={doc} "
-                f"cases=" + ",".join(f"{c}:{v['classification']}" for c, v in cases.items())
+            msg = f"P00-E {args.mode} overall={overall} commit={env_sha}\n" + "\n".join(
+                f"- {r}" for r in reasons
             )
-            if doctor_text:
-                msg += "\n--- doctor.log ---\n" + doctor_text
             print(f"::error::{enc(msg)}")
         else:
             print(
-                f"::notice::P00-E overall=PASS commit={env_sha} "
+                f"::notice::P00-E {args.mode} overall=PASS commit={env_sha} "
                 f"cache={summary['cache_state']} doctor={doc} "
-                f"artifacts_hashed={len(hashes)} "
+                f"manifest_entries={len(hashes)} "
                 "timings_ms="
                 + ",".join(f"{k}={v}" for k, v in summary["timings"].items() if v is not None)
             )
 
-    print(md)
+    print(md, end="")
     print(f"summary: {summary_path}", file=sys.stderr)
+    if overall != "PASS":
+        print(f"QUALIFICATION FAILED ({len(reasons)} reason(s))", file=sys.stderr)
+        for r in reasons:
+            print(f"  - {r}", file=sys.stderr)
+        return 1
     return 0
 
 
