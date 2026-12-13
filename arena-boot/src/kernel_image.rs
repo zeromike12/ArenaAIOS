@@ -125,3 +125,76 @@ pub fn parse(bytes: &[u8]) -> Result<ParsedKernel<'_>, LoadError> {
         policy,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A minimal ELF64 image with one `PT_LOAD` segment.
+    fn tiny_elf(payload: &[u8]) -> Vec<u8> {
+        const EHDR: usize = 64;
+        const PHDR: usize = 56;
+        let seg_off = EHDR + PHDR;
+        let mut f = vec![0u8; seg_off + payload.len()];
+        f[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+        f[4] = 2; // ELFCLASS64
+        f[5] = 1; // ELFDATA2LSB
+        f[6] = 1; // EV_CURRENT
+        f[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        f[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        f[20..24].copy_from_slice(&1u32.to_le_bytes()); // version
+        f[24..32].copy_from_slice(&0x0100_0000u64.to_le_bytes()); // entry
+        f[32..40].copy_from_slice(&(EHDR as u64).to_le_bytes()); // phoff
+        f[52..54].copy_from_slice(&(EHDR as u16).to_le_bytes()); // ehsize
+        f[54..56].copy_from_slice(&(PHDR as u16).to_le_bytes()); // phentsize
+        f[56..58].copy_from_slice(&1u16.to_le_bytes()); // phnum
+        let p = EHDR;
+        f[p..p + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        f[p + 4..p + 8].copy_from_slice(&5u32.to_le_bytes()); // R|X
+        f[p + 8..p + 16].copy_from_slice(&(seg_off as u64).to_le_bytes());
+        f[p + 16..p + 24].copy_from_slice(&0x0100_0000u64.to_le_bytes());
+        f[p + 24..p + 32].copy_from_slice(&0x0100_0000u64.to_le_bytes());
+        f[p + 32..p + 40].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        f[p + 40..p + 48].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        f[seg_off..].copy_from_slice(payload);
+        f
+    }
+
+    #[test]
+    fn raw_program_headers_matches_parse_for_a_valid_image() {
+        let elf = tiny_elf(b"HELLO-WORLD");
+        let parsed = parse(&elf).expect("valid image");
+        let (count, headers) = raw_program_headers(&elf).expect("headers");
+        assert_eq!(count, parsed.segment_count);
+        assert_eq!(headers[0].p_vaddr, parsed.segments[0].p_vaddr);
+        assert_eq!(headers[0].p_filesz, parsed.segments[0].p_filesz);
+    }
+
+    #[test]
+    fn segment_file_bytes_are_the_bytes_that_get_loaded() {
+        // The loader hashes, per segment, `file[p_offset..][..p_filesz]` and
+        // compares it with the mapped copy. For that to be a meaningful
+        // integrity check the file slice must be exactly the payload.
+        let payload = b"HELLO-WORLD";
+        let elf = tiny_elf(payload);
+        let parsed = parse(&elf).expect("valid image");
+        let seg = parsed.segments[0];
+        let start = seg.p_offset as usize;
+        let end = start + seg.p_filesz as usize;
+        assert_eq!(&elf[start..end], payload);
+    }
+
+    #[test]
+    fn whole_file_digest_is_not_the_segment_digest() {
+        // Documents the defect this replaced: hashing the entire ELF and
+        // comparing it against the loaded window can never match, because the
+        // window does not contain the ELF header or program headers.
+        let elf = tiny_elf(b"HELLO-WORLD");
+        let parsed = parse(&elf).expect("valid image");
+        let window_len: usize = parsed.segments[..parsed.segment_count]
+            .iter()
+            .map(|s| s.p_memsz as usize)
+            .sum();
+        assert!(elf.len() > window_len, "file must exceed the loaded window");
+    }
+}

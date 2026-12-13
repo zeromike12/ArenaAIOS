@@ -201,11 +201,33 @@ pub unsafe fn run(
 
     // ---- load the image --------------------------------------------------
     load_image(&parsed, image_size);
-    let digest_file = sha256::digest(blob);
-    // Hash the memory copy too: proves the bytes the kernel executes are
-    // exactly the validated bytes (the file digest alone cannot show that).
+    // Prove the bytes the kernel will execute are exactly the validated file
+    // bytes.
+    //
+    // Hashing the whole ELF file and comparing it with the loaded window is
+    // wrong: the window cannot contain the ELF header, the program headers, or
+    // any file bytes outside the segments, so the two can never be equal. What
+    // matters is per segment: `file[p_offset..][..p_filesz]` must appear
+    // verbatim at `p_vaddr`. Both digests are therefore built by walking the
+    // segments in order, one from the file and one from memory, over exactly
+    // the same spans.
+    let mut file_hash = sha256::Sha256::new();
     let mut memory_hash = sha256::Sha256::new();
-    memory_hash.update(slice(parsed.policy.image_start, image_size as usize));
+    for seg in &parsed.segments[..parsed.segment_count] {
+        if seg.p_filesz == 0 {
+            continue;
+        }
+        let end = (seg.p_offset + seg.p_filesz) as usize;
+        let bytes = &blob[seg.p_offset as usize..end];
+        file_hash.update(bytes);
+        // SAFETY: the window was reserved above, and the segment bounds were
+        // validated by `arena_abi::elf`.
+        let in_memory = unsafe {
+            core::slice::from_raw_parts(seg.p_vaddr as *const u8, bytes.len())
+        };
+        memory_hash.update(in_memory);
+    }
+    let digest_file = file_hash.finalize();
     let digest_memory = memory_hash.finalize();
     serial::print(marker::BOOT);
     serial::print(" stage=loaded file_sha256=");
@@ -1043,17 +1065,6 @@ unsafe fn write_handoff(
             false
         }
     }
-}
-
-/// Reinterpret a physical range as a byte slice (identity-mapped by firmware).
-///
-/// # Safety
-///
-/// The range must be mapped and owned by the loader for the returned lifetime.
-fn slice(addr: u64, len: usize) -> &'static [u8] {
-    // SAFETY: caller guarantees the mapping; used only within `run` before the
-    // kernel takes ownership of the image window.
-    unsafe { core::slice::from_raw_parts(addr as *const u8, len) }
 }
 
 // `KERNEL_LOAD_BASE` is referenced by the layout module; re-export for
