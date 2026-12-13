@@ -64,9 +64,14 @@ with open(stderr,"wb") as err:
             if "ARENA-KERNEL normal_boot=ready" in content:
                 p.terminate(); stopped_for_ready=True; break
             time.sleep(.025)
-        if p.poll() is None:
-            p.kill(); timed_out=True
-        p.wait(); rc=p.returncode
+        if stopped_for_ready:
+            try: rc=p.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                p.kill();p.wait();timed_out=True;rc=p.returncode
+        else:
+            if p.poll() is None:
+                p.kill();timed_out=True
+            p.wait();rc=p.returncode
     else:
         try:
             result=subprocess.run(cmd,stdout=subprocess.DEVNULL,stderr=err,timeout=BUDGET_MS/1000,check=False)

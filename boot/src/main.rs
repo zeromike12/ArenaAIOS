@@ -112,7 +112,7 @@ unsafe fn load_kernel(image:Handle,bs:*mut BootServices)->u64 {
     let mut file=ptr::null_mut();
     if ((*root).open)(root,&mut file,ELF_PATH.as_ptr(),1,0)!=0 || file.is_null(){fail("BOOT FAIL kernel.elf missing\n")}
     let mut info_len=0usize; let dummy=ptr::null_mut();
-    let _=(((*file).get_info)(file,&FILE_INFO_GUID,&mut info_len,dummy));
+    let _=((*file).get_info)(file,&FILE_INFO_GUID,&mut info_len,dummy);
     if info_len<core::mem::size_of::<FileInfo>() || info_len>4096 {fail("BOOT FAIL invalid ELF file info\n")}
     let mut infobuf=ptr::null_mut(); if ((*bs).allocate_pool)(EFI_LOADER_DATA,info_len,&mut infobuf)!=0 || infobuf.is_null(){fail("BOOT FAIL file-info allocation\n")}
     if ((*file).get_info)(file,&FILE_INFO_GUID,&mut info_len,infobuf)!=0 {fail("BOOT FAIL file-info read\n")}
@@ -141,7 +141,7 @@ unsafe fn load_kernel(image:Handle,bs:*mut BootServices)->u64 {
         if h.entry>=start && h.entry<end {entry_ok=true}
     }
     if !entry_ok {fail("BOOT FAIL ELF entry not loadable\n")}
-    let _=(((*file).close)(file)); let _=(((*root).close)(root));
+    let _=((*file).close)(file); let _=((*root).close)(root);
     say("ARENA-BOOT ELF loaded\n"); h.entry
 }
 unsafe fn alloc_pages(bs:*mut BootServices,kind:u32,pages:usize,address:u64)->u64 {
