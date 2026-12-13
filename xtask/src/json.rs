@@ -154,7 +154,7 @@ impl From<u128> for Json {
     fn from(v: u128) -> Self {
         // Durations are far below 2^64 ms; clamp defensively rather than
         // silently truncating a value a reviewer might trust.
-        Json::Num(v.min(u64::MAX as u128) as i128)
+        Json::Num(v.min(u64::MAX as u128) as f64)
     }
 }
 

@@ -6,5 +6,11 @@ license.workspace = true
 publish.workspace = true
 description = "ArenaOS original UEFI bootloader: embeds, validates, maps and transfers control to the kernel ELF"
 
+# Pure logic (SHA-256, kernel ELF parsing) shaped as a library so it is
+# host-testable: a binary that defines `efi_main` cannot be built for the host.
+[lib]
+name = "arena_boot"
+path = "src/lib.rs"
+
 [dependencies]
 arena-abi = { path = "../arena-abi" }

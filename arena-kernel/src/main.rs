@@ -25,33 +25,35 @@
 //! 5. The behaviour selects the resident product path or the test-only suite.
 //!
 //! P00 scope: no allocator, no interrupts, no page tables, no scheduler.
+//!
+//! # Host testing
+//!
+//! This binary only links for `x86_64-unknown-none` (it defines `_start` and
+//! has no `main`). The pure modules it uses are compiled from the `lib`
+//! target of the same crate, which *is* host-testable:
+//! `cargo test -p arena-kernel --lib`.
 
-#![cfg_attr(not(test), no_std)]
-#![cfg_attr(not(test), no_main)]
+#![no_std]
+#![no_main]
 #![deny(missing_docs)]
 
 mod arch;
 mod serial;
-mod sha256;
-mod variant;
 
 // The guest qualification suite is compiled out of the production image.
 #[cfg(feature = "test-exit")]
 mod guest;
 
-#[cfg(not(test))]
 mod entry;
 mod runtime;
+
+// Pure modules live in the library target so host tests can reach them
+// without linking a freestanding binary.
+pub use arena_kernel::{sha256, variant};
 
 use arena_abi::handoff::BootInfo;
 use arena_abi::marker;
 use arena_abi::validate::{validate, TestBehavior};
-
-// Host-test build note: `cargo test -p arena-kernel` compiles this file for
-// the host with `std` available; the freestanding entry, panic handler and
-// guest suite are excluded there and only the pure modules' unit tests run.
-// The real binary is built with `--target x86_64-unknown-none`, where the
-// `cfg(not(test))` attributes apply as normal.
 
 /// Kernel entry, called from `_start` with the handoff pointer.
 ///
@@ -60,7 +62,6 @@ use arena_abi::validate::{validate, TestBehavior};
 /// `handoff` must be the physical address of a `BootInfo` in identity-mapped
 /// memory (the loader guarantees it) and boot services must already have
 /// exited. Called exactly once per boot; never returns.
-#[cfg(not(test))]
 #[no_mangle]
 pub unsafe extern "C" fn kernel_main(handoff: u64) -> ! {
     serial::init();
@@ -161,7 +162,6 @@ pub unsafe extern "C" fn kernel_main(handoff: u64) -> ! {
     }
 }
 
-#[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     // One record, one exit. `panic_boot` is the single implementation of

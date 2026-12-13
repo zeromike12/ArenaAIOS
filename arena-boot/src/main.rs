@@ -26,19 +26,27 @@
 //! Deliberately *not* here: an allocator, page tables, PCIe, block I/O, any
 //! user-visible loader UI, or a kernel that runs multiple cores. See
 //! `docs/BOOT-ABI.md` and `docs/LIMITATIONS.md`.
+//!
+//! # Host testing
+//!
+//! This binary only links for `x86_64-unknown-uefi`. The pure modules are
+//! compiled from the `lib` target of this crate and tested on the host with
+//! `cargo test -p arena-boot --lib`.
 
-#![cfg_attr(not(test), no_std)]
-#![cfg_attr(not(test), no_main)]
+#![no_std]
+#![no_main]
 #![deny(missing_docs)]
 
 mod arch;
 mod efivar;
 mod fault;
 mod kernel_blob;
-mod kernel_image;
 mod loader;
 mod serial;
-mod sha256;
+
+// Pure modules live in the library target of this crate so host tests can
+// reach them without linking a UEFI binary.
+pub use arena_boot::{kernel_image, sha256};
 
 use arena_abi::marker;
 
@@ -63,7 +71,6 @@ pub(crate) fn embedded_kernel() -> &'static [u8] {
 /// # Safety
 ///
 /// Called by firmware with a valid image handle and system table pointer.
-#[cfg(not(test))]
 #[no_mangle]
 pub extern "efiapi" fn efi_main(
     image_handle: *mut core::ffi::c_void,
@@ -109,7 +116,6 @@ pub extern "efiapi" fn efi_main(
     }
 }
 
-#[cfg(not(test))]
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
     serial::print(marker::KERNEL_PANIC);

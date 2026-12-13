@@ -6,9 +6,16 @@ license.workspace = true
 publish.workspace = true
 description = "ArenaOS original freestanding kernel: validates the boot handoff, runs guest qualification, idles normally"
 
+# The freestanding kernel binary. Only linkable for x86_64-unknown-none.
 [[bin]]
 name = "arena-kernel"
 path = "src/main.rs"
+
+# Pure logic (SHA-256, variant matrix) shaped as a library so it is
+# host-testable: a binary that defines `_start` cannot be linked on the host.
+[lib]
+name = "arena_kernel"
+path = "src/lib.rs"
 
 [dependencies]
 arena-abi = { path = "../arena-abi" }

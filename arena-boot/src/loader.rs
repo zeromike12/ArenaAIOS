@@ -26,9 +26,10 @@ use crate::efivar::{
     ConfigurationTable, EfiMemoryDescriptor, Guid, GraphicsOutputProtocol,
     GRAPHICS_OUTPUT_PROTOCOL_GUID, SystemTable,
 };
-use crate::kernel_image::{self, ParsedKernel};
 use crate::serial;
-use crate::sha256;
+// Both live in this crate's library target (see `main.rs`).
+use crate::{kernel_image, sha256};
+use arena_boot::kernel_image::ParsedKernel;
 use arena_abi::elf::{
     align_down, align_up, LoadError, LOADER_MAX_SEGMENTS, KERNEL_LOAD_BASE, KERNEL_STACK_SIZE,
     KERNEL_STACK_TOP, PAGE_SIZE,

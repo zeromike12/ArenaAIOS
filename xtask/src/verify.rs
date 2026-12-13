@@ -287,12 +287,13 @@ pub fn run_transport_fixtures(dir: &Path) -> Vec<String> {
     let _ = sys::write(&tamper_dir.join("doctor.log"), "doctor_result=OK\n");
     let _ = sys::write(&tamper_dir.join("timings.env"), "fixture_ms=1\n");
     let tampered = base_report(fixture_records(), commit.clone(), &tamper_dir);
+    // Take the serial path before the report is consumed by `write_summary`.
+    let serial = tampered
+        .cases
+        .iter()
+        .find(|c| c.spec.id == "q")
+        .map(|c| c.serial_path.clone());
     if tampered.write_summary(&expected, &tamper_dir).is_ok() {
-        let serial = tampered
-            .cases
-            .iter()
-            .find(|c| c.spec.id == "q")
-            .map(|c| c.serial_path.clone());
         if let Some(serial_path) = serial {
             let _ = sys::write(&serial_path, "tampered\n");
             // Re-verify: the manifest must now fail for that file.
