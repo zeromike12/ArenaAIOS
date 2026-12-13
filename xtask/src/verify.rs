@@ -135,15 +135,13 @@ fn fixture_records() -> Vec<CaseRecord> {
                 s.push_str(&format!("{} handoff=0xc00000\n", arena_abi::marker::KERNEL_ENTRY));
                 for t in &spec.guest_tests {
                     s.push_str(&format!(
-                        "{}{}{}\n",
-                        arena_abi::marker::TEST_BEGIN,
-                        arena_abi::marker::TEST_CASE_SEPARATOR,
+                        "{}{}\n",
+                        arena_abi::marker::TEST_BEGIN_PREFIX,
                         t
                     ));
                     s.push_str(&format!(
-                        "{}{}{} detail=ok\n",
-                        arena_abi::marker::TEST_PASS,
-                        arena_abi::marker::TEST_CASE_SEPARATOR,
+                        "{}{} detail=ok\n",
+                        arena_abi::marker::TEST_PASS_PREFIX,
                         t
                     ));
                 }
@@ -544,16 +542,10 @@ pub fn run_selftests(dir: &Path) -> Vec<String> {
         let mut s = String::new();
         s.push_str(&format!("{}\n{}\n{}\n", arena_abi::marker::BOOT, arena_abi::marker::BOOT_SUCCESS_MARKER, arena_abi::marker::KERNEL_ENTRY));
         for t in &qualify.guest_tests {
+            s.push_str(&format!("{}{}\n", arena_abi::marker::TEST_BEGIN_PREFIX, t));
             s.push_str(&format!(
-                "{}{}{}\n",
-                arena_abi::marker::TEST_BEGIN,
-                arena_abi::marker::TEST_CASE_SEPARATOR,
-                t
-            ));
-            s.push_str(&format!(
-                "{}{}{} detail=ok\n",
-                arena_abi::marker::TEST_PASS,
-                arena_abi::marker::TEST_CASE_SEPARATOR,
+                "{}{} detail=ok\n",
+                arena_abi::marker::TEST_PASS_PREFIX,
                 t
             ));
         }
@@ -567,9 +559,8 @@ pub fn run_selftests(dir: &Path) -> Vec<String> {
             "fail marker",
             33,
             format!(
-                "{good}{}{}framework-selfcheck detail=bad\n",
-                arena_abi::marker::TEST_FAIL,
-                arena_abi::marker::TEST_CASE_SEPARATOR
+                "{good}{}framework-selfcheck detail=bad\n",
+                arena_abi::marker::TEST_FAIL_PREFIX
             ),
         ),
         ("forbidden testfail", 33, format!("{good}\n{}\n", arena_abi::marker::KERNEL_TESTFAIL)),

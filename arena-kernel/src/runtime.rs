@@ -134,10 +134,8 @@ pub fn panic_path(reason: &str) -> ! {
 /// The product image contains no reference to the exit port.
 #[cfg(feature = "test-exit")]
 pub fn test_exit(value: u8) -> ! {
-    // A field-name separator keeps the marker literal intact in the artifact;
-    // see the note in `guest::Suite::begin`.
-    serial::print(marker::TEST_EXIT);
-    serial::print(" channel=isa-debug-exit value=");
+    // One literal prefix, so the line survives in the artifact as written.
+    serial::print(marker::TEST_EXIT_PREFIX);
     serial::print_u64(value as u64);
     serial::print("\n");
     // SAFETY: port 0xf4 is the isa-debug-exit device in the fixed VM spec; the

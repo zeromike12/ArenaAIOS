@@ -107,29 +107,6 @@ pub fn print_digest(d: &[u8; 32]) {
     }
 }
 
-/// Write `a`, `b`, `c` with no separators, then a newline.
-///
-/// Whole-line writes (rather than separate `print` calls for the marker and its
-/// separator) keep `marker + " " + ...` **contiguous in `.rodata`**, so the
-/// shipped binary contains exactly the evidence strings the purity gate audits.
-/// See the note in `guest::Suite::begin`.
-pub fn line3(a: &str, b: &str, c: &str) {
-    print(a);
-    print(b);
-    print(c);
-    print("\n");
-}
-
-/// Write five strings then a newline (see [`line3`]).
-pub fn line5(a: &str, b: &str, c: &str, d: &str, e: &str) {
-    print(a);
-    print(b);
-    print(c);
-    print(d);
-    print(e);
-    print("\n");
-}
-
 /// ` key=<decimal>`.
 pub fn kv(key: &str, v: u64) {
     print(" ");

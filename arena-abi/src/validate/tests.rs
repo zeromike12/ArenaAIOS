@@ -608,8 +608,8 @@ pub enum CaseVerdict {
 /// This is a *host-side parser used only by these tests* to exercise the
 /// documented grammar. The authoritative parser is `xtask::classify`, which is
 /// the one that judges real evidence; keeping a second copy here is deliberate
-/// so the grammar has an independent implementation, and both use
-/// [`marker::TEST_CASE_SEPARATOR`] so the format cannot silently diverge.
+/// so the grammar has an independent implementation; both use the same
+/// `marker::TEST_*_PREFIX` literals, so the format cannot silently diverge.
 ///
 /// Rules (fail closed):
 /// * every name in `expected` must appear exactly once as BEGIN and exactly
@@ -623,18 +623,18 @@ pub fn parse_test_log(serial: &str, expected: &[&str]) -> Vec<(String, CaseVerdi
     let mut fails: Vec<String> = Vec::new();
     let mut unexpected: Vec<String> = Vec::new();
     let field = |rest: &str| -> String {
-        rest.strip_prefix(marker::TEST_CASE_SEPARATOR)
-            .and_then(|r| r.split_whitespace().next())
+        rest.split_whitespace()
+            .next()
             .unwrap_or("<malformed>")
             .to_string()
     };
     for line in serial.lines() {
         let line = line.trim_end_matches('\r');
-        if let Some(rest) = line.strip_prefix(marker::TEST_BEGIN) {
+        if let Some(rest) = line.strip_prefix(marker::TEST_BEGIN_PREFIX) {
             begins.push(field(rest));
-        } else if let Some(rest) = line.strip_prefix(marker::TEST_PASS) {
+        } else if let Some(rest) = line.strip_prefix(marker::TEST_PASS_PREFIX) {
             passes.push(field(rest));
-        } else if let Some(rest) = line.strip_prefix(marker::TEST_FAIL) {
+        } else if let Some(rest) = line.strip_prefix(marker::TEST_FAIL_PREFIX) {
             fails.push(field(rest));
         }
     }
@@ -678,10 +678,9 @@ const TWO: [&str; 2] = ["a", "b"];
 #[test]
 fn parser_accepts_complete_log() {
     let log = format!(
-        "{b}{s}a\n{p}{s}a detail=ok\n{b}{s}b\n{p}{s}b detail=ok\n",
-        b = marker::TEST_BEGIN,
-        p = marker::TEST_PASS,
-        s = marker::TEST_CASE_SEPARATOR
+        "{b}a\n{p}a detail=ok\n{b}b\n{p}b detail=ok\n",
+        b = marker::TEST_BEGIN_PREFIX,
+        p = marker::TEST_PASS_PREFIX
     );
     let v = parse_test_log(&log, &TWO);
     assert_eq!(
@@ -696,11 +695,10 @@ fn parser_accepts_complete_log() {
 #[test]
 fn parser_rejects_contradictory_markers() {
     let log = format!(
-        "{b}{s}a\n{p}{s}a detail=ok\n{f}{s}a detail=bad\n{b}{s}b\n{p}{s}b detail=ok\n",
-        b = marker::TEST_BEGIN,
-        p = marker::TEST_PASS,
-        f = marker::TEST_FAIL,
-        s = marker::TEST_CASE_SEPARATOR
+        "{b}a\n{p}a detail=ok\n{f}a detail=bad\n{b}b\n{p}b detail=ok\n",
+        b = marker::TEST_BEGIN_PREFIX,
+        p = marker::TEST_PASS_PREFIX,
+        f = marker::TEST_FAIL_PREFIX
     );
     let v = parse_test_log(&log, &TWO);
     assert!(matches!(&v[0].1, CaseVerdict::Fail(m) if m.contains("contradictory")));
@@ -709,10 +707,9 @@ fn parser_rejects_contradictory_markers() {
 #[test]
 fn parser_rejects_missing_and_duplicate() {
     let log = format!(
-        "{b}{s}a\n{p}{s}a detail=ok\n{p}{s}a detail=ok\n",
-        b = marker::TEST_BEGIN,
-        p = marker::TEST_PASS,
-        s = marker::TEST_CASE_SEPARATOR
+        "{b}a\n{p}a detail=ok\n{p}a detail=ok\n",
+        b = marker::TEST_BEGIN_PREFIX,
+        p = marker::TEST_PASS_PREFIX
     );
     let v = parse_test_log(&log, &TWO);
     assert!(matches!(&v[0].1, CaseVerdict::Duplicate(_)));
@@ -722,10 +719,9 @@ fn parser_rejects_missing_and_duplicate() {
 #[test]
 fn parser_rejects_unexpected_tests() {
     let log = format!(
-        "{b}{s}a\n{p}{s}a detail=ok\n{b}{s}b\n{p}{s}b detail=ok\n{p}{s}c detail=ok\n",
-        b = marker::TEST_BEGIN,
-        p = marker::TEST_PASS,
-        s = marker::TEST_CASE_SEPARATOR
+        "{b}a\n{p}a detail=ok\n{b}b\n{p}b detail=ok\n{p}c detail=ok\n",
+        b = marker::TEST_BEGIN_PREFIX,
+        p = marker::TEST_PASS_PREFIX
     );
     let v = parse_test_log(&log, &TWO);
     assert!(v
@@ -736,10 +732,9 @@ fn parser_rejects_unexpected_tests() {
 #[test]
 fn parser_rejects_begin_without_terminal() {
     let log = format!(
-        "{b}{s}a\n{b}{s}b\n{p}{s}b detail=ok\n",
-        b = marker::TEST_BEGIN,
-        p = marker::TEST_PASS,
-        s = marker::TEST_CASE_SEPARATOR
+        "{b}a\n{b}b\n{p}b detail=ok\n",
+        b = marker::TEST_BEGIN_PREFIX,
+        p = marker::TEST_PASS_PREFIX
     );
     let v = parse_test_log(&log, &TWO);
     assert!(matches!(&v[0].1, CaseVerdict::Missing(_)));

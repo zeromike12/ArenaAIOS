@@ -133,18 +133,19 @@ pub fn guest_test_lines(lines: &[&str]) -> BTreeMap<String, Vec<&'static str>> {
     const MALFORMED: &str = "<malformed>";
     let mut map: BTreeMap<String, Vec<&'static str>> = BTreeMap::new();
     for line in lines {
+        // The prefixes are the *same single literals* the guest writes, so the
+        // grammar is shared by construction rather than by convention.
         for (prefix, kind) in [
-            (marker::TEST_BEGIN, "begin"),
-            (marker::TEST_PASS, "pass"),
-            (marker::TEST_FAIL, "fail"),
+            (marker::TEST_BEGIN_PREFIX, "begin"),
+            (marker::TEST_PASS_PREFIX, "pass"),
+            (marker::TEST_FAIL_PREFIX, "fail"),
         ] {
             let Some(rest) = line.strip_prefix(prefix) else {
                 continue;
             };
-            // Shared with the producer: `marker` + `" test="` + name.
             let name = rest
-                .strip_prefix(marker::TEST_CASE_SEPARATOR)
-                .and_then(|r| r.split_whitespace().next())
+                .split_whitespace()
+                .next()
                 .filter(|name| !name.is_empty())
                 .unwrap_or(MALFORMED);
             map.entry(name.to_string()).or_default().push(kind);
@@ -443,16 +444,10 @@ mod tests {
         s.push_str(&format!("{} handoff=0xc00000 rsp=0xb18000\n", marker::KERNEL_ENTRY));
         s.push_str(&format!("{} version=1 size=256 behavior=1\n", marker::KERNEL_HANDOFF));
         for t in marker::GUEST_TESTS {
+            s.push_str(&format!("{}{}\n", marker::TEST_BEGIN_PREFIX, t));
             s.push_str(&format!(
-                "{}{}{}\n",
-                marker::TEST_BEGIN,
-                marker::TEST_CASE_SEPARATOR,
-                t
-            ));
-            s.push_str(&format!(
-                "{}{}{} detail=ok\n",
-                marker::TEST_PASS,
-                marker::TEST_CASE_SEPARATOR,
+                "{}{} detail=ok\n",
+                marker::TEST_PASS_PREFIX,
                 t
             ));
         }
@@ -471,17 +466,9 @@ mod tests {
     fn rejects_missing_test() {
         let mut s = good_serial();
         let last = marker::GUEST_TESTS[marker::GUEST_TESTS.len() - 1];
+        s = s.replace(&format!("{}{}\n", marker::TEST_BEGIN_PREFIX, last), "");
         s = s.replace(
-            &format!("{}{}{}\n", marker::TEST_BEGIN, marker::TEST_CASE_SEPARATOR, last),
-            "",
-        );
-        s = s.replace(
-            &format!(
-                "{}{}{} detail=ok\n",
-                marker::TEST_PASS,
-                marker::TEST_CASE_SEPARATOR,
-                last
-            ),
+            &format!("{}{} detail=ok\n", marker::TEST_PASS_PREFIX, last),
             "",
         );
         let v = classify(&qualify_spec(), 33, &s);

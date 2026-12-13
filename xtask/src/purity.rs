@@ -62,7 +62,7 @@ pub const REQUIRED_QUALIFICATION_STRINGS: [&str; 6] = [
     "ARENAOS-TEST-FAIL test=",
     "ARENAOS-KERNEL-TESTPASS",
     "ARENAOS-KERNEL-TESTFAIL",
-    "ARENAOS-KERNEL-EXIT",
+    "ARENAOS-KERNEL-EXIT channel=isa-debug-exit value=",
 ];
 
 /// Literals the production kernel must not contain.

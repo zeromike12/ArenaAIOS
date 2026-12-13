@@ -53,41 +53,36 @@ impl Suite {
     // emitted literal survives in the shipped artifact and the purity gate can
     // audit it. These lines are also unambiguous to read.
 
-    // The field names come from `marker` so the producer and the classifier
-    // parse/produce exactly one grammar.
+    // Each line is written from one *single-literal* prefix plus the variable
+    // parts. See `marker::TEST_BEGIN_PREFIX` for why the prefix is one literal
+    // rather than a marker plus a separator argument.
 
     /// Begin a case (exactly one terminal line must follow).
     pub fn begin(&mut self, name: &'static str) {
         self.current = name;
-        serial::line3(
-            marker::TEST_BEGIN,
-            marker::TEST_CASE_SEPARATOR,
-            name,
-        );
+        serial::print(marker::TEST_BEGIN_PREFIX);
+        serial::print(name);
+        serial::print("\n");
     }
 
     /// Record a pass.
     pub fn pass(&mut self, detail: &str) {
         self.passed += 1;
-        serial::line5(
-            marker::TEST_PASS,
-            marker::TEST_CASE_SEPARATOR,
-            self.current,
-            " detail=",
-            detail,
-        );
+        serial::print(marker::TEST_PASS_PREFIX);
+        serial::print(self.current);
+        serial::print(" detail=");
+        serial::print(detail);
+        serial::print("\n");
     }
 
     /// Record a failure.
     pub fn fail(&mut self, detail: &str) {
         self.failed += 1;
-        serial::line5(
-            marker::TEST_FAIL,
-            marker::TEST_CASE_SEPARATOR,
-            self.current,
-            " detail=",
-            detail,
-        );
+        serial::print(marker::TEST_FAIL_PREFIX);
+        serial::print(self.current);
+        serial::print(" detail=");
+        serial::print(detail);
+        serial::print("\n");
     }
 
     /// `(passed, failed)`.

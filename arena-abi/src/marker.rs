@@ -65,17 +65,26 @@ pub const KERNEL_HANG: &str = "ARENAOS-KERNEL-HANG";
 /// Normal image is now resident and idle.
 pub const KERNEL_IDLE: &str = "ARENAOS-KERNEL-IDLE";
 
-/// Separator between a test marker and the case name in evidence lines.
+/// Complete line prefixes, each a **single literal**.
 ///
-/// The separator is a *field name*, never a bare space. Rust merges equal
-/// string literals and the linker deduplicates shared suffixes, so a `" "`
-/// separator becomes an anonymous literal shared with other code; the marker
-/// then no longer sits in front of its separator anywhere in the shipped
-/// image, which defeats auditing the artifact for test strings. `" test="`
-/// can never be a suffix of the marker, so the emitted literal survives.
-/// Producer (`arena-kernel`) and consumer (`xtask`) both use this constant, so
-/// the grammar cannot drift. See `xtask::purity`.
-pub const TEST_CASE_SEPARATOR: &str = " test=";
+/// This is not stylistic. Emitting `marker` and `" test="` as two separate
+/// `&str` arguments lets the optimiser and the linker treat them as two
+/// independent constants: they may be deduplicated, reordered or merged with
+/// unrelated strings, and observation of real release builds shows the
+/// marker can end up not followed by its separator at all — which makes the
+/// shipped artifact un-auditable for the very strings the purity gate looks
+/// for. A single string literal's bytes are contiguous by language guarantee,
+/// so these prefixes are always present exactly as written.
+///
+/// Producer (`arena-kernel`) writes `<prefix><name>`; consumer (`xtask`)
+/// parses with the same constants.
+pub const TEST_BEGIN_PREFIX: &str = "ARENAOS-TEST-BEGIN test=";
+/// See [`TEST_BEGIN_PREFIX`].
+pub const TEST_PASS_PREFIX: &str = "ARENAOS-TEST-PASS test=";
+/// See [`TEST_BEGIN_PREFIX`].
+pub const TEST_FAIL_PREFIX: &str = "ARENAOS-TEST-FAIL test=";
+/// Termination line prefix (one literal, same reason as above).
+pub const TEST_EXIT_PREFIX: &str = "ARENAOS-KERNEL-EXIT channel=isa-debug-exit value=";
 
 /// Guest test names (order matters: the guest runs them in this order and the
 /// parser requires exactly this set, each exactly once).
