@@ -260,6 +260,12 @@ jobs:
         if: always()
         run: python3 tools/summarize.py --mode full
 
+      # Independent verification of the exact bytes being uploaded, using the
+      # verifier shipped inside the artifact (manifest paths resolve from
+      # out/qualification/ itself).
+      - name: Verify shipped artifact (manifest + summary)
+        run: ./out/qualification/verify-artifact.sh out/qualification full
+
       - name: Upload qualification artifacts
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
