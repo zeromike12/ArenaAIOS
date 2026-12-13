@@ -75,6 +75,9 @@ else
 fi
 
 if [ -n "$CHANNEL" ] && command -v rustup >/dev/null 2>&1; then
+  HOST_TARGET="$(rustup run "$CHANNEL" rustc -vV 2>/dev/null | sed -n 's/^host: //p')"
+  kv rust_host_target "${HOST_TARGET:-unknown}"
+  INSTALLED_COMPONENTS="$(rustup component list --toolchain "$CHANNEL" --installed 2>/dev/null || true)"
   if V=$(rustup run "$CHANNEL" rustc --version 2>/dev/null); then
     kv rustc "$V"
   else
@@ -96,7 +99,11 @@ if [ -n "$CHANNEL" ] && command -v rustup >/dev/null 2>&1; then
     fi
   done
   for c in $RUST_COMPONENTS; do
-    if rustup component list --toolchain "$CHANNEL" --installed 2>/dev/null | grep -qx "$c"; then
+    # rustup `component list --installed` prints Manifest::name(), which is
+    # "<short>-<target>" for target-specific components (e.g. rustfmt-x86_64-...)
+    # and bare for wildcard components (e.g. rust-src). Accept both forms.
+    if printf '%s\n' "$INSTALLED_COMPONENTS" | grep -qxF "$c" || \
+       printf '%s\n' "$INSTALLED_COMPONENTS" | grep -qxF "$c-$HOST_TARGET"; then
       kv "component_$c" installed
     else
       kv "component_$c" MISSING

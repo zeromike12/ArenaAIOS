@@ -221,6 +221,10 @@ log "case=$CASE expect=$EXPECT classification=$CLASS qemu_exit=$RC duration_ms=$
 if [ -n "${GITHUB_ACTIONS:-}" ]; then
   if [ "$CLASS" != "$EXPECT" ]; then
     echo "::error::run-case $CASE: expect=$EXPECT got=$CLASS qemu_exit=$RC duration_ms=$DUR_MS"
+    SER_ESC=$(head -c 1200 "$SERIAL" 2>/dev/null | tr '\n\r' '||' | sed 's/%/%25/g')
+    QERR_ESC=$(tail -c 1600 "$QERR" 2>/dev/null | tr '\n\r' '||' | sed 's/%/%25/g')
+    DBG_ESC=$(tail -c 1600 "$DBG" 2>/dev/null | tr '\n\r' '||' | sed 's/%/%25/g')
+    echo "::error::run-case $CASE evidence: serial[${SER_ESC}] qemu_stderr[${QERR_ESC}] debugcon[${DBG_ESC}]"
   else
     echo "::notice::run-case $CASE: classification=$CLASS qemu_exit=$RC duration_ms=$DUR_MS"
   fi
