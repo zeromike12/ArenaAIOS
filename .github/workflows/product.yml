@@ -106,8 +106,8 @@ jobs:
           if [ "$RC" -ne 0 ]; then
             # Emit the doctor's own report as an annotation: the job log may
             # be unreachable, and a missing tool must be visible in review.
-            ESC=$(printf '%s' "$OUT" | sed -e 's/%/%25/g' -e 's/\r/%0D/g' | python3 -c 'import sys; print(sys.stdin.read().replace(chr(10),"%0A"), end="")')
-            echo "::error title=doctor rc=${RC}::$ESC"
+            ESC=$(printf '%s\n' "$OUT" | python3 tools/annotate-text.py)
+            echo "::error title=doctor rc=${RC}::${ESC}"
           fi
           exit "$RC"
 

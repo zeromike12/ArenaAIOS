@@ -13,7 +13,7 @@
 //! reported, never hidden.
 
 use crate::build::{self, BuildLog};
-use crate::classify::{self, CaseFamily, Classification, Verdict};
+use crate::classify::{self, CaseFamily, Classification};
 use crate::env;
 use crate::json::Json;
 use crate::purity;
