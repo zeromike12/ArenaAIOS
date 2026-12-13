@@ -1,0 +1,137 @@
+# ArenaOS P00 product build + guest qualification.
+#
+# This is the REAL product gate. Unlike the P00-E infrastructure qualification
+# (which proves the toolchain, QEMU and OVMF work with throwaway fixtures), this
+# workflow builds the actual ArenaOS bootloader and kernel, embeds the kernel
+# in the loader, and boots the resulting images under the fixed VM spec.
+#
+# Everything it asserts is produced by xtask (`cargo xtask accept`), i.e. the
+# exact command a local agent runs. The workflow adds only CI plumbing:
+# provisioning, caching and artifact upload.
+#
+# Triggers (portable):
+#   - workflow_dispatch: manual qualification of any branch;
+#   - push to main / arena/**: continuous product gate;
+#   - pull_request targeting main: gate before integration (same-repo heads).
+#
+# Security posture: contents: read, no secrets, all actions pinned to full
+# commit SHAs, official sources only (rustup + Ubuntu apt + GitHub actions).
+
+name: P00 product qualification
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - 'arena/**'
+    paths-ignore:
+      - 'docs/**'
+      - 'agents/**'
+      - '**.md'
+  pull_request:
+    branches:
+      - main
+    paths-ignore:
+      - 'docs/**'
+      - 'agents/**'
+      - '**.md'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: p00-product-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  qualify:
+    name: product build + guest qualification
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Fail closed on stale output: every run builds and boots from scratch.
+      - name: Prepare clean evidence directory
+        run: |
+          rm -rf out
+          mkdir -p out
+
+      - name: Cache Rust toolchain (rustup + cargo home)
+        id: cache_rust
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.rustup
+            ~/.cargo
+          key: ${{ runner.os }}-rust-${{ hashFiles('rust-toolchain.toml') }}
+
+      - name: Bootstrap (run 1)
+        id: bootstrap_1
+        timeout-minutes: 10
+        run: |
+          set +e
+          START=$(date +%s%N)
+          ./tools/bootstrap.sh
+          RC=$?
+          set -e
+          END=$(date +%s%N)
+          MS=$(( (END - START) / 1000000 ))
+          mkdir -p out/ci
+          {
+            echo "bootstrap_1_ms=${MS}"
+            echo "bootstrap_1_rc=${RC}"
+            echo "cache_hit=${{ steps.cache_rust.outputs.cache-hit }}"
+          } >> out/ci/timings.env
+          echo "::notice::bootstrap run 1: ${MS} ms (cache_hit=${{ steps.cache_rust.outputs.cache-hit }})"
+          exit "$RC"
+
+      - name: Environment doctor (product)
+        run: ./target/debug/xtask doctor || cargo run -q -p xtask -- doctor
+
+      # The canonical product gate. Fails closed: any missing case, stale
+      # receipt, tampered evidence, wrong exit status, contradictory marker or
+      # budget violation fails this step and the job.
+      - name: Product acceptance (cargo xtask accept --mode full)
+        run: |
+          set +e
+          START=$(date +%s%N)
+          cargo run -q -p xtask -- accept --mode full
+          RC=$?
+          set -e
+          END=$(date +%s%N)
+          MS=$(( (END - START) / 1000000 ))
+          echo "accept_ms=${MS}" >> out/ci/timings.env
+          echo "accept_rc=${RC}" >> out/ci/timings.env
+          echo "::notice::product acceptance: rc=${RC} duration_ms=${MS}"
+          exit "$RC"
+
+      # Independent verification of the exact archive being uploaded, using
+      # the verifier shipped inside it.
+      - name: Verify shipped archive
+        run: |
+          ./out/phase/verify.sh
+          cargo run -q -p xtask -- verify out/phase
+
+      # Preserve the raw evidence, receipts and hashes even when the gate
+      # failed, so a reviewer can see why.
+      - name: Upload product qualification archive
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: p00-product-${{ github.run_attempt }}
+          path: |
+            out/phase/
+            out/ci/
+          if-no-files-found: warn
+          retention-days: 30
