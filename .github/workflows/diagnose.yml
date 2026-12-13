@@ -1,9 +1,9 @@
 name: Diagnose (developer aid)
 
-# Temporary: surfaces compiler diagnostics through check-run annotations,
-# which is the readable evidence channel in this environment (job logs and
-# artifacts live on hosts the sandbox cannot reach). Not part of the product
-# gate; deleted before the P00 review.
+# Temporary: surfaces compiler diagnostics and ELF layout through check-run
+# annotations, which is the readable evidence channel in this environment (job
+# logs and artifacts live on hosts the sandbox cannot reach). Not part of the
+# product gate; deleted before the P00 review.
 on:
   push:
     branches:
@@ -21,7 +21,7 @@ jobs:
   build:
     name: build diagnostics
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -36,20 +36,57 @@ jobs:
       - name: Bootstrap
         run: ./tools/bootstrap.sh
 
-      - name: Host-target diagnostics
+      - name: Product-target build + ELF layout
         run: |
           set +e
-          cargo build --workspace --lib --locked > out.build.log 2>&1
-          python3 tools/annotate-diag.py host-build out.build.log
-          cargo test --workspace --lib --locked --no-run > out.test.log 2>&1
-          python3 tools/annotate-diag.py host-test out.test.log
-          exit 0
-
-      - name: Product-target diagnostics
-        run: |
-          set +e
-          cargo build -p arena-kernel --features bin --target x86_64-unknown-none --release --locked > out.kernel.log 2>&1
-          cargo build -p arena-boot --features bin --target x86_64-unknown-uefi --release --locked > out.boot.log 2>&1
+          cargo build -p arena-kernel --features bin,test-exit \
+            --target x86_64-unknown-none --release --locked > out.kernel.log 2>&1
+          KRC=$?
+          cargo build -p arena-boot --features bin \
+            --target x86_64-unknown-uefi --release --locked > out.boot.log 2>&1
+          BRC=$?
           python3 tools/annotate-diag.py kernel out.kernel.log
           python3 tools/annotate-diag.py loader out.boot.log
+          echo "kernel build rc=$KRC loader build rc=$BRC"
+          KERNEL=target/x86_64-unknown-none/release/arena-kernel-normal
+          if [ -f "$KERNEL" ]; then
+            python3 tools/annotate-elf.py "$KERNEL"
+          else
+            echo "::error title=elf::kernel binary not produced"
+          fi
+          exit 0
+
+      - name: Build product artifacts through the runner
+        run: |
+          set +e
+          cargo run -q -p xtask -- build > out.build.log 2>&1
+          python3 tools/annotate-diag.py build out.build.log
+          echo "::notice title=build-rc::xtask build rc=$?"
+          KERNEL=target/x86_64-unknown-none/release/arena-kernel-normal
+          if [ -f "$KERNEL" ]; then
+            python3 tools/annotate-elf.py "$KERNEL"
+          else
+            echo "::error title=elf::kernel binary not produced"
+          fi
+          exit 0
+
+      - name: Boot one representative case
+        run: |
+          set +e
+          # One case only: the boot path is shared, so the normal image proves
+          # it just as well as nine images do, and costs a fraction of the time.
+          timeout 240 cargo run -q -p xtask -- run --timeout 20 \
+            > out.run.log 2>&1
+          RC=$?
+          python3 tools/annotate-diag.py run out.run.log
+          echo "::notice title=run-rc::xtask run rc=$RC"
+          # The loader's own lines are the evidence; they are inside the
+          # serial log, which no other channel can reach.
+          for f in $(find out -path '*serial*' -name '*.log' 2>/dev/null); do
+            echo "::group::$f"
+            cat "$f"
+            echo "::endgroup::"
+            python3 tools/annotate-text.py < "$f" > /tmp/serial.txt
+            echo "::notice title=serial-$(basename "$f" | tr '.' '-')::$(cat /tmp/serial.txt)"
+          done
           exit 0

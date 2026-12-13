@@ -6,49 +6,36 @@
 //! reserved image window.
 
 use arena_abi::elf::{self, ElfHeader, LoadError, ProgramSegment};
-use arena_abi::marker;
 
-use crate::serial;
-
-/// Print every program header of a kernel image, for failure diagnosis.
+/// Decode every program header without applying the placement policy.
 ///
-/// Emitted only after a rejection: the loader has no other way to show an
-/// operator why a layout was refused, and the headers are exactly the input
-/// to that decision.
-pub fn dump_program_headers(bytes: &[u8]) {
-    let Ok(hdr) = read_header(bytes) else {
-        return;
-    };
+/// Used only to explain a rejection: `parse` stops at the first policy
+/// violation, and on a firmware boot there is no other way to observe the
+/// layout that was refused. Returns the number of headers, or `None` if the
+/// headers themselves can't be read.
+pub fn raw_program_headers(
+    bytes: &[u8],
+) -> Option<(usize, [ProgramSegment; elf::LOADER_MAX_SEGMENTS])> {
+    let hdr = read_header(bytes).ok()?;
+    if hdr.phnum as usize > elf::LOADER_MAX_SEGMENTS {
+        return None;
+    }
+    let mut all = [ProgramSegment::ZERO; elf::LOADER_MAX_SEGMENTS];
+    let mut n = 0usize;
     for i in 0..hdr.phnum as usize {
         let off = hdr.phoff as usize + i * hdr.phentsize as usize;
-        let (Ok(p_type), Ok(p_flags), Ok(p_offset), Ok(vaddr), Ok(paddr), Ok(filesz), Ok(memsz)) = (
-            read_u32(bytes, off),
-            read_u32(bytes, off + 4),
-            read_u64(bytes, off + 8),
-            read_u64(bytes, off + 16),
-            read_u64(bytes, off + 24),
-            read_u64(bytes, off + 32),
-            read_u64(bytes, off + 40),
-        ) else {
-            return;
+        all[n] = ProgramSegment {
+            p_type: read_u32(bytes, off).ok()?,
+            p_flags: read_u32(bytes, off + 4).ok()?,
+            p_offset: read_u64(bytes, off + 8).ok()?,
+            p_vaddr: read_u64(bytes, off + 16).ok()?,
+            p_paddr: read_u64(bytes, off + 24).ok()?,
+            p_filesz: read_u64(bytes, off + 32).ok()?,
+            p_memsz: read_u64(bytes, off + 40).ok()?,
         };
-        serial::print(marker::BOOT);
-        serial::print(" phdr type=");
-        serial::print_u64(p_type as u64);
-        serial::print(" flags=");
-        serial::print_u64(p_flags as u64);
-        serial::print(" off=");
-        serial::print_hex(p_offset);
-        serial::print(" vaddr=");
-        serial::print_hex(vaddr);
-        serial::print(" paddr=");
-        serial::print_hex(paddr);
-        serial::print(" filesz=");
-        serial::print_hex(filesz);
-        serial::print(" memsz=");
-        serial::print_hex(memsz);
-        serial::print("\n");
+        n += 1;
     }
+    Some((n, all))
 }
 
 /// Parsed view of a kernel ELF: header, loadable segments, entry.

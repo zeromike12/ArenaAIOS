@@ -101,8 +101,29 @@ pub unsafe fn run(
             serial::print(e.as_str());
             serial::print("\n");
             // The layout is not otherwise visible from outside the VM, so dump
-            // the raw PT_LOAD headers that failed validation.
-            kernel_image::dump_program_headers(blob);
+            // the program headers that failed validation. Printing lives here
+            // because `kernel_image` is also built for the host, where there is
+            // no serial port.
+            if let Some((count, headers)) = kernel_image::raw_program_headers(blob) {
+                for seg in headers.iter().take(count) {
+                    serial::print(marker::BOOT);
+                    serial::print(" phdr type=");
+                    serial::print_u64(seg.p_type as u64);
+                    serial::print(" flags=");
+                    serial::print_u64(seg.p_flags as u64);
+                    serial::print(" off=");
+                    serial::print_hex(seg.p_offset);
+                    serial::print(" vaddr=");
+                    serial::print_hex(seg.p_vaddr);
+                    serial::print(" paddr=");
+                    serial::print_hex(seg.p_paddr);
+                    serial::print(" filesz=");
+                    serial::print_hex(seg.p_filesz);
+                    serial::print(" memsz=");
+                    serial::print_hex(seg.p_memsz);
+                    serial::print("\n");
+                }
+            }
             return Outcome::Failed(load_error_token(e));
         }
     };
