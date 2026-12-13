@@ -97,7 +97,19 @@ jobs:
           exit "$RC"
 
       - name: Environment doctor (product)
-        run: ./target/debug/xtask doctor || cargo run -q -p xtask -- doctor
+        run: |
+          set +e
+          OUT=$(cargo run -q -p xtask -- doctor 2>&1)
+          RC=$?
+          set -e
+          printf '%s\n' "$OUT"
+          if [ "$RC" -ne 0 ]; then
+            # Emit the doctor's own report as an annotation: the job log may
+            # be unreachable, and a missing tool must be visible in review.
+            ESC=$(printf '%s' "$OUT" | sed -e 's/%/%25/g' -e 's/\r/%0D/g' | python3 -c 'import sys; print(sys.stdin.read().replace(chr(10),"%0A"), end="")')
+            echo "::error title=doctor rc=${RC}::$ESC"
+          fi
+          exit "$RC"
 
       # The canonical product gate. Fails closed: any missing case, stale
       # receipt, tampered evidence, wrong exit status, contradictory marker or
