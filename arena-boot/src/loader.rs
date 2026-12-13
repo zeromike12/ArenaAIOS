@@ -479,6 +479,29 @@ fn dump_map_overlaps(
     serial::print_kv_hex(" loader_image", self_addr);
     serial::print_kv(" loader_pages", self_pages as u64);
     serial::print("\n");
+    // Largest free run is what decides whether the ABI's fixed window is
+    // reachable at all, so compute it rather than expecting a reader to scan
+    // 126 descriptors.
+    const EFI_CONVENTIONAL_MEMORY: u32 = 7;
+    let mut best_start = 0u64;
+    let mut best_pages = 0u64;
+    for i in 0..count {
+        // SAFETY: `i < count` and each descriptor lies within `size` bytes.
+        let d = unsafe {
+            &*((buf as *const u8).add(i * descriptor_size) as *const EfiMemoryDescriptor)
+        };
+        if d.type_id == EFI_CONVENTIONAL_MEMORY && d.number_of_pages > best_pages {
+            best_pages = d.number_of_pages;
+            best_start = d.physical_start;
+        }
+    }
+    serial::print(marker::BOOT);
+    serial::print(" reserve-largest-free");
+    serial::print_kv_hex(" start", best_start);
+    serial::print_kv(" pages", best_pages);
+    serial::print_kv(" end", best_start + best_pages * PAGE_SIZE);
+    serial::print("\n");
+
     let mut shown = 0usize;
     for i in 0..count {
         // SAFETY: `i < count` and each descriptor lies within `size` bytes.
@@ -488,22 +511,23 @@ fn dump_map_overlaps(
         let start = d.physical_start;
         let end = start.saturating_add(d.number_of_pages * PAGE_SIZE);
         let hits = start < want_end && end > addr;
-        if !hits && shown >= 48 {
+        // Only conflicts, plus the descriptors between 8 MiB and 64 MiB where
+        // the fixed ABI windows live.
+        let interesting = hits || (0x80_0000..0x400_0000).contains(&start);
+        if !interesting || shown >= 32 {
             continue;
         }
         serial::print(marker::BOOT);
         serial::print(if hits {
             " reserve-conflict type="
         } else {
-            " map type="
+            " reserve-near type="
         });
         serial::print_u64(d.type_id as u64);
         serial::print_kv_hex(" start", start);
         serial::print_kv(" pages", d.number_of_pages);
         serial::print("\n");
-        if !hits {
-            shown += 1;
-        }
+        shown += 1;
     }
 }
 
