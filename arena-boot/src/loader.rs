@@ -391,10 +391,73 @@ fn reserve(bs: &BootServices, addr: u64, len: u64) -> Result<(), Outcome> {
         serial::print_hex(addr);
         serial::print(" status=");
         serial::print_hex(status as u64);
+        serial::print_kv(" pages", pages as u64);
         serial::print("\n");
+        // A failed AllocateAddress is EFI_NOT_FOUND when the range is not
+        // free, which says nothing about *what* occupies it. Ask the firmware
+        // for the descriptors covering the request: on a boot with no other
+        // evidence channel this is the only way to see the conflict.
+        dump_map_overlaps(bs, addr, len);
         return Err(Outcome::Failed("reserve-failed"));
     }
     Ok(())
+}
+
+/// Print every memory-map descriptor intersecting `[addr, addr + len)`.
+fn dump_map_overlaps(bs: &BootServices, addr: u64, len: u64) {
+    // A generously sized scratch buffer inside the (not yet reserved) arena
+    // window; only the descriptors are read and only on the failure path.
+    let mut size: usize = MAP_BUFFER_BYTES;
+    let buf = elf_layout::LOADER_ARENA_BASE as *mut EfiMemoryDescriptor;
+    let mut key = 0usize;
+    let mut descriptor_size = 0usize;
+    let mut descriptor_version = 0u32;
+    // SAFETY: documented boot service into a fixed scratch window; the
+    // firmware writes at most `size` bytes.
+    let status = unsafe {
+        (bs.get_memory_map)(
+            &mut size,
+            buf,
+            &mut key,
+            &mut descriptor_size,
+            &mut descriptor_version,
+        )
+    };
+    let stride_ok = descriptor_size >= core::mem::size_of::<EfiMemoryDescriptor>();
+    if status != efivar::EFI_SUCCESS || !stride_ok {
+        serial::print(marker::BOOT);
+        serial::print(" stage=reserve-map-unavailable status=");
+        serial::print_hex(status as u64);
+        serial::print("\n");
+        return;
+    }
+    let want_end = addr.saturating_add(len);
+    let count = size / descriptor_size;
+    let mut shown = 0u32;
+    for i in 0..count {
+        // SAFETY: `i < count` and each descriptor lies within `size` bytes.
+        let d = unsafe {
+            &*((buf as *const u8).add(i * descriptor_size) as *const EfiMemoryDescriptor)
+        };
+        let start = d.physical_start;
+        let end = start.saturating_add(d.number_of_pages * PAGE_SIZE);
+        if start < want_end && end > addr {
+            serial::print(marker::BOOT);
+            serial::print(" reserve-conflict type=");
+            serial::print_u64(d.type_id as u64);
+            serial::print_kv_hex(" start", start);
+            serial::print_kv(" pages", d.number_of_pages);
+            serial::print("\n");
+            shown += 1;
+            if shown == 8 {
+                break;
+            }
+        }
+    }
+    if shown == 0 {
+        serial::print(marker::BOOT);
+        serial::print(" reserve-conflict none\n");
+    }
 }
 
 /// Copy segments into the reserved window and zero-fill `p_memsz` tails.
