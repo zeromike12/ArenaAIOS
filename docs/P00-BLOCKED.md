@@ -1,5 +1,13 @@
 # P00 BLOCKED — environment evidence
 
+> **Status note (2026-12-13, P00-E):** this record is preserved as the original
+> blocker evidence. It is superseded *for provisioning purposes* by the approved
+> remote environment established in P00-E (`.github/workflows/qualification.yml`,
+> `tools/bootstrap.sh`, `tools/doctor.sh`, `docs/BUILD-ENVIRONMENT.md`): pinned
+> Rust and QEMU/OVMF now run on GitHub-hosted Ubuntu 24.04 with TCG, and no
+> system packages were installed in this sandbox. The license decision remains
+> pending. P00 kernel work still requires C review of P00-E first.
+
 Date: 2026-12-13
 Phase: P00 Foundation
 Status: BLOCKED (no boot claim, no build claim)

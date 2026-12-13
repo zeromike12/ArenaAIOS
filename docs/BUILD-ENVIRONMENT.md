@@ -134,6 +134,58 @@ sandbox — see `docs/P00-BLOCKED.md`), `tools/doctor.sh` still runs and reports
 the gaps, but provisioning must happen in CI. `tools/bootstrap.sh` fails with
 an explicit message rather than hunting for alternate sources.
 
+## Qualification results (2026-12-13, recorded by the P00-E engineer)
+
+Five workflow runs on `arena/2aba2455-arenaaios`; the first three failed and
+were fixed from annotation-captured evidence (component-name matching, then a
+missing-OVMF-argument bug), the last two passed completely:
+
+| Run | Commit | Result | Notes |
+| --- | --- | --- | --- |
+| [49081745921](https://github.com/zeromike12/ArenaAIOS/actions/runs/49081745921) | `bd9f458` | FAIL | doctor false-negative (`component list --installed` prints target-suffixed names) |
+| [49083242347](https://github.com/zeromike12/ArenaAIOS/actions/runs/49083242347) | `dbc7828` | FAIL | same; full doctor report captured via annotation |
+| [49083822544](https://github.com/zeromike12/ArenaAIOS/actions/runs/49083822544) | `2d3b3f6` | FAIL | doctor OK, builds OK; guest timed out because OVMF pflash args were not passed (SeaBIOS booted) — debugcon evidence in annotation |
+| [49084205840](https://github.com/zeromike12/ArenaAIOS/actions/runs/49084205840) | `e7ed7bc` | **PASS ×2** | attempt 1 = cold provisioning, attempt 2 = cached provisioning |
+| [49084720085](https://github.com/zeromike12/ArenaAIOS/actions/runs/49084720085) | `86e29ab` | **PASS** | tested SHA; job wall 70 s; artifact `p00e-qualification-a1` (id 16663193295, 216103 B) |
+
+Measured durations (ms), from `timings.env`/annotations:
+
+| Metric | cold (attempt 1) | cached (attempt 2) | tested SHA (`86e29ab`, cached) |
+| --- | ---: | ---: | ---: |
+| bootstrap run 1 (provisioning) | 47782 (`cache_hit` empty = miss) | 18956 (`cache_hit=true`) | 21545 (`cache_hit=true`) |
+| bootstrap run 2 (idempotent) | 215 | 325 | 295 |
+| doctor | 200 | 262 | 259 |
+| compile freestanding cold / warm | 74 / 25 | 132 / 42 | 108 / 35 |
+| compile UEFI cold / warm | 66 / 27 | 117 / 41 | 101 / 36 |
+| guest success (total / QEMU) | 1370 / 1232 | 2193 / 2023 | 2332 / 1864 |
+| guest fail (total / QEMU) | 1355 / 1220 | 2115 / 1946 | 2263 / 1795 |
+| guest hang (total / QEMU) | 30141 / 30005 | 30174 / 30008 | 30471 / 30006 |
+
+Guest verdicts on the tested SHA: `success` → PASS (QEMU exit 33), `fail` →
+FAILED (exit 35), `hang` → TIMEOUT (exit 124) — machine-verifiable, negative
+and timeout cases cannot pass. Artifact identity on the tested SHA (sha256):
+`success.efi` `c94a126d…`, ESP `a734c404…`, serial `a6b5b58e…`, OVMF code
+`ad23261d…` (full values in the run annotations and in
+`artifact-hashes.sha256` inside the artifact; 31 files hashed).
+
+Environment actually used: GitHub-hosted `ubuntu-24.04` runner (QEMU 8.2.2,
+OVMF `_4M` build, rustup 1.29.3, rustc/cargo 1.100.1, mkfs.fat 4.2, git
+2.56.1, Python 3.12.3), backend **TCG by explicit selection**
+(`-machine pc,accel=tcg`); the runner exposes `/dev/kvm` but KVM was not used
+and no hardware performance claims are made.
+
+### Evidence retrieval channels
+
+- **Annotations** (reachable from the sandbox via `api.github.com`):
+  `gh api repos/OWNER/REPO/commits/SHA/check-runs` then
+  `gh api repos/OWNER/REPO/check-runs/ID/annotations` — carries doctor
+  report, per-case verdicts, hashes and timings.
+- **Artifacts** (from any unrestricted network, e.g. M's browser):
+  run page → Artifacts, or `gh run download RUN_ID`. From inside the
+  Arena sandbox the redirect targets (`*.blob.core.windows.net`,
+  `results-receiver.actions.githubusercontent.com`) are egress-blocked —
+  this is recorded as a known limitation, not a failure of the workflow.
+
 ## Known limitations
 
 - **TCG only** on the current infrastructure: no `/dev/kvm` on the originating
