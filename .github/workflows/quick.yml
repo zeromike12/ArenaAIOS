@@ -206,6 +206,12 @@ jobs:
               infra/target/x86_64-unknown-uefi/release/fail.efi \
               out/qualification FAILED 90
 
+      - name: ArenaOS product quick qualification (real guest)
+        run: ./tools/timed.sh product_quick out/qualification/timings.env -- cargo run --locked --release -p xtask -- quick
+
+      - name: Verify product quick evidence
+        run: bash tools/verify-product.sh out/qualification/product quick
+
       - name: Assemble summary (fail-closed gate)
         if: always()
         run: python3 tools/summarize.py --mode quick

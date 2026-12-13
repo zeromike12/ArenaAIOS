@@ -254,8 +254,16 @@ jobs:
               infra/target/x86_64-unknown-uefi/release/hang.efi \
               out/qualification TIMEOUT 30
 
-      # Fail-closed gate: exits non-zero on incomplete/inconsistent/stale
-      # evidence, so the job fails even if earlier steps passed.
+      # Genuine ArenaOS product qualification (separate from P00-E fixtures).
+      # Builds the UEFI loader + ELF kernel, constructs product ESP images and
+      # boots actual kernel variants under OVMF/TCG for positive and negative cases.
+      - name: ArenaOS P00 acceptance (product build + guest matrix)
+        run: ./tools/timed.sh product_accept out/qualification/timings.env -- cargo run --locked --release -p xtask -- accept
+
+      - name: Verify product evidence archive
+        run: bash tools/verify-product.sh out/qualification/product full
+
+      # Fail-closed infrastructure and product artifact summary.
       - name: Assemble summary (fail-closed gate)
         if: always()
         run: python3 tools/summarize.py --mode full

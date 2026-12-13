@@ -1,0 +1,16 @@
+[package]
+name = "arena-boot"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+arena-boot-abi = { path = "../crates/boot-abi" }
+
+[[bin]]
+name = "arena-boot"
+path = "src/main.rs"
+
+[features]
+default = []
+test-malformed-handoff = []
+test-stale-map = []
