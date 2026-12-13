@@ -6,6 +6,50 @@
 //! reserved image window.
 
 use arena_abi::elf::{self, ElfHeader, LoadError, ProgramSegment};
+use arena_abi::marker;
+
+use crate::serial;
+
+/// Print every program header of a kernel image, for failure diagnosis.
+///
+/// Emitted only after a rejection: the loader has no other way to show an
+/// operator why a layout was refused, and the headers are exactly the input
+/// to that decision.
+pub fn dump_program_headers(bytes: &[u8]) {
+    let Ok(hdr) = read_header(bytes) else {
+        return;
+    };
+    for i in 0..hdr.phnum as usize {
+        let off = hdr.phoff as usize + i * hdr.phentsize as usize;
+        let (Ok(p_type), Ok(p_flags), Ok(p_offset), Ok(vaddr), Ok(paddr), Ok(filesz), Ok(memsz)) = (
+            read_u32(bytes, off),
+            read_u32(bytes, off + 4),
+            read_u64(bytes, off + 8),
+            read_u64(bytes, off + 16),
+            read_u64(bytes, off + 24),
+            read_u64(bytes, off + 32),
+            read_u64(bytes, off + 40),
+        ) else {
+            return;
+        };
+        serial::print(marker::BOOT);
+        serial::print(" phdr type=");
+        serial::print_u64(p_type as u64);
+        serial::print(" flags=");
+        serial::print_u64(p_flags as u64);
+        serial::print(" off=");
+        serial::print_hex(p_offset);
+        serial::print(" vaddr=");
+        serial::print_hex(vaddr);
+        serial::print(" paddr=");
+        serial::print_hex(paddr);
+        serial::print(" filesz=");
+        serial::print_hex(filesz);
+        serial::print(" memsz=");
+        serial::print_hex(memsz);
+        serial::print("\n");
+    }
+}
 
 /// Parsed view of a kernel ELF: header, loadable segments, entry.
 pub struct ParsedKernel<'a> {

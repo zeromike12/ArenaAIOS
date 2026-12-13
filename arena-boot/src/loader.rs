@@ -100,6 +100,9 @@ pub unsafe fn run(
             serial::print(" stage=reject reason=");
             serial::print(e.as_str());
             serial::print("\n");
+            // The layout is not otherwise visible from outside the VM, so dump
+            // the raw PT_LOAD headers that failed validation.
+            kernel_image::dump_program_headers(blob);
             return Outcome::Failed(load_error_token(e));
         }
     };
