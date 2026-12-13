@@ -90,6 +90,7 @@ else
   exit 2
 fi
 FW_SHA="$(sha256sum "$FW_PATH" | cut -d' ' -f1)"
+FW_ARGS_STR="${FW_ARGS[*]}"
 
 # ---- disk image ------------------------------------------------------------
 IMG="$WORK/esp-$CASE.img"
@@ -108,6 +109,7 @@ START_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 START_NS="$(date +%s%N)"
 set +e
 timeout --foreground --kill-after=10s "${TMO}s" "$QEMU" \
+  "${FW_ARGS[@]}" \
   -machine pc,accel=tcg \
   -cpu max \
   -smp 1 \
@@ -153,7 +155,8 @@ OVERALL="PASS"
 
 CASE_NAME="$CASE" CLASS="$CLASS" EXPECT="$EXPECT" OVERALL="$OVERALL" \
 RECEIPT="$RECEIPT" REPO_SHA="$REPO_SHA" QEMU_VERSION="$QEMU_VERSION" \
-FW_PATH="$FW_PATH" FW_SHA="$FW_SHA" EFI="$EFI" EFI_SHA="$EFI_SHA" \
+FW_PATH="$FW_PATH" FW_SHA="$FW_SHA" FW_ARGS_STR="$FW_ARGS_STR" \
+EFI="$EFI" EFI_SHA="$EFI_SHA" \
 IMG="$IMG" IMG_SHA="$IMG_SHA" SERIAL="$SERIAL" QERR="$QERR" DBG="$DBG" \
 RC="$RC" TIMED_OUT="$TIMED_OUT" DUR_MS="$DUR_MS" TMO="$TMO" \
 START_UTC="$START_UTC" \
@@ -205,7 +208,7 @@ receipt = {
     },
     "commands": [
         "infra/mkimage.sh %s %s" % (e["EFI"], e["IMG"]),
-        "timeout --foreground --kill-after=10s %ss qemu-system-x86_64 -machine pc,accel=tcg -cpu max -smp 1 -m 256M -display none -serial file:%s -drive format=raw,file=%s,if=ide -device isa-debug-exit,iobase=0xf4,iosize=0x04 -net none -no-reboot" % (e["TMO"], e["SERIAL"], e["IMG"]),
+        "timeout --foreground --kill-after=10s %ss qemu-system-x86_64 %s -machine pc,accel=tcg -cpu max -smp 1 -m 256M -display none -serial file:%s -debugcon file:debugcon.log -drive format=raw,file=%s,if=ide -device isa-debug-exit,iobase=0xf4,iosize=0x04 -net none -no-reboot" % (e["TMO"], e["FW_ARGS_STR"], e["SERIAL"], e["IMG"]),
     ],
 }
 with open(e["RECEIPT"], "w", encoding="utf-8") as f:
