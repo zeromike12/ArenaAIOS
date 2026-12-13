@@ -117,8 +117,20 @@ pub fn count_line(lines: &[&str], marker: &str) -> usize {
 
 /// Parse `ARENAOS-TEST-BEGIN/PASS/FAIL` lines.
 ///
+/// Grammar (strict; anything else is not a test line):
+///
+/// ```text
+/// ARENAOS-TEST-BEGIN test=<name>
+/// ARENAOS-TEST-PASS  test=<name> detail=<text>
+/// ARENAOS-TEST-FAIL  test=<name> detail=<text>
+/// ```
+///
 /// Returns `(name -> Vec<kind>)` where kind is `"begin"`, `"pass"`, `"fail"`.
+/// A line whose marker is present but whose `test=` field is missing or empty
+/// is recorded against the name `"<malformed>"`, so it surfaces as unexpected
+/// evidence rather than being silently dropped.
 pub fn guest_test_lines(lines: &[&str]) -> BTreeMap<String, Vec<&'static str>> {
+    const MALFORMED: &str = "<malformed>";
     let mut map: BTreeMap<String, Vec<&'static str>> = BTreeMap::new();
     for line in lines {
         for (prefix, kind) in [
@@ -126,11 +138,16 @@ pub fn guest_test_lines(lines: &[&str]) -> BTreeMap<String, Vec<&'static str>> {
             (marker::TEST_PASS, "pass"),
             (marker::TEST_FAIL, "fail"),
         ] {
-            if let Some(rest) = line.strip_prefix(prefix) {
-                if let Some(name) = rest.trim_start().split_whitespace().next() {
-                    map.entry(name.to_string()).or_default().push(kind);
-                }
-            }
+            let Some(rest) = line.strip_prefix(prefix) else {
+                continue;
+            };
+            // Shared with the producer: `marker` + `" test="` + name.
+            let name = rest
+                .strip_prefix(marker::TEST_CASE_SEPARATOR)
+                .and_then(|r| r.split_whitespace().next())
+                .filter(|name| !name.is_empty())
+                .unwrap_or(MALFORMED);
+            map.entry(name.to_string()).or_default().push(kind);
         }
     }
     map
@@ -426,8 +443,18 @@ mod tests {
         s.push_str(&format!("{} handoff=0xc00000 rsp=0xb18000\n", marker::KERNEL_ENTRY));
         s.push_str(&format!("{} version=1 size=256 behavior=1\n", marker::KERNEL_HANDOFF));
         for t in marker::GUEST_TESTS {
-            s.push_str(&format!("{} {t}\n", marker::TEST_BEGIN));
-            s.push_str(&format!("{} {t} ok\n", marker::TEST_PASS));
+            s.push_str(&format!(
+                "{}{}{}\n",
+                marker::TEST_BEGIN,
+                marker::TEST_CASE_SEPARATOR,
+                t
+            ));
+            s.push_str(&format!(
+                "{}{}{} detail=ok\n",
+                marker::TEST_PASS,
+                marker::TEST_CASE_SEPARATOR,
+                t
+            ));
         }
         s.push_str(&format!("{} passed=13 failed=0 total=13\n", marker::KERNEL_TESTPASS));
         s
@@ -444,8 +471,19 @@ mod tests {
     fn rejects_missing_test() {
         let mut s = good_serial();
         let last = marker::GUEST_TESTS[marker::GUEST_TESTS.len() - 1];
-        s = s.replace(&format!("{} {last}\n", marker::TEST_BEGIN), "");
-        s = s.replace(&format!("{} {last} ok\n", marker::TEST_PASS), "");
+        s = s.replace(
+            &format!("{}{}{}\n", marker::TEST_BEGIN, marker::TEST_CASE_SEPARATOR, last),
+            "",
+        );
+        s = s.replace(
+            &format!(
+                "{}{}{} detail=ok\n",
+                marker::TEST_PASS,
+                marker::TEST_CASE_SEPARATOR,
+                last
+            ),
+            "",
+        );
         let v = classify(&qualify_spec(), 33, &s);
         assert_eq!(v.classification, Classification::Unexpected);
         assert!(v.reasons.iter().any(|r| r.contains("no evidence")));

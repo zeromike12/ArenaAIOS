@@ -57,9 +57,9 @@ pub const FORBIDDEN_LOADER_STRINGS: [&str; 5] = [
 /// by a *different* longer marker, so a prefix check would not prove the
 /// intended string is present.
 pub const REQUIRED_QUALIFICATION_STRINGS: [&str; 6] = [
-    "ARENAOS-TEST-BEGIN ",
-    "ARENAOS-TEST-PASS ",
-    "ARENAOS-TEST-FAIL ",
+    "ARENAOS-TEST-BEGIN test=",
+    "ARENAOS-TEST-PASS test=",
+    "ARENAOS-TEST-FAIL test=",
     "ARENAOS-KERNEL-TESTPASS",
     "ARENAOS-KERNEL-TESTFAIL",
     "ARENAOS-KERNEL-EXIT",
@@ -70,9 +70,9 @@ pub const REQUIRED_QUALIFICATION_STRINGS: [&str; 6] = [
 /// For the same reason as above these are complete line prefixes: the marker
 /// *with* its separator, which is what the guest actually emits.
 pub const FORBIDDEN_KERNEL_LINES: [&str; 6] = [
-    "ARENAOS-TEST-BEGIN ",
-    "ARENAOS-TEST-PASS ",
-    "ARENAOS-TEST-FAIL ",
+    "ARENAOS-TEST-BEGIN test=",
+    "ARENAOS-TEST-PASS test=",
+    "ARENAOS-TEST-FAIL test=",
     "ARENAOS-KERNEL-TESTPASS",
     "ARENAOS-KERNEL-TESTFAIL",
     "ARENAOS-KERNEL-HANG",
@@ -309,8 +309,10 @@ mod tests {
             .iter()
             .chain(REQUIRED_QUALIFICATION_STRINGS.iter())
         {
+            // Either the marker is followed by a field name (so it cannot be a
+            // suffix of another marker), or it is a whole marker used bare.
             assert!(
-                literal.ends_with(' ') || literal.ends_with("PASS") || literal.ends_with("FAIL") || literal.ends_with("EXIT") || literal.ends_with("HANG"),
+                literal.contains(" test=") || !literal.contains(' '),
                 "unexpected literal shape: {literal:?}"
             );
         }

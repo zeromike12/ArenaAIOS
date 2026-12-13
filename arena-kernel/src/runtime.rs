@@ -134,8 +134,8 @@ pub fn panic_path(reason: &str) -> ! {
 /// The product image contains no reference to the exit port.
 #[cfg(feature = "test-exit")]
 pub fn test_exit(value: u8) -> ! {
-    // One contiguous line, so the marker survives as a literal in the
-    // artifact (see `serial::line3`).
+    // A field-name separator keeps the marker literal intact in the artifact;
+    // see the note in `guest::Suite::begin`.
     serial::print(marker::TEST_EXIT);
     serial::print(" channel=isa-debug-exit value=");
     serial::print_u64(value as u64);

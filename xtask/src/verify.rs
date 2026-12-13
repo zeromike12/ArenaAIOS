@@ -134,8 +134,18 @@ fn fixture_records() -> Vec<CaseRecord> {
                 s.push_str(&format!("{} map_key=1\n", arena_abi::marker::BOOT_SUCCESS_MARKER));
                 s.push_str(&format!("{} handoff=0xc00000\n", arena_abi::marker::KERNEL_ENTRY));
                 for t in &spec.guest_tests {
-                    s.push_str(&format!("{} {t}\n", arena_abi::marker::TEST_BEGIN));
-                    s.push_str(&format!("{} {t} ok\n", arena_abi::marker::TEST_PASS));
+                    s.push_str(&format!(
+                        "{}{}{}\n",
+                        arena_abi::marker::TEST_BEGIN,
+                        arena_abi::marker::TEST_CASE_SEPARATOR,
+                        t
+                    ));
+                    s.push_str(&format!(
+                        "{}{}{} detail=ok\n",
+                        arena_abi::marker::TEST_PASS,
+                        arena_abi::marker::TEST_CASE_SEPARATOR,
+                        t
+                    ));
                 }
                 s.push_str(&format!("{}\n", arena_abi::marker::KERNEL_TESTPASS));
                 s
@@ -534,8 +544,18 @@ pub fn run_selftests(dir: &Path) -> Vec<String> {
         let mut s = String::new();
         s.push_str(&format!("{}\n{}\n{}\n", arena_abi::marker::BOOT, arena_abi::marker::BOOT_SUCCESS_MARKER, arena_abi::marker::KERNEL_ENTRY));
         for t in &qualify.guest_tests {
-            s.push_str(&format!("{} {t}\n", arena_abi::marker::TEST_BEGIN));
-            s.push_str(&format!("{} {t} ok\n", arena_abi::marker::TEST_PASS));
+            s.push_str(&format!(
+                "{}{}{}\n",
+                arena_abi::marker::TEST_BEGIN,
+                arena_abi::marker::TEST_CASE_SEPARATOR,
+                t
+            ));
+            s.push_str(&format!(
+                "{}{}{} detail=ok\n",
+                arena_abi::marker::TEST_PASS,
+                arena_abi::marker::TEST_CASE_SEPARATOR,
+                t
+            ));
         }
         s.push_str(&format!("{}\n", arena_abi::marker::KERNEL_TESTPASS));
         s
@@ -543,7 +563,15 @@ pub fn run_selftests(dir: &Path) -> Vec<String> {
     let bad_cases: Vec<(&str, i32, String)> = vec![
         ("empty log", 33, String::new()),
         ("wrong exit", 0, good.clone()),
-        ("fail marker", 33, format!("{good}{} x bad\n", arena_abi::marker::TEST_FAIL)),
+        (
+            "fail marker",
+            33,
+            format!(
+                "{good}{}{}framework-selfcheck detail=bad\n",
+                arena_abi::marker::TEST_FAIL,
+                arena_abi::marker::TEST_CASE_SEPARATOR
+            ),
+        ),
         ("forbidden testfail", 33, format!("{good}\n{}\n", arena_abi::marker::KERNEL_TESTFAIL)),
         ("missing kernel entry", 33, good.replace(arena_abi::marker::KERNEL_ENTRY, "#k")),
         ("boot failure present", 33, format!("{good}\n{} reason=x\n", arena_abi::marker::BOOT_FAIL)),

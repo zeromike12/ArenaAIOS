@@ -43,33 +43,51 @@ impl Suite {
         }
     }
 
-    // Each evidence line is written as one contiguous call.
+    // Evidence lines are self-contained: `NAME test=<case> detail=<text>`.
     //
-    // This matters beyond style: printing `marker`, then `" "`, then the name
-    // makes the `" "` a standalone literal, and the linker's string
-    // deduplication merges it into a shared suffix. The result is that the
-    // marker is no longer followed by its space in `.rodata`, which defeats
-    // both byte-scanning the artifact and any future audit for test strings.
-    // Writing whole lines keeps `marker + " " + ...` contiguous in the binary,
-    // so the *shipped artifact* can be checked for exactly the strings the
-    // purity gate looks for.
+    // The separator is a word, not a bare space, for a concrete reason. Rust
+    // merges equal string literals, so a `" "` separator becomes a standalone
+    // literal that the linker deduplicates into a shared suffix; the marker
+    // then no longer sits in front of its separator anywhere in `.rodata`.
+    // A field name (`test=`) can never be a suffix of the marker, so the
+    // emitted literal survives in the shipped artifact and the purity gate can
+    // audit it. These lines are also unambiguous to read.
+
+    // The field names come from `marker` so the producer and the classifier
+    // parse/produce exactly one grammar.
 
     /// Begin a case (exactly one terminal line must follow).
     pub fn begin(&mut self, name: &'static str) {
         self.current = name;
-        serial::line3(marker::TEST_BEGIN, " ", name);
+        serial::line3(
+            marker::TEST_BEGIN,
+            marker::TEST_CASE_SEPARATOR,
+            name,
+        );
     }
 
     /// Record a pass.
     pub fn pass(&mut self, detail: &str) {
         self.passed += 1;
-        serial::line5(marker::TEST_PASS, " ", self.current, " ", detail);
+        serial::line5(
+            marker::TEST_PASS,
+            marker::TEST_CASE_SEPARATOR,
+            self.current,
+            " detail=",
+            detail,
+        );
     }
 
     /// Record a failure.
     pub fn fail(&mut self, detail: &str) {
         self.failed += 1;
-        serial::line5(marker::TEST_FAIL, " ", self.current, " ", detail);
+        serial::line5(
+            marker::TEST_FAIL,
+            marker::TEST_CASE_SEPARATOR,
+            self.current,
+            " detail=",
+            detail,
+        );
     }
 
     /// `(passed, failed)`.

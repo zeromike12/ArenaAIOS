@@ -65,6 +65,18 @@ pub const KERNEL_HANG: &str = "ARENAOS-KERNEL-HANG";
 /// Normal image is now resident and idle.
 pub const KERNEL_IDLE: &str = "ARENAOS-KERNEL-IDLE";
 
+/// Separator between a test marker and the case name in evidence lines.
+///
+/// The separator is a *field name*, never a bare space. Rust merges equal
+/// string literals and the linker deduplicates shared suffixes, so a `" "`
+/// separator becomes an anonymous literal shared with other code; the marker
+/// then no longer sits in front of its separator anywhere in the shipped
+/// image, which defeats auditing the artifact for test strings. `" test="`
+/// can never be a suffix of the marker, so the emitted literal survives.
+/// Producer (`arena-kernel`) and consumer (`xtask`) both use this constant, so
+/// the grammar cannot drift. See `xtask::purity`.
+pub const TEST_CASE_SEPARATOR: &str = " test=";
+
 /// Guest test names (order matters: the guest runs them in this order and the
 /// parser requires exactly this set, each exactly once).
 pub const GUEST_TESTS: [&str; 13] = [
