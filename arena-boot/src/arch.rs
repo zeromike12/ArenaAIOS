@@ -139,28 +139,36 @@ pub unsafe fn jump_to_kernel(entry: u64, handoff: u64, stack_top: u64) -> ! {
     // SAFETY: contract delegated to the caller; the asm block performs only
     // register writes, a stack switch and an indirect jump, and it never
     // returns (`options(noreturn)`).
+    // The entry address is loaded into `rax` as the *last* step before the
+    // jump, from a register the zeroing below cannot touch.
+    //
+    // This ordering is the whole point. With `in(reg)` the allocator is free
+    // to put `entry` in, say, `r8`, and the `xor r8, r8` two lines later then
+    // turns the jump target into 0 — a triple fault with no serial output
+    // whatsoever, which is indistinguishable from a hung kernel. Pinning the
+    // target in `r9` (not cleared here) and loading `rax` only at the end
+    // makes the sequence correct by construction rather than by luck.
     unsafe {
         core::arch::asm!(
             "mov rsp, {stack}",
             "mov rdi, {handoff}",
-            "xor eax, eax",
             "xor ebx, ebx",
             "xor ecx, ecx",
             "xor edx, edx",
             "xor esi, esi",
             "xor ebp, ebp",
             "xor r8, r8",
-            "xor r9, r9",
             "xor r10, r10",
             "xor r11, r11",
             "xor r12, r12",
             "xor r13, r13",
             "xor r14, r14",
             "xor r15, r15",
-            "jmp {entry}",
+            "mov rax, r9",
+            "jmp rax",
             stack = in(reg) stack_top,
             handoff = in(reg) handoff,
-            entry = in(reg) entry,
+            entry = in("r9") entry,
             options(noreturn, nostack)
         );
     }
