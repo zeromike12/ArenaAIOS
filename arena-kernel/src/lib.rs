@@ -24,7 +24,10 @@
 #![deny(missing_docs)]
 
 pub mod cpu;
+pub mod heap;
 pub mod idt;
+pub mod paging;
+pub mod phys;
 pub mod pic_pit;
 pub mod sha256;
 pub mod variant;

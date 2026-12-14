@@ -93,10 +93,12 @@ pub const TEST_EXIT_PREFIX: &str = "ARENAOS-KERNEL-EXIT channel=isa-debug-exit v
 /// Guest test names (order matters: the guest runs them in this order and the
 /// parser requires exactly this set, each exactly once).
 ///
-/// Entries 0..13 are the P00 regression suite (executed before mutable CPU
-/// tables invalidate the pristine loaded-image SHA-256 digest); entries 13..18
-/// are the P01 CPU table, exception, and hardware timer assertions.
-pub const GUEST_TESTS: [&str; 18] = [
+/// Entries 0..13 are the P00 regression suite (executed before mutable `.bss`
+/// state invalidates the pristine loaded-image SHA-256 digest); entries 13..18
+/// are the P01 CPU table, exception, and hardware timer assertions (exercised
+/// after the P02 `CR3` transition); entries 18..25 are the P02 physical
+/// allocator, 4-level paging, W^X/NX/guard-page fault, and kernel heap tests.
+pub const GUEST_TESTS: [&str; 25] = [
     "post-exit-execution",
     "handoff-magic-version-size",
     "handoff-image-identity",
@@ -115,6 +117,13 @@ pub const GUEST_TESTS: [&str; 18] = [
     "exception-recoverable-bp",
     "exception-error-code-gp",
     "timer-periodic-ticks",
+    "mm-cr3-activated",
+    "mm-phys-alloc-zero-reuse",
+    "mm-vmap-unmap-tlb",
+    "mm-fault-guard-page",
+    "mm-fault-wp-and-wx-alias",
+    "mm-fault-nx-enforce",
+    "mm-kernel-heap",
 ];
 
 /// Test-only QEMU exit values (`isa-debug-exit` value << 1 | 1).

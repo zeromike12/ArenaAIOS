@@ -290,6 +290,7 @@ pub unsafe fn run(
         "panic" => 3,
         "fatalexc" => 4,
         "doublefault" => 5,
+        "guardfault" => 6,
         _ => 1,
     };
     let handoff = HandoffParams {

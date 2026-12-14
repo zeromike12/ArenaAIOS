@@ -19,6 +19,7 @@
 
 use crate::arch;
 use crate::cpu_tables;
+use crate::mm;
 use crate::serial;
 use crate::timer;
 use crate::traps;
@@ -46,13 +47,19 @@ pub fn init_cpu_and_interrupts() {
     timer::init_pic_and_pit();
 }
 
-/// Normal product boot: install CPU tables and timer, enable interrupts, and
-/// remain resident in an interrupt-driven idle loop. Never returns.
+/// Normal product boot: install CPU tables, timer, kernel-owned physical and
+/// virtual memory (safe `CR3` switch + bounded kernel heap), enable interrupts,
+/// and remain resident in an interrupt-driven idle loop. Never returns.
 pub fn normal_boot(info: &BootInfo) -> ! {
     init_cpu_and_interrupts();
+    let mem = mm::init_memory(info);
+    if mm::heap_verify_integrity().is_err() {
+        fault_fail("heap-integrity-failed");
+    }
 
     // SAFETY: kernel-owned GDT, TSS/IST1, 256-entry IDT, remapped 8259A PIC
-    // (IRQ 0 only unmasked), and 8254 PIT Channel 0 are all initialized above.
+    // (IRQ 0 only unmasked), 8254 PIT Channel 0, and kernel-owned page tables
+    // (`CR3`) are all initialized and validated above.
     unsafe { arch::sti() };
 
     // Wait for real hardware timer interrupts to wake `hlt` before declaring
@@ -68,6 +75,8 @@ pub fn normal_boot(info: &BootInfo) -> ! {
     serial::kv("acpi", info.acpi_rsdp_present as u64);
     serial::kv_hex("image_base", info.kernel.load_address);
     serial::kv_hex("image_size", info.kernel.image_size);
+    serial::kv_hex("cr3", mem.new_cr3);
+    serial::kv("heap_bytes", mem.heap_size);
     serial::kv("if", arch::interrupts_enabled() as u64);
     serial::kv("ticks", idle_ticks);
     serial::print(" controller=pic8259 timer=pit8254 state=interrupt-idle\n");
@@ -121,22 +130,35 @@ pub fn qualification_boot(info: &BootInfo) -> ! {
     test_exit(marker::EXIT_TEST_FAIL_VALUE);
 }
 
-/// Negative qualification boot: install production CPU tables, then execute an
-/// unrecoverable `#UD` with no recovery hook to prove fatal exception
-/// containment.
+/// Negative qualification boot: install production CPU tables and kernel-owned
+/// memory, then execute an unrecoverable `#UD` with no recovery hook to prove
+/// fatal exception containment.
 #[cfg(feature = "test-exit")]
-pub fn fatal_exception_boot(_info: &BootInfo) -> ! {
+pub fn fatal_exception_boot(info: &BootInfo) -> ! {
     init_cpu_and_interrupts();
+    let _ = mm::init_memory(info);
     crate::test_probes::trigger_fatal_invalid_opcode()
 }
 
 /// Negative qualification boot: install production CPU tables (including TSS
-/// IST1), then corrupt `RSP` to a non-canonical address and execute `push rax`
-/// to trigger a genuine hardware `#SS` -> `#DF` escalation onto IST1.
+/// IST1) and kernel-owned memory, then corrupt `RSP` to a non-canonical
+/// address and execute `push rax` to trigger a genuine hardware `#SS` -> `#DF`
+/// escalation onto IST1.
 #[cfg(feature = "test-exit")]
-pub fn double_fault_boot(_info: &BootInfo) -> ! {
+pub fn double_fault_boot(info: &BootInfo) -> ! {
     init_cpu_and_interrupts();
+    let _ = mm::init_memory(info);
     crate::test_probes::trigger_hardware_double_fault()
+}
+
+/// Negative qualification boot: install production CPU tables and kernel-owned
+/// memory (with unmapped stack guard page), then write directly to the guard
+/// page with NO recovery hook armed to prove fatal `#PF` containment.
+#[cfg(feature = "test-exit")]
+pub fn guard_page_boot(info: &BootInfo) -> ! {
+    init_cpu_and_interrupts();
+    let mem = mm::init_memory(info);
+    crate::test_probes::trigger_fatal_guard_page(mem.stack_guard_addr)
 }
 
 /// Shared fatal path for a rejected or impossible handoff.

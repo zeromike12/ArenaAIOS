@@ -98,7 +98,7 @@ asserted at compile time in `arena-abi/src/handoff.rs`.
 | 0x010 | 4 | `boot_variant` | 0 = normal product, 1 = qualification image |
 | 0x014 | 4 | `acpi_rsdp_present` | 0 or 1 |
 | 0x018 | 4 | `framebuffer_present` | 0 or 1 |
-| 0x01c | 4 | `test_behavior` | 0 normal, 1 qualify, 2 hang, 3 panic-probe, 4 fatal-exception-probe, 5 double-fault-probe |
+| 0x01c | 4 | `test_behavior` | 0 normal, 1 qualify, 2 hang, 3 panic-probe, 4 fatal-exception-probe, 5 double-fault-probe, 6 guard-page-probe |
 | 0x020 | 8 | `memory_map.count` | descriptor count (1..=1024) |
 | 0x028 | 8 | `memory_map.entries` | physical address of the descriptor array |
 | 0x030 | 8 | `memory_map.descriptor_size` | stride (40..=4096, multiple of 8) |
@@ -157,7 +157,7 @@ evidence `ARENAOS-KERNEL-REJECT reason=<token>`):
 | `size == 0x100` | `bad-size` |
 | Undefined flags set or required flag clear | `bad-flags` |
 | `boot_variant` ∈ {0,1} | `bad-variant` |
-| `test_behavior` ∈ {0..=5} | `bad-test-behavior` |
+| `test_behavior` ∈ {0..=6} | `bad-test-behavior` |
 | Nonzero behaviour in the normal image | `test-behavior-in-normal-image` |
 | Reserved fields, present-booleans | `bad-reserved` |
 | Map count/stride/pointer or no conventional pages | `bad-memory-map` |
@@ -204,10 +204,10 @@ raw port I/O (which do not touch firmware).
 | Kernel stack (`EfiLoaderData`) | loader (`AllocateAnyPages`) | kernel | rest of the boot |
 | `BootInfo` page (`EfiLoaderData`) | loader (`AllocateAnyPages`) | kernel | immortal until reused |
 | Descriptor array, segment records (`EfiLoaderData` arena) | loader (`AllocateAnyPages`) | kernel | immortal until reused |
-| `EfiBootServicesData` / `EfiBootServicesCode` | firmware (never freed pre-exit) | kernel (reclaimable in P02 after exit) | intact through `ExitBootServices` |
-| Framebuffer (GOP) | firmware | kernel | rest of the boot; kernel does not write pixels in P00/P01 |
-| RSDP / ACPI tables | firmware | kernel (read-only) | rest of the boot |
-| COM1, 8259A PIC, 8254 PIT | firmware/loader, then kernel | kernel | diagnostic channel and P01 timer/IRQ controller |
+| `EfiBootServicesData` / `EfiBootServicesCode` | firmware (never freed pre-exit) | permanently reserved in P02 (not auto-reclaimed) | intact through `ExitBootServices` and P02 |
+| Framebuffer (GOP) | firmware | kernel (mapped `RW + NX + PCD + PWT` in P02) | rest of the boot; kernel does not write pixels in P00–P02 |
+| RSDP / ACPI tables | firmware | kernel (mapped `RO + NX` in P02) | rest of the boot |
+| COM1, 8259A PIC, 8254 PIT | firmware/loader, then kernel | kernel | diagnostic channel and P01/P02 timer/IRQ controller |
 
 Pre-exit invariant (UEFI Spec §7.2): the loader allocates kernel/handoff storage
 solely from `EfiConventionalMemory` via `AllocatePages(AllocateAnyPages,
@@ -215,9 +215,10 @@ EfiLoaderData, …)` and never modifies or frees firmware-owned
 `EfiBootServicesData` or `EfiBootServicesCode` descriptors before
 `ExitBootServices` succeeds.
 
-The kernel must not free or reallocate any of these in P00/P01. P02 introduces
-the frame allocator and an explicit hand-off of these regions into its
-ownership model (see `docs/P02-HANDOFF.md`).
+In P02 (`docs/decisions/ADR-0008-physical-virtual-memory.md`), the kernel
+manages only verified `EfiConventionalMemory` frames after subtracting all
+loader/kernel/firmware/ACPI/framebuffer/inherited-page-table reservations and
+never frees or reclaims loader or firmware regions automatically.
 
 ## 8. What the kernel must not assume at entry
 

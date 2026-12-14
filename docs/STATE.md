@@ -1,39 +1,43 @@
-# Project state — P01 CPU Tables, Exceptions, and Interrupts
+# Project state — P02 Physical and Virtual Memory
 
 Date: 2026-12-14
-Status: READY_FOR_REVIEW (P01 CPU Tables, Exceptions, and Interrupts — C reviews independently, M accepts; P02 not started)
-Accepted phase: P00 Foundation (authoritative mainline `main` @ `a36cb8105187c155c3e51c3dbfb1f4842d48d9d8`, CI run [49203602749](https://github.com/zeromike12/ArenaAIOS/actions/runs/49203602749))
-Accepted source SHA: `a36cb8105187c155c3e51c3dbfb1f4842d48d9d8`
-Current candidate branch: `arena/p01-cpu-tables-interrupts`
-Tested implementation SHA: `54a2b95edd6879ce2589284164cf9ed854a6f596`
-Proposed next phase: P02 — Physical and virtual memory (only after C review and M acceptance; see `docs/P02-HANDOFF.md`)
+Status: READY_FOR_REVIEW (P02 Physical and Virtual Memory — C reviews independently, M accepts; P03 not started)
+Accepted phase: P01 CPU Tables, Exceptions, and Interrupts (authoritative mainline `main` @ `63f9b9bc368f84d995a2cd36aba33905a4fb88bf`, CI run [49207906219](https://github.com/zeromike12/ArenaAIOS/actions/runs/49207906219))
+Accepted source SHA: `63f9b9bc368f84d995a2cd36aba33905a4fb88bf`
+Current candidate branch: `arena/p02-physical-virtual-memory`
+Proposed next phase: P03 — Clock, execution, and scheduler (only after C review and M acceptance; see `docs/P03-HANDOFF.md`)
 
-## Summary of P01 implementation
+## Summary of P02 implementation
 
-1. **Kernel-owned CPU tables (`arena-kernel/src/cpu.rs`, `cpu_tables.rs`, `arch.rs`):**
-   - Pure, `#![forbid(unsafe_code)]`, host-tested encoders for 64-bit code/data GDT descriptors (`KERNEL_CS = 0x08`, `KERNEL_DS = 0x10`), 16-byte 64-bit TSS descriptor (`KERNEL_TSS_SELECTOR = 0x18`), 104-byte `Tss64` with compile-time Intel SDM offset assertions, `DescriptorTablePointer`, and IST stack bounds/alignment helpers.
-   - Replaces inherited UEFI GDT/TSS deliberately via `lgdt`, 64-bit far return (`retfq`), `ds`/`es`/`ss`/`fs`/`gs` reload, and `ltr`.
-   - Dedicated 16 KiB 16-byte-aligned static `.bss` `DOUBLE_FAULT_STACK` bound to `TSS.IST1` (`DOUBLE_FAULT_IST_INDEX = 1`).
+1. **Physical memory ownership and deterministic frame allocator (`arena-kernel/src/phys.rs`, `mm.rs`, ADR-0008):**
+   - Pure `#![forbid(unsafe_code)]`, host-tested UEFI memory-map validator and region-indexed dual-bitmap (`reserved_bits` + `allocated_bits`) physical frame allocator (`64 KiB` per `1 GiB` of managed conventional RAM; zero large static `.bss` metadata; physical holes consume zero bitmap storage).
+   - Validates descriptor alignment, nonzero pages, arithmetic overflow, CPU `MAXPHYSADDR` width (`CPUID 0x8000_0008`), and pairwise non-overlap; uses only `EfiConventionalMemory` (`type_id == 7`) and never automatically reclaims `EfiBootServices*`, `EfiLoader*`, ACPI, MMIO, or firmware memory.
+   - Explicitly subtracts/locks page 0, kernel image window and segments, initial kernel stack (including its guard page), `BootInfo`, loader arena, static GDT/TSS/IDT/IST1 stack, ACPI RSDP, GOP framebuffer, allocator metadata frames, newly allocated kernel page-table frames, and **every active inherited firmware page-table frame** walked from inherited `CR3` before switching.
+   - Zeroes every physical frame before assignment or reassignment (`AGENTS.md` #8) and detects exhaustion (`OutOfMemory`), unaligned frees, out-of-bounds frees, double frees (`DoubleFree`), and reserved-frame frees (`ReservedFrame`).
 
-2. **256-entry IDT, entry stubs, and exception handling (`arena-kernel/src/idt.rs`, `traps.rs`, `test_probes.rs`):**
-   - Pure host-tested `IdtEntry` bitfield encoders, 22-qword (`176`-byte) `TrapFrame` layout, error-code vector classification (`8, 10, 11, 12, 13, 14, 17, 21, 29, 30`), and SysV AMD64 stack-alignment checks.
-   - 256 fixed-stride (16-byte) static-PIE assembly stubs in `.text.trap_stubs` (zero extra dynamic relocations), common 15-GPR save/restore, `cld`, exact `rsp % 16 == 8` at `arena_trap_dispatch`, and `iretq` return.
-   - Vector 8 (`#DF`) bound to `IST1`; all 256 vectors installed as Present DPL 0 64-bit Interrupt Gates (`0x8E`).
-   - Structured serial diagnostics (`ARENAOS-KERNEL-EXCEPTION vector=... name=... error=... rip=... rsp=... rflags=... cs=... ss=... cr2=... handler_rsp=... ist_active=...`) and fail-closed containment guarded by an atomic fatal-reentrancy latch (`IN_FATAL_EXCEPTION`).
-   - All test-only exception triggers and recovery probes (`test_probes.rs`) are gated strictly behind `feature = "test-exit"` and verified absent from `arenaos.img` by `xtask::purity`.
+2. **Kernel-owned x86-64 4-level page tables, W^X alias policy, and safe `CR3` switch (`arena-kernel/src/paging.rs`, `arch.rs`, `mm.rs`, ADR-0008):**
+   - Pure `#![forbid(unsafe_code)]`, host-tested 4-level page-table encoder/walker (`PageTableRoot`, `PageTableMemory`) enforcing canonical 48-bit virtual addresses, 4 KiB alignment, `MAXPHYSADDR` bounds, non-zero page 0, supervisor-only (`U/S = 0`), strict W^X (`!(writable && executable)`), and duplicate-mapping rejection.
+   - Inspects CPU paging capabilities (`CR0.PG`, `CR4.PAE`, `EFER.LMA`, fail closed on `CR4.LA57` or missing `NX`), enables and read-back-verifies `EFER.NXE` and `CR0.WP`.
+   - Filtered higher-half direct map (`HHDM_BASE = 0xFFFF_8000_0000_0000`) maps only frame-allocator-managed RAM, metadata, and kernel page tables — excluding kernel `.text`, `.rodata`, `.data`/`.bss`, stack/guard, `BootInfo`, loader arena, ACPI, framebuffer, MMIO, physical holes, and inherited PT frames. Dynamic `RO`/`RX` mappings automatically demote their HHDM alias to `RO + NX` with `invlpg` and restore `RW + NX` on unmap, enforcing strict W^X across all aliases.
+   - Conservative strong-uncacheable (`PCD | PWT`) attributes for GOP framebuffer MMIO.
+   - Validates all active code, trap stubs, stack, unmapped guard pages, GDT/TSS/IDT/IST1, `BootInfo`, loader metadata, HHDM metadata/PML4, ACPI, and framebuffer mappings before switching `CR3` with `IF = 0`; preserves inherited firmware page tables without freeing them.
 
-3. **Interrupt controller, periodic timer, and interrupt-driven idle (`arena-kernel/src/pic_pit.rs`, `timer.rs`, `runtime.rs`, ADR-0007, ADR-0005):**
-   - Selected remapped dual 8259A PIC (vectors `32..47`, all lines masked except IRQ 0, explicit OCW3 ISR spurious IRQ 7/15 handling) + 8254 PIT Channel 0 Mode 2 rate generator (~100 Hz, `divisor = 11932`), documented in `docs/decisions/ADR-0007-pic-pit-timer.md`.
-   - Interrupts stay masked (`IF = 0`) until GDT, TSS/IST1, IDT, PIC, and PIT are fully configured.
-   - Production `normal_boot` enables `IF = 1`, waits via `hlt` for live timer ticks, emits `ARENAOS-KERNEL-IDLE ... if=1 ticks=... controller=pic8259 timer=pit8254 state=interrupt-idle`, and remains resident emitting `ARENAOS-KERNEL-HEARTBEAT` as monotonic ticks advance (ADR-0005 amended).
+3. **Guard pages and hardware fault containment (`arena-kernel/src/mm.rs`, `test_probes.rs`, `runtime.rs`, `guest.rs`):**
+   - Unmapped 4 KiB guard page at `[stack_bottom, stack_bottom + 4096)` (owned bottom page of the 96 KiB kernel stack, guaranteed disjoint from adjacent allocations) plus unmapped lower (`0xFFFF_9000_0000_0000`) and upper (`KERNEL_HEAP_BASE + heap_size`) heap guard pages.
+   - Proves real CPU-generated `#PF` (vector 14, `CR2`, hardware error-code bits, faulting `RIP`) for unmapped memory after `unmap + invlpg`, stack/heap guard pages, `CR0.WP` supervisor write-protection on `.rodata` + dynamic `RO` + demoted HHDM alias (`error = 0x3`), and `EFER.NXE` instruction fetch (`error = 0x11`) + live `RX` execution.
+   - Adds dedicated `guardfault` (`x2`) negative containment boot proving fail-closed `#PF` containment (`vector=14, name=page-fault, error=0x2, cr2=<stack_guard>`, status `63`) with no recovery hook, while preserving `x0` (`#UD`) and `x1` (`#DF` IST1) on kernel-owned `CR3`.
 
-4. **Verification, regressions, and P00 invariant preservation (`arena-abi`, `arena-boot`, `arena-kernel/src/guest.rs`, `xtask`, `.github/workflows/product.yml`):**
-   - All 13 P00 guest assertions run before `init_cpu_and_interrupts()` mutates static `.bss` tables so `handoff-image-identity` continues verifying the pristine loaded-image SHA-256 window unchanged.
-   - Added 5 P01 guest assertions (`cpu-gdt-tss-installed`, `cpu-idt-installed`, `exception-recoverable-bp`, `exception-error-code-gp`, `timer-periodic-ticks` -> 18/18 total in `q`) plus 2 dedicated negative containment boots: `x0` (fatal `#UD` containment, status 63) and `x1` (genuine hardware non-canonical stack `#SS` -> `#DF` escalation with IST1 stack switch `ist_active=1`, status 63).
-   - Local qualification on `54a2b95edd6879ce2589284164cf9ed854a6f596` (`dirty=false`): `cargo fmt --check`, host + target Clippy, 108/108 workspace host unit tests, `quick` (`3336 ms`), `guest` (`23683 ms`, boot `3668 ms`), `accept --mode full` (`133576 ms`, all 11 cases PASS/EXPECTED), and independent archive verification (`383` manifest entries) all PASS.
+4. **Bounded higher-half kernel heap (`arena-kernel/src/heap.rs`, `mm.rs`):**
+   - Pure `#![forbid(unsafe_code)]`, host-tested boundary-tag allocator with 32-byte magic-checked headers, arbitrary power-of-two alignments, immediate forward + backward coalescing, payload zeroing on free, exhaustion (`OutOfMemory`), double-free/corruption/layout-mismatch detection, and full integrity walking.
+   - Mapped over owned physical frames at `KERNEL_HEAP_BASE = 0xFFFF_9000_0000_1000` (default 2 MiB, capped to available RAM) after `CR3` activation, wired to Rust `alloc` via `#[global_allocator]` with single-CPU non-reentrant critical-section guard (interrupt-context allocation forbidden in P02).
+
+5. **Verification and preservation of P00/P01:**
+   - All 13 P00 assertions (with `handoff-image-identity` before mutable `.bss` changes) + all 5 P01 live CPU/exception/timer assertions (run post-`CR3` switch) + 7 new P02 assertions = 25/25 guest assertions in `qualify`.
+   - Full 13-case phase matrix including `q` (256 MiB), `q512` (512 MiB multi-RAM qualification), `n` (normal product boot verifying live kernel `cr3`, `heap_bytes`, `if=1`, and advancing timer heartbeats), `h`, `p`, `x0`, `x1`, `x2`, and `f0`..`f4`, plus expanded `xtask::purity` verification of `arenaos.img`.
 
 ## Open decisions
 
 - License selection (pending M).
 - Reference physical hardware and KVM/hardware qualification cadence for later phases (current evidence is TCG-only).
-- Access/merge policy for `main` (M retains merge authority; C retains independent review authority; PR opened from `arena/p01-cpu-tables-interrupts`, not self-merged).
+- Higher-half kernel image relocation ABI v2 timing (expected for P04 user-mode lower-half address spaces).
+- Access/merge policy for `main` (M retains merge authority; C retains independent review authority; PR opened from `arena/p02-physical-virtual-memory`, not self-merged).

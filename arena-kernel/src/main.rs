@@ -42,8 +42,11 @@
 #![no_main]
 #![deny(missing_docs)]
 
+extern crate alloc;
+
 mod arch;
 mod cpu_tables;
+mod mm;
 mod serial;
 mod timer;
 mod traps;
@@ -60,7 +63,7 @@ mod runtime;
 
 // Pure modules live in the library target so host tests can reach them
 // without linking a freestanding binary.
-pub use arena_kernel::{cpu, idt, pic_pit, sha256, variant};
+pub use arena_kernel::{cpu, heap, idt, paging, phys, pic_pit, sha256, variant};
 
 use arena_abi::handoff::BootInfo;
 use arena_abi::marker;
@@ -169,6 +172,8 @@ pub unsafe extern "C" fn kernel_main(handoff: u64) -> ! {
         TestBehavior::FatalExceptionProbe => runtime::fatal_exception_boot(info),
         #[cfg(feature = "test-exit")]
         TestBehavior::DoubleFaultProbe => runtime::double_fault_boot(info),
+        #[cfg(feature = "test-exit")]
+        TestBehavior::GuardPageProbe => runtime::guard_page_boot(info),
         // Unreachable: `variant::cross_check` already refused every
         // behaviour this build was not made for. Refused again so the
         // property survives any future relaxation of that check.

@@ -151,6 +151,140 @@ pub fn read_cr4() -> u64 {
     v
 }
 
+/// Write `cr0` (for example to enable `CR0.WP`).
+///
+/// # Safety
+///
+/// Caller must preserve required long-mode control bits (`PG`, `PE`, `ET`,
+/// etc.) and only toggle valid architectural flags at CPL 0.
+pub unsafe fn write_cr0(val: u64) {
+    // SAFETY: delegated to caller at CPL 0.
+    unsafe {
+        core::arch::asm!("mov cr0, {}", in(reg) val, options(nostack, preserves_flags));
+    }
+}
+
+/// Write `cr3` to activate a validated 4-level kernel page-table hierarchy.
+///
+/// # Safety
+///
+/// * `pml4_phys` must be the 4 KiB-aligned physical address of a valid,
+///   completely mapped PML4 preserving currently executing instructions, active
+///   stack, GDT/TSS/IDT/IST1, trap stubs, and required kernel metadata.
+/// * Interrupts must be masked (`IF = 0`) during the transition.
+pub unsafe fn write_cr3(pml4_phys: u64) {
+    // SAFETY: delegated to caller; `mov cr3` acts as a serializing TLB flush
+    // for all non-global mappings (P02 sets no Global PTEs).
+    unsafe {
+        core::arch::asm!("mov cr3, {}", in(reg) pml4_phys, options(nostack, preserves_flags));
+    }
+}
+
+/// Invalidate the local CPU TLB entry for virtual address `vaddr` (`invlpg`).
+#[inline]
+pub fn invlpg(vaddr: u64) {
+    // SAFETY: `invlpg` at CPL 0 invalidates only the TLB entry for `vaddr` and
+    // never faults even if `vaddr` is unmapped or noncanonical.
+    unsafe {
+        core::arch::asm!("invlpg [{}]", in(reg) vaddr, options(nostack, preserves_flags));
+    }
+}
+
+/// Execute `cpuid` for `leaf` (with subleaf `ecx = 0`), returning `(eax, ebx, ecx, edx)`.
+pub fn cpuid(leaf: u32) -> (u32, u32, u32, u32) {
+    let eax: u32;
+    let ebx: u32;
+    let ecx: u32;
+    let edx: u32;
+    // SAFETY: `cpuid` is a read-only architectural query instruction; `rbx` is
+    // preserved across the instruction because LLVM reserves it.
+    unsafe {
+        core::arch::asm!(
+            "push rbx",
+            "cpuid",
+            "mov {ebx_out:e}, ebx",
+            "pop rbx",
+            inout("eax") leaf => eax,
+            inout("ecx") 0u32 => ecx,
+            ebx_out = out(reg) ebx,
+            lateout("edx") edx,
+            options(preserves_flags)
+        );
+    }
+    (eax, ebx, ecx, edx)
+}
+
+/// Read a 64-bit Model-Specific Register (`rdmsr`).
+///
+/// # Safety
+///
+/// `msr` must be a valid architectural MSR implemented by the CPU (such as
+/// `IA32_EFER = 0xC000_0080`).
+pub unsafe fn rdmsr(msr: u32) -> u64 {
+    let lo: u32;
+    let hi: u32;
+    // SAFETY: delegated to caller.
+    unsafe {
+        core::arch::asm!(
+            "rdmsr",
+            in("ecx") msr,
+            out("eax") lo,
+            out("edx") hi,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    ((hi as u64) << 32) | (lo as u64)
+}
+
+/// Write a 64-bit Model-Specific Register (`wrmsr`).
+///
+/// # Safety
+///
+/// `msr` must be a valid writable architectural MSR and `value` must not set
+/// reserved or invalid control bits.
+pub unsafe fn wrmsr(msr: u32, value: u64) {
+    let lo = value as u32;
+    let hi = (value >> 32) as u32;
+    // SAFETY: delegated to caller.
+    unsafe {
+        core::arch::asm!(
+            "wrmsr",
+            in("ecx") msr,
+            in("eax") lo,
+            in("edx") hi,
+            options(nostack, preserves_flags)
+        );
+    }
+}
+
+/// Query CPUID and control registers for architectural paging capabilities.
+pub fn inspect_cpu_paging_caps(
+) -> Result<crate::paging::CpuPagingCaps, crate::paging::PagingCapError> {
+    let (max_ext, _, _, _) = cpuid(0x8000_0000);
+    if max_ext < 0x8000_0008 {
+        return Err(crate::paging::PagingCapError::UnsupportedPhysWidth);
+    }
+    let (_, _, _, ext_edx) = cpuid(0x8000_0001);
+    let nx_supported = (ext_edx & (1 << 20)) != 0;
+    let (addr_sizes, _, _, _) = cpuid(0x8000_0008);
+    let phys_bits = (addr_sizes & 0xff) as u8;
+    let linear_bits = ((addr_sizes >> 8) & 0xff) as u8;
+
+    let cr0 = read_cr0();
+    let cr4 = read_cr4();
+    // SAFETY: `IA32_EFER` is architectural on all x86-64 CPUs in long mode.
+    let efer = unsafe { rdmsr(crate::paging::MSR_IA32_EFER) };
+
+    Ok(crate::paging::CpuPagingCaps {
+        phys_bits,
+        linear_bits,
+        nx_supported,
+        cr0,
+        cr4,
+        efer,
+    })
+}
+
 /// Read current code segment selector (`cs`).
 #[cfg(feature = "test-exit")]
 pub fn read_cs() -> u16 {

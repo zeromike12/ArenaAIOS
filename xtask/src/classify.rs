@@ -63,6 +63,8 @@ pub struct CaseSpec {
     pub forbid_markers: Vec<String>,
     /// For `qualify`: the exact guest test set.
     pub guest_tests: Vec<String>,
+    /// Guest VM RAM size in MiB (default 256; 512 for `q512`).
+    pub mem_mb: u32,
 }
 
 /// Evidence family of a case.
@@ -72,23 +74,27 @@ pub enum CaseFamily {
     /// report TESTPASS.
     Qualify,
     /// Normal product image: interrupt-driven resident idle with live timer
-    /// ticks and no test terminators.
+    /// ticks, kernel-owned CR3, bounded heap, and no test terminators.
     Normal,
     /// Deliberate hang (`IF = 0`).
     Hang,
     /// Explicit panic.
     Panic,
     /// Deliberate unrecoverable CPU exception containment (`x0` fatal `#UD`,
-    /// `x1` hardware `#DF` with IST1 stack switch).
+    /// `x1` hardware `#DF` with IST1 stack switch, `x2` stack guard `#PF`).
     Exception {
-        /// Expected architectural vector (`6` for `#UD`, `8` for `#DF`).
+        /// Expected architectural vector (`6` for `#UD`, `8` for `#DF`, `14` for `#PF`).
         vector: u8,
-        /// Stable exception name token (`invalid-opcode`, `double-fault`).
+        /// Stable exception name token (`invalid-opcode`, `double-fault`, `page-fault`).
         name: String,
         /// Require `ist_active=1` proving hardware IST stack switch occurred.
         require_ist: bool,
         /// Optional exact interrupted `rsp` hex string (`0x...`) expected.
         expect_fault_rsp: Option<String>,
+        /// Optional exact hardware error-code hex string (`0x...`) expected.
+        expect_error: Option<String>,
+        /// Require a non-zero hex `cr2` faulting linear address (`#PF`).
+        require_nonzero_cr2: bool,
     },
     /// Handoff fault injection with a specific rejection reason.
     Fault(String),
@@ -363,6 +369,18 @@ pub fn classify(spec: &CaseSpec, qemu_status: i32, serial: &str) -> Verdict {
                 if field_value(idle, "state") != Some("interrupt-idle") {
                     reasons.push("normal idle marker missing state=interrupt-idle".into());
                 }
+                match field_value(idle, "cr3") {
+                    Some(v) if v.starts_with("0x") && v != "0x0" && v.len() > 2 => {}
+                    other => reasons.push(format!(
+                        "normal idle marker missing non-zero kernel cr3 (got {other:?})"
+                    )),
+                }
+                match field_value(idle, "heap_bytes").and_then(|v| v.parse::<u64>().ok()) {
+                    Some(b) if b > 0 => {}
+                    other => reasons.push(format!(
+                        "normal idle marker missing positive heap_bytes (got {other:?})"
+                    )),
+                }
                 let idle_ticks = field_value(idle, "ticks").and_then(|v| v.parse::<u64>().ok());
                 match idle_ticks {
                     Some(t0) if t0 > 0 => {
@@ -416,6 +434,8 @@ pub fn classify(spec: &CaseSpec, qemu_status: i32, serial: &str) -> Verdict {
             name,
             require_ist,
             expect_fault_rsp,
+            expect_error,
+            require_nonzero_cr2,
         } => {
             if testpass > 0 || testfail > 0 {
                 reasons.push("exception containment image reported a test terminator".into());
@@ -472,6 +492,21 @@ pub fn classify(spec: &CaseSpec, qemu_status: i32, serial: &str) -> Verdict {
                         ));
                     }
                 }
+                if let Some(want_err) = expect_error {
+                    if field_value(exc, "error") != Some(want_err.as_str()) {
+                        reasons.push(format!(
+                            "exception error {:?} != expected {:?}",
+                            field_value(exc, "error"),
+                            want_err
+                        ));
+                    }
+                }
+                if *require_nonzero_cr2 && matches!(field_value(exc, "cr2"), None | Some("0x0")) {
+                    reasons.push(format!(
+                        "page-fault diagnostic missing non-zero cr2 (got {:?})",
+                        field_value(exc, "cr2")
+                    ));
+                }
             }
             let panic_lines = marker_lines(&lines, marker::KERNEL_PANIC);
             let want_vec = vector.to_string();
@@ -527,23 +562,36 @@ pub fn classify(spec: &CaseSpec, qemu_status: i32, serial: &str) -> Verdict {
     }
 }
 
-/// Expected case set for the P01 phase gate.
+/// Expected case set for the P02 phase gate.
 pub fn phase_cases() -> Vec<CaseSpec> {
     let guest_tests: Vec<String> = marker::GUEST_TESTS.iter().map(|s| s.to_string()).collect();
-    let mut cases = vec![CaseSpec {
-        id: "q".into(),
-        family: CaseFamily::Qualify,
-        expect_status: 33,
-        expect_marker: marker::KERNEL_TESTPASS.into(),
-        forbid_markers: vec![
-            marker::KERNEL_TESTFAIL.into(),
-            marker::KERNEL_PANIC.into(),
-            marker::KERNEL_EXCEPTION.into(),
-            marker::KERNEL_HANG.into(),
-            marker::KERNEL_IDLE.into(),
-        ],
-        guest_tests: guest_tests.clone(),
-    }];
+    let qualify_forbid = vec![
+        marker::KERNEL_TESTFAIL.into(),
+        marker::KERNEL_PANIC.into(),
+        marker::KERNEL_EXCEPTION.into(),
+        marker::KERNEL_HANG.into(),
+        marker::KERNEL_IDLE.into(),
+    ];
+    let mut cases = vec![
+        CaseSpec {
+            id: "q".into(),
+            family: CaseFamily::Qualify,
+            expect_status: 33,
+            expect_marker: marker::KERNEL_TESTPASS.into(),
+            forbid_markers: qualify_forbid.clone(),
+            guest_tests: guest_tests.clone(),
+            mem_mb: 256,
+        },
+        CaseSpec {
+            id: "q512".into(),
+            family: CaseFamily::Qualify,
+            expect_status: 33,
+            expect_marker: marker::KERNEL_TESTPASS.into(),
+            forbid_markers: qualify_forbid,
+            guest_tests,
+            mem_mb: 512,
+        },
+    ];
     cases.push(CaseSpec {
         id: "n".into(),
         family: CaseFamily::Normal,
@@ -555,6 +603,7 @@ pub fn phase_cases() -> Vec<CaseSpec> {
             marker::KERNEL_EXCEPTION.into(),
         ],
         guest_tests: vec![],
+        mem_mb: 256,
     });
     cases.push(CaseSpec {
         id: "h".into(),
@@ -563,6 +612,7 @@ pub fn phase_cases() -> Vec<CaseSpec> {
         expect_marker: marker::KERNEL_HANG.into(),
         forbid_markers: vec![marker::KERNEL_TESTPASS.into()],
         guest_tests: vec![],
+        mem_mb: 256,
     });
     cases.push(CaseSpec {
         id: "p".into(),
@@ -571,6 +621,7 @@ pub fn phase_cases() -> Vec<CaseSpec> {
         expect_marker: marker::KERNEL_PANIC.into(),
         forbid_markers: vec![marker::KERNEL_TESTPASS.into(), marker::KERNEL_HANG.into()],
         guest_tests: vec![],
+        mem_mb: 256,
     });
     cases.push(CaseSpec {
         id: "x0".into(),
@@ -579,6 +630,8 @@ pub fn phase_cases() -> Vec<CaseSpec> {
             name: "invalid-opcode".into(),
             require_ist: false,
             expect_fault_rsp: None,
+            expect_error: None,
+            require_nonzero_cr2: false,
         },
         expect_status: 63,
         expect_marker: marker::KERNEL_EXCEPTION.into(),
@@ -589,6 +642,7 @@ pub fn phase_cases() -> Vec<CaseSpec> {
             marker::KERNEL_HANG.into(),
         ],
         guest_tests: vec![],
+        mem_mb: 256,
     });
     cases.push(CaseSpec {
         id: "x1".into(),
@@ -597,6 +651,8 @@ pub fn phase_cases() -> Vec<CaseSpec> {
             name: "double-fault".into(),
             require_ist: true,
             expect_fault_rsp: Some("0x1008000dead0000".into()),
+            expect_error: None,
+            require_nonzero_cr2: false,
         },
         expect_status: 63,
         expect_marker: marker::KERNEL_EXCEPTION.into(),
@@ -607,6 +663,28 @@ pub fn phase_cases() -> Vec<CaseSpec> {
             marker::KERNEL_HANG.into(),
         ],
         guest_tests: vec![],
+        mem_mb: 256,
+    });
+    cases.push(CaseSpec {
+        id: "x2".into(),
+        family: CaseFamily::Exception {
+            vector: 14,
+            name: "page-fault".into(),
+            require_ist: false,
+            expect_fault_rsp: None,
+            expect_error: Some("0x2".into()),
+            require_nonzero_cr2: true,
+        },
+        expect_status: 63,
+        expect_marker: marker::KERNEL_EXCEPTION.into(),
+        forbid_markers: vec![
+            marker::KERNEL_TESTPASS.into(),
+            marker::KERNEL_TESTFAIL.into(),
+            marker::KERNEL_IDLE.into(),
+            marker::KERNEL_HANG.into(),
+        ],
+        guest_tests: vec![],
+        mem_mb: 256,
     });
     for (id, reason) in [
         ("f0", "bad-magic"),
@@ -622,6 +700,7 @@ pub fn phase_cases() -> Vec<CaseSpec> {
             expect_marker: marker::KERNEL_REJECT.into(),
             forbid_markers: vec![marker::KERNEL_TESTPASS.into()],
             guest_tests: vec![],
+            mem_mb: 256,
         });
     }
     cases
@@ -631,7 +710,7 @@ pub fn phase_cases() -> Vec<CaseSpec> {
 #[cfg(test)]
 pub fn quick_cases() -> Vec<CaseSpec> {
     let mut cases = phase_cases();
-    cases.retain(|c| matches!(c.family, CaseFamily::Qualify | CaseFamily::Panic));
+    cases.retain(|c| c.id == "q" || matches!(c.family, CaseFamily::Panic));
     cases
 }
 
@@ -765,7 +844,7 @@ mod tests {
 
     fn normal_serial() -> String {
         format!(
-            "{}\n{} map_key=7 backend=exitbootservices\n{} handoff=0xc00000\n{} variant=0 fb=1 acpi=1\n{} variant=0 if=1 ticks=5 controller=pic8259 timer=pit8254 state=interrupt-idle\n{} ticks=25 if=1\n{} ticks=125 if=1\n",
+            "{}\n{} map_key=7 backend=exitbootservices\n{} handoff=0xc00000\n{} variant=0 fb=1 acpi=1\n{} variant=0 cr3=0x123000 heap_bytes=2097152 if=1 ticks=5 controller=pic8259 timer=pit8254 state=interrupt-idle\n{} ticks=25 if=1\n{} ticks=125 if=1\n",
             marker::BOOT,
             marker::BOOT_EXITOK,
             marker::KERNEL_ENTRY,
@@ -795,7 +874,7 @@ mod tests {
         assert_eq!(v.classification, Classification::Unexpected);
 
         let no_heartbeat = format!(
-            "{}\n{} map_key=7\n{} handoff=0xc00000\n{} if=1 ticks=5 state=interrupt-idle\n",
+            "{}\n{} map_key=7\n{} handoff=0xc00000\n{} cr3=0x123000 heap_bytes=2097152 if=1 ticks=5 state=interrupt-idle\n",
             marker::BOOT,
             marker::BOOT_EXITOK,
             marker::KERNEL_ENTRY,
@@ -805,7 +884,7 @@ mod tests {
         assert_eq!(v.classification, Classification::Unexpected);
 
         let stuck_ticks = format!(
-            "{}\n{} map_key=7\n{} handoff=0xc00000\n{} if=1 ticks=5 state=interrupt-idle\n{} ticks=5 if=1\n",
+            "{}\n{} map_key=7\n{} handoff=0xc00000\n{} cr3=0x123000 heap_bytes=2097152 if=1 ticks=5 state=interrupt-idle\n{} ticks=5 if=1\n",
             marker::BOOT,
             marker::BOOT_EXITOK,
             marker::KERNEL_ENTRY,
@@ -813,6 +892,10 @@ mod tests {
             marker::KERNEL_HEARTBEAT
         );
         let v = classify(&case_of("n"), 124, &stuck_ticks);
+        assert_eq!(v.classification, Classification::Unexpected);
+
+        let no_cr3 = normal_serial().replace("cr3=0x123000 ", "");
+        let v = classify(&case_of("n"), 124, &no_cr3);
         assert_eq!(v.classification, Classification::Unexpected);
     }
 
@@ -963,6 +1046,39 @@ mod tests {
     }
 
     #[test]
+    fn guard_page_fault_case_requires_pf_error_and_nonzero_cr2() {
+        let base = format!(
+            "{}\n{}\n{} handoff=1\n",
+            marker::BOOT,
+            marker::BOOT_SUCCESS_MARKER,
+            marker::KERNEL_ENTRY
+        );
+        let good = format!(
+            "{base}{} vector=14 name=page-fault error=0x2 rip=0xe4e5200 rsp=0xe4b8f00 rflags=0x2 cs=0x8 ss=0x10 cr2=0xe4a1000 handler_rsp=0xe4b8e00 ist_active=0\n{} source=exception vector=14 name=page-fault action=test-exit\n",
+            marker::KERNEL_EXCEPTION,
+            marker::KERNEL_PANIC
+        );
+        let v = classify(&case_of("x2"), 63, &good);
+        assert_eq!(
+            v.classification,
+            Classification::Expected,
+            "{:?}",
+            v.reasons
+        );
+
+        let zero_cr2 = good.replace("cr2=0xe4a1000", "cr2=0x0");
+        assert_eq!(
+            classify(&case_of("x2"), 63, &zero_cr2).classification,
+            Classification::Unexpected
+        );
+        let wrong_err = good.replace("error=0x2", "error=0x0");
+        assert_eq!(
+            classify(&case_of("x2"), 63, &wrong_err).classification,
+            Classification::Unexpected
+        );
+    }
+
+    #[test]
     fn fault_case_requires_exact_reason() {
         let base = format!(
             "{}\n{}\n{} handoff=1\n",
@@ -1033,11 +1149,11 @@ mod tests {
     #[test]
     fn phase_case_table_is_complete() {
         let p = phase_cases();
-        assert_eq!(p.len(), 11);
+        assert_eq!(p.len(), 13);
         let ids: Vec<&str> = p.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(
             ids,
-            ["q", "n", "h", "p", "x0", "x1", "f0", "f1", "f2", "f3", "f4"]
+            ["q", "q512", "n", "h", "p", "x0", "x1", "x2", "f0", "f1", "f2", "f3", "f4"]
         );
     }
 }

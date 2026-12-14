@@ -129,6 +129,7 @@ fn do_build(
             "panic",
             "fatalexc",
             "doublefault",
+            "guardfault",
             "fault",
         ] {
             let k = build::build_kernel(repo, kind, &mut log)?;
@@ -188,6 +189,7 @@ fn do_build(
             "panic",
             "fatalexc",
             "doublefault",
+            "guardfault",
             "fault",
         ] {
             let k = artifacts.kernel(kind).ok_or_else(|| {
@@ -271,6 +273,7 @@ pub fn run(args: &[String]) -> u8 {
         loader,
         image_name: image,
         timeout_s: timeout,
+        mem_mb: 256,
     };
     match vm::boot(&plan, &dir) {
         Ok(o) => {
@@ -284,7 +287,12 @@ pub fn run(args: &[String]) -> u8 {
             print!("{}", o.serial);
             // A normal product boot is never terminated by the guest: it must
             // be stopped by the runner's deadline.
-            let verdict = classify::classify(&classify::phase_cases()[1], o.qemu_status, &o.serial);
+            let cases = classify::phase_cases();
+            let normal_spec = cases
+                .iter()
+                .find(|c| c.id == "n")
+                .expect("normal case missing");
+            let verdict = classify::classify(normal_spec, o.qemu_status, &o.serial);
             match verdict.classification {
                 Classification::Pass => {
                     println!(
@@ -320,7 +328,7 @@ pub fn test(args: &[String]) -> u8 {
         Some("guest") => lane_guest(&repo),
         Some("phase") => lane_phase(&repo, &mode),
         Some("release") => {
-            eprintln!("test --lane release: not implemented in P01 (no release criteria defined).");
+            eprintln!("test --lane release: not implemented in P02 (no release criteria defined).");
             eprintln!("This is a deliberate failure: a green placeholder would be a false claim.");
             3
         }
@@ -379,7 +387,7 @@ fn lane_quick(repo: &Path) -> u8 {
             "quick lane exceeded {BUDGET_QUICK_MS} ms budget (took {ms} ms)"
         ));
     }
-    finish_lane(&dir, "P01", "quick", &reasons, &timings, ms)
+    finish_lane(&dir, "P02", "quick", &reasons, &timings, ms)
 }
 
 fn lane_guest(repo: &Path) -> u8 {
@@ -425,6 +433,7 @@ fn lane_guest(repo: &Path) -> u8 {
         loader,
         image_name: "arenaos-qualify.img".into(),
         timeout_s: 60,
+        mem_mb: spec.mem_mb,
     };
     let rec = match boot_case(&plan, &spec, &dir) {
         Ok(r) => r,
@@ -448,7 +457,7 @@ fn lane_guest(repo: &Path) -> u8 {
             "guest lane exceeded {BUDGET_GUEST_MS} ms budget (took {ms} ms)"
         ));
     }
-    finish_lane(&dir, "P01", "guest", &reasons, &timings, ms)
+    finish_lane(&dir, "P02", "guest", &reasons, &timings, ms)
 }
 
 fn lane_phase(repo: &Path, mode: &str) -> u8 {
@@ -549,8 +558,14 @@ fn lane_phase(repo: &Path, mode: &str) -> u8 {
             CaseFamily::Normal => "normal",
             CaseFamily::Hang => "hang",
             CaseFamily::Panic => "panic",
-            CaseFamily::Exception { require_ist, .. } => {
-                if *require_ist {
+            CaseFamily::Exception {
+                vector,
+                require_ist,
+                ..
+            } => {
+                if *vector == 14 {
+                    "guardfault"
+                } else if *require_ist {
                     "doublefault"
                 } else {
                     "fatalexc"
@@ -579,6 +594,7 @@ fn lane_phase(repo: &Path, mode: &str) -> u8 {
             loader,
             image_name,
             timeout_s: timeout,
+            mem_mb: spec.mem_mb,
         };
         match boot_case(&plan, spec, &dir) {
             Ok(rec) => {
@@ -630,7 +646,7 @@ fn lane_phase(repo: &Path, mode: &str) -> u8 {
     let mut environment_gaps = Vec::new();
     if !Path::new("/dev/kvm").exists() {
         environment_gaps.push(
-            "KVM absent on host: TCG evidence only; not hardware proof (accepted for P01)"
+            "KVM absent on host: TCG evidence only; not hardware proof (accepted for P02)"
                 .to_string(),
         );
     }
@@ -645,7 +661,7 @@ fn lane_phase(repo: &Path, mode: &str) -> u8 {
         .unwrap_or_default();
 
     let report = RunReport {
-        phase: "P01".into(),
+        phase: "P02".into(),
         mode: if full { "full".into() } else { "image".into() },
         commit_sha: commit.clone(),
         dirty,
@@ -655,7 +671,7 @@ fn lane_phase(repo: &Path, mode: &str) -> u8 {
         qemu_version: doctor.get("qemu").unwrap_or("unknown").to_string(),
         backend_requested: "tcg".into(),
         backend_actual: "tcg".into(),
-        machine: "pc,accel=tcg,cpu=max,smp=1,mem=256M".into(),
+        machine: "pc,accel=tcg,cpu=max,smp=1,mem=256M/512M".into(),
         firmware_path: gap_firmware,
         firmware_sha256: firmware_sha,
         start_utc: started_utc,
