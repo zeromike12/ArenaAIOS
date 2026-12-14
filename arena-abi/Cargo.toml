@@ -1,0 +1,9 @@
+[package]
+name = "arena-abi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "ArenaOS shared boot ABI: versioned boot handoff, ELF loader rules, serial/exit ports"
+
+[dependencies]

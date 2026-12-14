@@ -1,0 +1,11 @@
+# Build configuration for the ArenaOS product workspace.
+#
+# No global `[build] target` is set on purpose: the loader is a UEFI
+# application (x86_64-unknown-uefi) and the kernel is freestanding
+# (x86_64-unknown-none), so xtask passes the target explicitly. Adding one
+# here would make one of the two product crates unbuildable with a plain
+# `cargo build`.
+
+[alias]
+# `cargo xtask <cmd>` support (build `xtask` first).
+xtask = ["run", "-p", "xtask", "--quiet", "--"]

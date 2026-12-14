@@ -1,0 +1,28 @@
+[package]
+name = "arena-boot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "ArenaOS original UEFI bootloader: embeds, validates, maps and transfers control to the kernel ELF"
+
+# Pure logic (SHA-256, kernel ELF parsing) shaped as a library so it is
+# host-testable: a binary that defines `efi_main` cannot be built for the host.
+[lib]
+name = "arena_boot"
+path = "src/lib.rs"
+
+# The freestanding UEFI binary. Same reasoning as the kernel: it defines
+# `efi_main` and owns the panic handler, so it can only link for
+# x86_64-unknown-uefi and is opt-in.
+[[bin]]
+name = "arena-boot"
+path = "src/main.rs"
+required-features = ["bin"]
+
+[features]
+# Opt-in build of the freestanding binary.
+bin = []
+
+[dependencies]
+arena-abi = { path = "../arena-abi" }
