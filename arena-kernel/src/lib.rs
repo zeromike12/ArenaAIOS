@@ -23,11 +23,15 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod clock;
 pub mod cpu;
 pub mod heap;
 pub mod idt;
 pub mod paging;
 pub mod phys;
 pub mod pic_pit;
+pub mod sched_core;
 pub mod sha256;
+pub mod stack;
+pub mod sync_model;
 pub mod variant;

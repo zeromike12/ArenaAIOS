@@ -45,9 +45,12 @@
 extern crate alloc;
 
 mod arch;
+mod context;
 mod cpu_tables;
 mod mm;
+mod sched;
 mod serial;
+mod sync;
 mod timer;
 mod traps;
 
@@ -63,7 +66,9 @@ mod runtime;
 
 // Pure modules live in the library target so host tests can reach them
 // without linking a freestanding binary.
-pub use arena_kernel::{cpu, heap, idt, paging, phys, pic_pit, sha256, variant};
+pub use arena_kernel::{
+    clock, cpu, heap, idt, paging, phys, pic_pit, sched_core, sha256, stack, sync_model, variant,
+};
 
 use arena_abi::handoff::BootInfo;
 use arena_abi::marker;

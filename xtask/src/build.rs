@@ -429,7 +429,156 @@ pub fn check_kernel_elf(elf: &Path) -> Result<Vec<String>, String> {
         return Err(format!("kernel {} has no _start symbol", elf.display()));
     }
     facts.push("entry-symbol-present".into());
+    let d_asm = sys::run(
+        "objdump",
+        &["-d", "--no-show-raw-insn", &path_str],
+        None,
+        &[],
+    );
+    if !d_asm.success() {
+        return Err(format!("objdump -d failed on {}", elf.display()));
+    }
+    let insn_count = check_kernel_disassembly(&d_asm.stdout)
+        .map_err(|e| format!("kernel {}: {e}", elf.display()))?;
+    facts.push(format!("no-fpu-simd-no-redzone(insns={insn_count})"));
     Ok(facts)
+}
+
+/// Audit `objdump -d --no-show-raw-insn` output for a kernel ELF to prove two
+/// P03 execution invariants:
+///
+/// 1. **No FPU/MMX/SSE/AVX instructions or registers** — P03 defers FPU/SIMD
+///    context preservation to P05 and enforces `CR0.TS = 1` at runtime; the
+///    compiled kernel binary must emit zero floating-point or vector
+///    instructions.
+/// 2. **No negative `%rsp` red-zone accesses** — asynchronous hardware timer
+///    preemption pushes a CPU frame immediately below `%rsp`, so preemptible
+///    kernel code must never access negative offsets from `%rsp`.
+fn check_kernel_disassembly(objdump_stdout: &str) -> Result<usize, String> {
+    const FORBIDDEN_REGS: &[&str] = &[
+        "%xmm", "%ymm", "%zmm", "%mm0", "%mm1", "%mm2", "%mm3", "%mm4", "%mm5", "%mm6", "%mm7",
+        "%st", "%k0", "%k1", "%k2", "%k3", "%k4", "%k5", "%k6", "%k7",
+    ];
+    const FORBIDDEN_MNEMONICS: &[&str] = &[
+        "fxsave",
+        "fxrstor",
+        "fxsave64",
+        "fxrstor64",
+        "xsave",
+        "xsave64",
+        "xsaveopt",
+        "xsaveopt64",
+        "xsavec",
+        "xsavec64",
+        "xrstor",
+        "xrstor64",
+        "ldmxcsr",
+        "stmxcsr",
+        "fninit",
+        "finit",
+        "fldcw",
+        "fstcw",
+        "fnstcw",
+        "fldenv",
+        "fstenv",
+        "fnstenv",
+        "fsave",
+        "fnsave",
+        "frstor",
+        "fclex",
+        "fnclex",
+        "fwait",
+        "emms",
+        "femms",
+        "vzeroupper",
+        "vzeroall",
+        "fld",
+        "fst",
+        "fstp",
+        "fild",
+        "fist",
+        "fistp",
+        "fadd",
+        "fsub",
+        "fmul",
+        "fdiv",
+    ];
+
+    let mut insn_count = 0usize;
+    for raw_line in objdump_stdout.lines() {
+        let Some((addr_part, rest)) = raw_line.split_once('\t') else {
+            continue;
+        };
+        if !addr_part.trim().ends_with(':') {
+            continue;
+        }
+        // Strip objdump's trailing `# 0x... <symbol>` comment so symbol names
+        // never create false positives.
+        let code = rest.split('#').next().unwrap_or("").trim();
+        if code.is_empty() {
+            continue;
+        }
+        insn_count += 1;
+        let mut parts = code.split_whitespace();
+        let Some(mnemonic) = parts.next() else {
+            continue;
+        };
+        let operands = code[mnemonic.len()..].trim();
+        let mnemonic_lower = mnemonic.to_ascii_lowercase();
+        let operands_lower = operands.to_ascii_lowercase();
+
+        if FORBIDDEN_MNEMONICS.contains(&mnemonic_lower.as_str()) {
+            return Err(format!(
+                "forbidden FPU/SIMD instruction `{code}` at {}",
+                addr_part.trim()
+            ));
+        }
+        for reg in FORBIDDEN_REGS {
+            if operands_lower.contains(reg) {
+                return Err(format!(
+                    "forbidden FPU/SIMD register `{reg}` in `{code}` at {}",
+                    addr_part.trim()
+                ));
+            }
+        }
+        if has_negative_rsp_offset(&operands_lower) {
+            return Err(format!(
+                "forbidden red-zone negative %rsp access `{code}` at {}",
+                addr_part.trim()
+            ));
+        }
+    }
+    if insn_count == 0 {
+        return Err("objdump disassembly yielded zero instructions".into());
+    }
+    Ok(insn_count)
+}
+
+/// Detect direct negative displacements referencing `(%rsp)` (e.g. `-0x8(%rsp)`
+/// or `-16(%rsp)`), which unconditionally access the red-zone below `%rsp`.
+///
+/// SIB-indexed stack array references such as `mov -0x14(%rsp,%rcx,4),%edx`
+/// (emitted by LLVM loop strength reduction in SHA-256 where `%rcx >= 16` so
+/// the effective address is `%rsp + 0x2c`, strictly inside the allocated frame)
+/// are intentionally distinguished from direct `-disp(%rsp)` red-zone spills.
+fn has_negative_rsp_offset(operands_lower: &str) -> bool {
+    let bytes = operands_lower.as_bytes();
+    let needle = b"(%rsp)";
+    let mut i = 0usize;
+    while i + needle.len() <= bytes.len() {
+        if &bytes[i..i + needle.len()] == needle {
+            // Walk backwards across hex/decimal digits and optional `0x` prefix.
+            let mut j = i;
+            while j > 0 && (bytes[j - 1].is_ascii_hexdigit() || bytes[j - 1] == b'x') {
+                j -= 1;
+            }
+            if j < i && j > 0 && bytes[j - 1] == b'-' {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Reject any dynamic dependency (`DT_NEEDED`) or unsupported `FLAGS_1` in `.dynamic`.
@@ -653,5 +802,40 @@ Relocation section '.rela.plt' at offset 0x4000 contains 1 entry:
             check_dynamic_section(" 0x0000000000000001 (NEEDED) Shared library: [libc.so.6]\n")
                 .expect_err("must reject NEEDED");
         assert!(dyn_err.contains("DT_NEEDED"), "{dyn_err}");
+    }
+
+    #[test]
+    fn disassembly_audit_accepts_clean_integer_kernel_code() {
+        let disasm = "\
+0000000000001000 <arena_switch_context>:
+    1000:\tpush   %rbp
+    1001:\tsub    $0x20,%rsp
+    1005:\tmov    0x8(%rsp),%rax
+    1007:\tmov    -0x14(%rsp,%rcx,4),%edx
+    100a:\tlea    0x100(%rip),%rdi        # 1111 <arena_kernel::mm::xmm_comment>
+    1011:\tret
+";
+        assert_eq!(check_kernel_disassembly(disasm).expect("clean"), 6);
+    }
+
+    #[test]
+    fn disassembly_audit_rejects_fpu_simd_and_redzone() {
+        let sse = "    1000:\tmovaps %xmm0,(%rsp)\n";
+        assert!(check_kernel_disassembly(sse)
+            .expect_err("must reject xmm")
+            .contains("%xmm"));
+
+        let x87 = "    1000:\tfninit\n";
+        assert!(check_kernel_disassembly(x87)
+            .expect_err("must reject x87")
+            .contains("fninit"));
+
+        let redzone = "    1000:\tmov    %rdi,-0x8(%rsp)\n";
+        assert!(check_kernel_disassembly(redzone)
+            .expect_err("must reject red-zone")
+            .contains("red-zone"));
+
+        let empty = "0000000000001000 <_start>:\n";
+        assert!(check_kernel_disassembly(empty).is_err());
     }
 }

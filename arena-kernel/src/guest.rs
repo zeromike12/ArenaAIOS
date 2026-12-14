@@ -16,6 +16,7 @@
 //! markers or exit port (see `docs/TESTING.md`, "product purity").
 
 use crate::arch;
+use crate::clock;
 use crate::cpu::{
     decode_tss64_base, decode_tss64_limit, tss64_descriptor_type, Tss64, DOUBLE_FAULT_IST_INDEX,
     KERNEL_CS, KERNEL_DS, KERNEL_TSS_SELECTOR, TSS64_TYPE_BUSY,
@@ -28,14 +29,18 @@ use crate::idt::{
 };
 use crate::mm::{self, MemorySummary};
 use crate::paging::{
-    MapError, MemoryType, PagePerms, CR0_WP, EFER_NXE, KERNEL_VMAP_BASE, MSR_IA32_EFER,
+    MapError, MemoryType, PagePerms, CR0_WP, EFER_NXE, HHDM_BASE, KERNEL_VMAP_BASE, MSR_IA32_EFER,
     PF_ERR_IFETCH, PF_ERR_PRESENT, PF_ERR_WRITE, PTE_ADDR_MASK,
 };
 use crate::phys::{FrameError, FrameState};
 use crate::runtime;
+use crate::sched::{self, WaitEvent};
+use crate::sched_core::{SchedError, ThreadState};
 use crate::serial;
 use crate::sha256;
-use crate::test_probes;
+use crate::stack::{THREAD_STACK_PAGES, THREAD_STACK_VMAP_BASE};
+use crate::sync::{IrqGuard, IrqLock};
+use crate::test_probes::{self, PreemptGprControl};
 use crate::timer;
 use crate::traps;
 use alloc::boxed::Box;
@@ -46,6 +51,7 @@ use arena_abi::handoff::{
 };
 use arena_abi::marker;
 use arena_abi::validate::{validate, HandoffError};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// Fixed-capacity result accumulator (no allocator in P00/P01).
 pub struct Suite {
@@ -186,6 +192,24 @@ pub fn run_all(suite: &mut Suite, info: &BootInfo) {
     mm_fault_wp_and_wx_alias(suite);
     mm_fault_nx_enforce(suite);
     mm_kernel_heap(suite, &mem);
+
+    // ---- P03 dynamic ownership, monotonic clock, preemptive scheduler ------
+    mm_dynamic_ownership(suite, info, &mem);
+
+    let (_boot_id, _idle_id) = sched::init(info);
+    // SAFETY: CPU tables, IDT, PIC, PIT, kernel CR3, and scheduler initialized.
+    unsafe { arch::sti() };
+
+    clock_monotonic(suite);
+    sched_threads_and_yield(suite, info);
+    sched_preempt_cpu_bound(suite);
+    sched_sleep_deadline(suite);
+    sched_block_wake_no_lost(suite);
+    sched_idle_residency(suite);
+    sched_stack_guard_and_sync(suite);
+    sched_stress_reclaim_accounting(suite);
+
+    arch::cli();
 
     let (passed, failed) = suite.totals();
     serial::print("# suite-totals passed=");
@@ -1257,6 +1281,830 @@ fn mm_kernel_heap(suite: &mut Suite, mem: &MemorySummary) {
             "heap-alloc-aligned-exhaustion-coalesce-verified"
         } else {
             "kernel-heap-check-failed"
+        },
+    );
+}
+
+// ---- P03 guest verification suite ------------------------------------------
+
+fn mm_dynamic_ownership(suite: &mut Suite, info: &BootInfo, mem: &MemorySummary) {
+    suite.begin("mm-dynamic-ownership");
+    let test_va = KERNEL_VMAP_BASE + 0x40000;
+
+    // Acquire a frame and immediately free it to obtain a guaranteed `Free` managed frame.
+    let Ok(free_frame) = mm::alloc_frame() else {
+        suite.fail("alloc-probe-frame-failed");
+        return;
+    };
+    let freed_ok = mm::free_frame(free_frame).is_ok();
+
+    let reject_free =
+        mm::map_page(test_va, free_frame, PagePerms::KERNEL_RW) == Err(MapError::FrameNotAllocated);
+    let reject_meta =
+        mm::map_page(test_va, mem.meta_phys, PagePerms::KERNEL_RW) == Err(MapError::UnownedFrame);
+    let reject_old_cr3 =
+        mm::map_page(test_va, mem.old_cr3, PagePerms::KERNEL_RW) == Err(MapError::UnownedFrame);
+    let reject_kernel_img = mm::map_page(test_va, info.kernel.load_address, PagePerms::KERNEL_RO)
+        == Err(MapError::UnownedFrame);
+    let reject_new_cr3_map = mm::map_page(test_va, mem.new_cr3, PagePerms::KERNEL_RW)
+        == Err(MapError::InfrastructureFrame);
+    let reject_new_cr3_free = mm::free_frame(mem.new_cr3) == Err(FrameError::FrameStillMapped);
+    let reject_hhdm_direct = mm::map_page(HHDM_BASE + free_frame, free_frame, PagePerms::KERNEL_RW)
+        == Err(MapError::HhdmPolicyViolation);
+
+    // Exercise production guarded kernel-stack alloc & free and verify exact
+    // guard page unmapped + 4 stack pages RW+NX + exact frame/slot accounting.
+    let mut stack_ok = false;
+    if let Ok(warm) = mm::alloc_kernel_stack() {
+        let _ = mm::free_kernel_stack(warm);
+        let before_stats = mm::phys_stats();
+        let before_slots = mm::active_stack_slots();
+        if let Ok(st) = mm::alloc_kernel_stack() {
+            let guard_unmapped = mm::translate(st.guard_addr).is_none();
+            let mut pages_rw_nx = true;
+            for i in 0..THREAD_STACK_PAGES {
+                let va = st.bottom + (i as u64) * elf::PAGE_SIZE;
+                let ok_p = mm::translate(va)
+                    .map(|t| t.writable && !t.executable && !t.user)
+                    .unwrap_or(false);
+                pages_rw_nx &= ok_p;
+            }
+            let free_ok = mm::free_kernel_stack(st).is_ok();
+            let after_stats = mm::phys_stats();
+            let after_slots = mm::active_stack_slots();
+            stack_ok = guard_unmapped
+                && pages_rw_nx
+                && free_ok
+                && after_slots == before_slots
+                && after_stats.free_frames == before_stats.free_frames;
+        }
+    }
+
+    serial::print("# mm-own free=");
+    serial::print_u64(reject_free as u64);
+    serial::kv(" meta", reject_meta as u64);
+    serial::kv(" old_cr3", reject_old_cr3 as u64);
+    serial::kv(" img", reject_kernel_img as u64);
+    serial::kv(" cr3_map", reject_new_cr3_map as u64);
+    serial::kv(" cr3_free", reject_new_cr3_free as u64);
+    serial::kv(" hhdm", reject_hhdm_direct as u64);
+    serial::kv(" stack", stack_ok as u64);
+    serial::print("\n");
+
+    let ok = freed_ok
+        && reject_free
+        && reject_meta
+        && reject_old_cr3
+        && reject_kernel_img
+        && reject_new_cr3_map
+        && reject_new_cr3_free
+        && reject_hhdm_direct
+        && stack_ok;
+    suite.check(
+        ok,
+        if ok {
+            "dynamic-ownership-and-stack-alloc-verified"
+        } else {
+            "dynamic-ownership-check-failed"
+        },
+    );
+}
+
+fn clock_monotonic(suite: &mut Suite) {
+    suite.begin("clock-monotonic");
+    let t0 = timer::now_instant();
+    let ns0 = timer::now_ns();
+    sched::sleep_ticks(3);
+    let t1 = timer::now_instant();
+    let ns1 = timer::now_ns();
+    sched::sleep_ticks(2);
+    let t2 = timer::now_instant();
+    let ns2 = timer::now_ns();
+
+    let monotonic = t1.as_ticks() >= t0.as_ticks() + 3
+        && t2.as_ticks() >= t1.as_ticks() + 2
+        && ns0 == clock::ticks_to_ns(t0.as_ticks())
+        && ns1 == clock::ticks_to_ns(t1.as_ticks())
+        && ns2 == clock::ticks_to_ns(t2.as_ticks())
+        && ns1 > ns0
+        && ns2 > ns1
+        && clock::ACTUAL_PIT_DIVISOR == 11_932;
+
+    serial::print("# clock-mono t0=");
+    serial::print_u64(t0.as_ticks());
+    serial::kv(" t2", t2.as_ticks());
+    serial::kv(" ns2", ns2);
+    serial::print("\n");
+
+    suite.check(
+        monotonic,
+        if monotonic {
+            "monotonic-clock-pit-conversion-verified"
+        } else {
+            "monotonic-clock-check-failed"
+        },
+    );
+}
+
+static YIELD_RSP_A: AtomicU64 = AtomicU64::new(0);
+static YIELD_RSP_B: AtomicU64 = AtomicU64::new(0);
+static YIELD_FLAGS_OK: AtomicU64 = AtomicU64::new(1);
+static YIELD_TURN: AtomicU64 = AtomicU64::new(0);
+static YIELD_SEQ_POS: AtomicUsize = AtomicUsize::new(0);
+static YIELD_SEQ: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
+static YIELD_DONE: AtomicU64 = AtomicU64::new(0);
+
+fn yield_worker(which: u64) {
+    let rsp = arch::read_rsp();
+    let tid = sched::current_id();
+    let in_own_stack = sched::thread_stack_bounds(tid)
+        .map(|(bot, top)| rsp > bot && rsp <= top && bot >= THREAD_STACK_VMAP_BASE)
+        .unwrap_or(false);
+    let flags_ok = arch::interrupts_enabled() && !arch::direction_flag_set() && in_own_stack;
+    if !flags_ok {
+        YIELD_FLAGS_OK.store(0, Ordering::Release);
+    }
+    if which == 1 {
+        YIELD_RSP_A.store(rsp, Ordering::Release);
+    } else {
+        YIELD_RSP_B.store(rsp, Ordering::Release);
+    }
+
+    for _ in 0..10 {
+        while YIELD_TURN.load(Ordering::Acquire) != which {
+            sched::yield_now();
+        }
+        let pos = YIELD_SEQ_POS.fetch_add(1, Ordering::AcqRel);
+        if pos < YIELD_SEQ.len() {
+            YIELD_SEQ[pos].store(which, Ordering::Release);
+        }
+        let next = if which == 1 { 2 } else { 1 };
+        YIELD_TURN.store(next, Ordering::Release);
+        sched::yield_now();
+    }
+    YIELD_DONE.fetch_add(1, Ordering::AcqRel);
+}
+
+fn sched_threads_and_yield(suite: &mut Suite, info: &BootInfo) {
+    suite.begin("sched-threads-and-yield");
+    YIELD_RSP_A.store(0, Ordering::Release);
+    YIELD_RSP_B.store(0, Ordering::Release);
+    YIELD_FLAGS_OK.store(1, Ordering::Release);
+    YIELD_TURN.store(1, Ordering::Release);
+    YIELD_SEQ_POS.store(0, Ordering::Release);
+    YIELD_DONE.store(0, Ordering::Release);
+    for s in &YIELD_SEQ {
+        s.store(0, Ordering::Release);
+    }
+
+    let boot_bottom = info.kernel.stack_top - info.kernel.stack_size;
+    let boot_top = info.kernel.stack_top;
+
+    let t1 = sched::spawn(yield_worker, 1);
+    let t2 = sched::spawn(yield_worker, 2);
+    let spawned_ok = t1.is_ok() && t2.is_ok();
+
+    while YIELD_DONE.load(Ordering::Acquire) < 2 {
+        sched::yield_now();
+    }
+    // Let exited threads finish switching off their stacks, then reap from boot stack.
+    let mut reaped = 0usize;
+    for _ in 0..32 {
+        reaped += sched::reap_exited_threads();
+        if sched::stats().live_threads == 2 {
+            break;
+        }
+        sched::yield_now();
+    }
+
+    let rsp_a = YIELD_RSP_A.load(Ordering::Acquire);
+    let rsp_b = YIELD_RSP_B.load(Ordering::Acquire);
+    let distinct_stacks = rsp_a != 0
+        && rsp_b != 0
+        && rsp_a != rsp_b
+        && (rsp_a < boot_bottom || rsp_a > boot_top)
+        && (rsp_b < boot_bottom || rsp_b > boot_top);
+    let mut alternated = YIELD_SEQ_POS.load(Ordering::Acquire) == 20;
+    for (i, slot) in YIELD_SEQ.iter().enumerate() {
+        let want = if i % 2 == 0 { 1 } else { 2 };
+        if slot.load(Ordering::Acquire) != want {
+            alternated = false;
+        }
+    }
+    let inv_ok = sched::check_invariants().is_ok();
+    let reclaimed_ok = sched::stats().live_threads == 2;
+
+    serial::print("# sched-yield rsp_a=");
+    serial::print_hex(rsp_a);
+    serial::kv_hex(" rsp_b", rsp_b);
+    serial::kv(" alternated", alternated as u64);
+    serial::kv(" reaped", reaped as u64);
+    serial::print("\n");
+
+    let ok = spawned_ok
+        && distinct_stacks
+        && YIELD_FLAGS_OK.load(Ordering::Acquire) == 1
+        && alternated
+        && reclaimed_ok
+        && inv_ok;
+    suite.check(
+        ok,
+        if ok {
+            "separate-stacks-cooperative-yield-and-reclaim-ok"
+        } else {
+            "threads-or-yield-failed"
+        },
+    );
+}
+
+static PREEMPT_CTRL_A: PreemptGprControl = PreemptGprControl::new(0xA5A5_1111_2222_3333);
+static PREEMPT_CTRL_B: PreemptGprControl = PreemptGprControl::new(0x5A5A_9999_8888_7777);
+static PREEMPT_EXITED: AtomicU64 = AtomicU64::new(0);
+
+fn preempt_cpu_worker(which: u64) {
+    // Runs a tight CPU-bound assembly loop with ZERO yields, ZERO sleeps,
+    // ZERO halts while checking ALL 15 integer GPRs every iteration.
+    let ctrl = if which == 0 {
+        &PREEMPT_CTRL_A
+    } else {
+        &PREEMPT_CTRL_B
+    };
+    test_probes::run_preempt_gpr_loop(ctrl);
+    PREEMPT_EXITED.fetch_add(1, Ordering::AcqRel);
+}
+
+fn sched_preempt_cpu_bound(suite: &mut Suite) {
+    suite.begin("sched-preempt-cpu-bound");
+    PREEMPT_CTRL_A.iterations.store(0, Ordering::Release);
+    PREEMPT_CTRL_A.stop.store(0, Ordering::Release);
+    PREEMPT_CTRL_A.corrupted.store(0, Ordering::Release);
+    PREEMPT_CTRL_B.iterations.store(0, Ordering::Release);
+    PREEMPT_CTRL_B.stop.store(0, Ordering::Release);
+    PREEMPT_CTRL_B.corrupted.store(0, Ordering::Release);
+    PREEMPT_EXITED.store(0, Ordering::Release);
+
+    let preempts_before = sched::stats().preemptions;
+    let t_a = sched::spawn(preempt_cpu_worker, 0);
+    let t_b = sched::spawn(preempt_cpu_worker, 1);
+
+    // Do NOT voluntarily yield while observing: bootstrap itself is preempted
+    // by hardware PIT ticks alongside the two CPU-bound workers until both
+    // workers have made multi-turn forward progress across real preemptions!
+    let start_tick = timer::ticks();
+    let mut prev_a = 0u64;
+    let mut prev_b = 0u64;
+    let mut advances_a = 0u64;
+    let mut advances_b = 0u64;
+    while timer::ticks().saturating_sub(start_tick) < 80 {
+        let cur_a = PREEMPT_CTRL_A.iterations.load(Ordering::Acquire);
+        let cur_b = PREEMPT_CTRL_B.iterations.load(Ordering::Acquire);
+        if cur_a > prev_a {
+            advances_a += 1;
+            prev_a = cur_a;
+        }
+        if cur_b > prev_b {
+            advances_b += 1;
+            prev_b = cur_b;
+        }
+        if advances_a >= 3
+            && advances_b >= 3
+            && sched::stats().preemptions.saturating_sub(preempts_before) >= 6
+        {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+
+    PREEMPT_CTRL_A.stop.store(1, Ordering::Release);
+    PREEMPT_CTRL_B.stop.store(1, Ordering::Release);
+    while PREEMPT_EXITED.load(Ordering::Acquire) < 2 {
+        sched::yield_now();
+    }
+    for _ in 0..32 {
+        let _ = sched::reap_exited_threads();
+        if sched::stats().live_threads == 2 {
+            break;
+        }
+        sched::yield_now();
+    }
+
+    let preempts_delta = sched::stats().preemptions.saturating_sub(preempts_before);
+    let iters_a = PREEMPT_CTRL_A.iterations.load(Ordering::Acquire);
+    let iters_b = PREEMPT_CTRL_B.iterations.load(Ordering::Acquire);
+    let clean_gprs = PREEMPT_CTRL_A.corrupted.load(Ordering::Acquire) == 0
+        && PREEMPT_CTRL_B.corrupted.load(Ordering::Acquire) == 0;
+
+    serial::print("# sched-preempt delta=");
+    serial::print_u64(preempts_delta);
+    serial::kv(" adv_a", advances_a);
+    serial::kv(" adv_b", advances_b);
+    serial::kv(" iters_a", iters_a);
+    serial::kv(" iters_b", iters_b);
+    serial::kv(" gprs_clean", clean_gprs as u64);
+    serial::print("\n");
+
+    let ok = t_a.is_ok()
+        && t_b.is_ok()
+        && preempts_delta >= 6
+        && advances_a >= 3
+        && advances_b >= 3
+        && iters_a > 0
+        && iters_b > 0
+        && clean_gprs
+        && sched::stats().live_threads == 2
+        && sched::check_invariants().is_ok();
+    suite.check(
+        ok,
+        if ok {
+            "hardware-preemption-and-15-gpr-preservation-ok"
+        } else {
+            "preemption-or-gpr-check-failed"
+        },
+    );
+}
+
+static SLEEP_SHORT_WAKE: AtomicU64 = AtomicU64::new(0);
+static SLEEP_LONG_WAKE: AtomicU64 = AtomicU64::new(0);
+static SLEEP_DONE: AtomicU64 = AtomicU64::new(0);
+
+fn sleep_worker(ms: u64) {
+    let start_ns = timer::now_ns();
+    sched::sleep_ms(ms);
+    let end_ns = timer::now_ns();
+    let elapsed_ns = end_ns.saturating_sub(start_ns);
+    if ms <= 30 {
+        SLEEP_SHORT_WAKE.store(elapsed_ns, Ordering::Release);
+    } else {
+        SLEEP_LONG_WAKE.store(elapsed_ns, Ordering::Release);
+    }
+    SLEEP_DONE.fetch_add(1, Ordering::AcqRel);
+}
+
+fn sched_sleep_deadline(suite: &mut Suite) {
+    suite.begin("sched-sleep-deadline");
+    SLEEP_SHORT_WAKE.store(0, Ordering::Release);
+    SLEEP_LONG_WAKE.store(0, Ordering::Release);
+    SLEEP_DONE.store(0, Ordering::Release);
+
+    // 1. Direct tick-deadline sleep on bootstrap thread.
+    let t0 = timer::ticks();
+    sched::sleep_ticks(4);
+    let t1 = timer::ticks();
+    let ticks_ok = t1 >= t0 + 4;
+
+    // 2. Concurrent ms sleeps (20 ms vs 60 ms) proving non-premature wakeup and ordering.
+    let s1 = sched::spawn(sleep_worker, 20);
+    let s2 = sched::spawn(sleep_worker, 60);
+
+    let ns0 = timer::now_ns();
+    sched::sleep_ms(30);
+    let ns1 = timer::now_ns();
+    let main_ms_ok = ns1.saturating_sub(ns0) >= 30 * clock::NS_PER_MS;
+
+    while SLEEP_DONE.load(Ordering::Acquire) < 2 {
+        sched::sleep_ticks(1);
+    }
+    for _ in 0..32 {
+        let _ = sched::reap_exited_threads();
+        if sched::stats().live_threads == 2 {
+            break;
+        }
+        sched::yield_now();
+    }
+
+    let short_ns = SLEEP_SHORT_WAKE.load(Ordering::Acquire);
+    let long_ns = SLEEP_LONG_WAKE.load(Ordering::Acquire);
+    let workers_ok =
+        short_ns >= 20 * clock::NS_PER_MS && long_ns >= 60 * clock::NS_PER_MS && long_ns > short_ns;
+
+    serial::print("# sched-sleep ticks_delta=");
+    serial::print_u64(t1.saturating_sub(t0));
+    serial::kv(" short_ns", short_ns);
+    serial::kv(" long_ns", long_ns);
+    serial::print("\n");
+
+    let ok = ticks_ok
+        && main_ms_ok
+        && s1.is_ok()
+        && s2.is_ok()
+        && workers_ok
+        && sched::stats().live_threads == 2
+        && sched::check_invariants().is_ok();
+    suite.check(
+        ok,
+        if ok {
+            "sleep-deadlines-no-premature-wakeup-verified"
+        } else {
+            "sleep-deadline-check-failed"
+        },
+    );
+}
+
+static PING_ROUNDS_DONE: AtomicU64 = AtomicU64::new(0);
+static WAKEALL_COUNT: AtomicU64 = AtomicU64::new(0);
+static DIRECT_BLOCK_DONE: AtomicU64 = AtomicU64::new(0);
+
+fn ping_pong_worker(ptr: u64) {
+    // SAFETY: `ptr` points to a `(WaitEvent, WaitEvent)` pair kept live until
+    // `PING_ROUNDS_DONE` reaches 40 and this worker exits.
+    let pair = unsafe { &*(ptr as *const (WaitEvent, WaitEvent)) };
+    for _ in 0..40 {
+        pair.0.wait_and_consume();
+        PING_ROUNDS_DONE.fetch_add(1, Ordering::AcqRel);
+        pair.1.signal_one();
+    }
+}
+
+fn wakeall_worker(key: u64) {
+    sched::block_on(key, || true);
+    WAKEALL_COUNT.fetch_add(1, Ordering::AcqRel);
+}
+
+fn direct_block_worker(key: u64) {
+    sched::block_on(key, || true);
+    DIRECT_BLOCK_DONE.store(1, Ordering::Release);
+}
+
+fn sched_block_wake_no_lost(suite: &mut Suite) {
+    suite.begin("sched-block-wake-no-lost");
+    PING_ROUNDS_DONE.store(0, Ordering::Release);
+    WAKEALL_COUNT.store(0, Ordering::Release);
+    DIRECT_BLOCK_DONE.store(0, Ordering::Release);
+
+    // 1. Pre-signaled WaitEvent MUST NOT block or lose the signal.
+    let pre = WaitEvent::new();
+    pre.signal();
+    pre.wait();
+    pre.reset();
+
+    // 2. 40-round ping-pong (80 block/wake handshakes) with zero lost wakeups.
+    let pair = Box::new((WaitEvent::new(), WaitEvent::new()));
+    let pair_ptr = (&*pair as *const (WaitEvent, WaitEvent)) as u64;
+    let pp = sched::spawn(ping_pong_worker, pair_ptr);
+    for _ in 0..40 {
+        pair.0.signal_one();
+        pair.1.wait_and_consume();
+    }
+    let ping_ok = pp.is_ok() && PING_ROUNDS_DONE.load(Ordering::Acquire) == 40;
+
+    // 3. Multiple waiters woken together via `wake_all`.
+    let group_key = sched::alloc_wait_key();
+    let w1 = sched::spawn(wakeall_worker, group_key);
+    let w2 = sched::spawn(wakeall_worker, group_key);
+    let mut group_blocked = false;
+    for _ in 0..64 {
+        if let (Ok(id1), Ok(id2)) = (w1, w2) {
+            if matches!(sched::thread_state(id1), Some(ThreadState::Blocked { .. }))
+                && matches!(sched::thread_state(id2), Some(ThreadState::Blocked { .. }))
+            {
+                group_blocked = true;
+                break;
+            }
+        }
+        sched::yield_now();
+    }
+    let woken_all = sched::wake_all(group_key);
+    while WAKEALL_COUNT.load(Ordering::Acquire) < 2 {
+        sched::yield_now();
+    }
+
+    // 4. Explicit `wake_thread(tid)` + error checks on non-blocked/stale tid.
+    let direct_key = sched::alloc_wait_key();
+    let dw = sched::spawn(direct_block_worker, direct_key);
+    let mut direct_ok = false;
+    if let Ok(dtid) = dw {
+        for _ in 0..64 {
+            if matches!(sched::thread_state(dtid), Some(ThreadState::Blocked { .. })) {
+                break;
+            }
+            sched::yield_now();
+        }
+        let woke = sched::wake_thread(dtid).is_ok();
+        let reject_second = sched::wake_thread(dtid) == Err(SchedError::NotBlocked);
+        while DIRECT_BLOCK_DONE.load(Ordering::Acquire) == 0 {
+            sched::yield_now();
+        }
+        for _ in 0..32 {
+            let _ = sched::reap_exited_threads();
+            if sched::stats().live_threads == 2 {
+                break;
+            }
+            sched::yield_now();
+        }
+        let reject_stale = sched::wake_thread(dtid) == Err(SchedError::InvalidThreadId);
+        direct_ok = woke && reject_second && reject_stale;
+    }
+
+    // Ensure ping-pong worker exited and was reaped before dropping `pair`.
+    for _ in 0..32 {
+        let _ = sched::reap_exited_threads();
+        if sched::stats().live_threads == 2 {
+            break;
+        }
+        sched::yield_now();
+    }
+    drop(pair);
+
+    serial::print("# sched-block ping_rounds=");
+    serial::print_u64(PING_ROUNDS_DONE.load(Ordering::Acquire));
+    serial::kv(" wake_all", woken_all as u64);
+    serial::kv(" direct_ok", direct_ok as u64);
+    serial::print("\n");
+
+    let ok = ping_ok
+        && group_blocked
+        && woken_all == 2
+        && WAKEALL_COUNT.load(Ordering::Acquire) == 2
+        && direct_ok
+        && sched::stats().live_threads == 2
+        && sched::check_invariants().is_ok();
+    suite.check(
+        ok,
+        if ok {
+            "blocking-wakeup-no-lost-events-verified"
+        } else {
+            "block-wake-check-failed"
+        },
+    );
+}
+
+fn sched_idle_residency(suite: &mut Suite) {
+    suite.begin("sched-idle-residency");
+    let loops_before = sched::idle_loops();
+    let dispatches_before = sched::stats().idle_dispatches;
+
+    // With no other ordinary threads runnable, sleeping MUST dispatch the
+    // dedicated idle thread on its own stack.
+    sched::sleep_ticks(4);
+
+    let loops_after = sched::idle_loops();
+    let dispatches_after = sched::stats().idle_dispatches;
+
+    serial::print("# sched-idle loops_delta=");
+    serial::print_u64(loops_after.saturating_sub(loops_before));
+    serial::kv(
+        " dispatches_delta",
+        dispatches_after.saturating_sub(dispatches_before),
+    );
+    serial::print("\n");
+
+    let ok = loops_after > loops_before
+        && dispatches_after > dispatches_before
+        && sched::check_invariants().is_ok();
+    suite.check(
+        ok,
+        if ok {
+            "dedicated-idle-thread-residency-verified"
+        } else {
+            "idle-residency-check-failed"
+        },
+    );
+}
+
+static SYNC_TEST_LOCK: IrqLock<u64> =
+    IrqLock::new(0, false, "test-sync-reentrant", "test-sync-irq");
+static SYNC_WORKERS_DONE: AtomicU64 = AtomicU64::new(0);
+static SYNC_HEAP_OK: AtomicU64 = AtomicU64::new(1);
+
+fn sync_and_heap_worker(seed: u64) {
+    for i in 0..150u64 {
+        {
+            let mut v = SYNC_TEST_LOCK.lock();
+            // Interrupts MUST be masked and non-sleepable lock depth == 1 while holding IrqLock.
+            if arch::interrupts_enabled() || crate::sync::non_sleepable_lock_depth() != 1 {
+                SYNC_HEAP_OK.store(0, Ordering::Release);
+            }
+            let cur = *v;
+            // Small deterministic spin inside lock to verify no preemption tears it.
+            core::hint::black_box(cur.wrapping_add(seed));
+            *v = cur + 1;
+        }
+        if crate::sync::non_sleepable_lock_depth() != 0 {
+            SYNC_HEAP_OK.store(0, Ordering::Release);
+        }
+        // Concurrent heap allocation & drop under active timer preemption!
+        let b = Box::new([seed ^ i; 16]);
+        let mut vec = Vec::with_capacity(16);
+        for k in 0..16u64 {
+            vec.push((seed ^ i).wrapping_add(k));
+        }
+        if b[0] != (seed ^ i) || vec[15] != (seed ^ i).wrapping_add(15) {
+            SYNC_HEAP_OK.store(0, Ordering::Release);
+        }
+        drop(vec);
+        drop(b);
+    }
+    SYNC_WORKERS_DONE.fetch_add(1, Ordering::AcqRel);
+}
+
+fn sched_stack_guard_and_sync(suite: &mut Suite) {
+    suite.begin("sched-stack-guard-and-sync");
+
+    // 1. Actual thread-stack guard page protection (`#PF` on guard write, OK on bottom).
+    let mut guard_ok = false;
+    if let Ok(st) = mm::alloc_kernel_stack() {
+        let (pf_guard, pf_valid) = {
+            let _irq = IrqGuard::enter();
+            let g = test_probes::run_pf_write_probe(st.guard_addr, 0xDEAD_BEEF);
+            let v = test_probes::run_pf_write_probe(st.bottom, 0x1234_5678);
+            (g, v)
+        };
+        let freed = mm::free_kernel_stack(st).is_ok();
+        guard_ok = pf_guard.fired_count == 1
+            && pf_guard.vector == VEC_PF as u64
+            && pf_guard.cr2 == st.guard_addr
+            && pf_guard.error_code == PF_ERR_WRITE
+            && pf_valid.fired_count == 0
+            && freed;
+    }
+
+    // 2. Nested IrqGuard preserves outer IF state (both IF=1 and IF=0 outer cases).
+    let mut nested_if_ok = arch::interrupts_enabled();
+    {
+        let outer = IrqGuard::enter();
+        nested_if_ok &= outer.was_enabled() && !arch::interrupts_enabled();
+        {
+            let inner = IrqGuard::enter();
+            nested_if_ok &= !inner.was_enabled() && !arch::interrupts_enabled();
+        }
+        // Inner drop MUST NOT re-enable interrupts while outer is held!
+        nested_if_ok &= !arch::interrupts_enabled();
+    }
+    nested_if_ok &= arch::interrupts_enabled();
+
+    // 3. Concurrent IrqLock + heap allocations under active hardware preemption.
+    *SYNC_TEST_LOCK.lock() = 0;
+    SYNC_WORKERS_DONE.store(0, Ordering::Release);
+    SYNC_HEAP_OK.store(1, Ordering::Release);
+    let w1 = sched::spawn(sync_and_heap_worker, 0x1010);
+    let w2 = sched::spawn(sync_and_heap_worker, 0x2020);
+    while SYNC_WORKERS_DONE.load(Ordering::Acquire) < 2 {
+        sched::yield_now();
+    }
+    for _ in 0..32 {
+        let _ = sched::reap_exited_threads();
+        if sched::stats().live_threads == 2 {
+            break;
+        }
+        sched::yield_now();
+    }
+    let final_count = *SYNC_TEST_LOCK.lock();
+    let heap_clean = matches!(
+        mm::heap_verify_integrity(),
+        Ok(s) if s.live_allocations == 0 && s.used_bytes == 0 && s.block_count == 1
+    );
+    let fpu_trapped = arch::fpu_trap_enabled();
+
+    serial::print("# sched-sync guard=");
+    serial::print_u64(guard_ok as u64);
+    serial::kv(" nested_if", nested_if_ok as u64);
+    serial::kv(" lock_count", final_count);
+    serial::kv(" heap_clean", heap_clean as u64);
+    serial::kv(" cr0_ts", fpu_trapped as u64);
+    serial::print("\n");
+
+    let ok = guard_ok
+        && nested_if_ok
+        && w1.is_ok()
+        && w2.is_ok()
+        && final_count == 300
+        && SYNC_HEAP_OK.load(Ordering::Acquire) == 1
+        && heap_clean
+        && fpu_trapped
+        && sched::stats().live_threads == 2;
+    suite.check(
+        ok,
+        if ok {
+            "thread-guard-pf-irq-sync-heap-and-cr0ts-verified"
+        } else {
+            "guard-or-sync-check-failed"
+        },
+    );
+}
+
+static STRESS_COMPLETED: AtomicU64 = AtomicU64::new(0);
+static STRESS_CHECKSUM: AtomicU64 = AtomicU64::new(0);
+
+fn stress_worker(id: u64) {
+    // Mix CPU work, heap allocation, cooperative yield, and short sleep.
+    let mut acc = id.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut v = Vec::with_capacity(32);
+    for i in 0..32u64 {
+        acc = acc.wrapping_add(i.wrapping_mul(17));
+        v.push(acc);
+    }
+    match id % 3 {
+        0 => {
+            // Pure CPU arithmetic loop (preemptible).
+            for k in 0..5_000u64 {
+                acc = core::hint::black_box(acc.rotate_left(3) ^ k);
+            }
+        }
+        1 => {
+            sched::yield_now();
+            sched::yield_now();
+        }
+        _ => {
+            sched::sleep_ticks(1);
+        }
+    }
+    let sum: u64 = v.iter().copied().fold(0u64, u64::wrapping_add);
+    drop(v);
+    STRESS_CHECKSUM.fetch_xor(sum ^ acc, Ordering::Relaxed);
+    STRESS_COMPLETED.fetch_add(1, Ordering::AcqRel);
+}
+
+fn sched_stress_reclaim_accounting(suite: &mut Suite) {
+    suite.begin("sched-stress-reclaim-accounting");
+    const WAVES: u64 = 8;
+    const PER_WAVE: u64 = 6;
+    const TOTAL: u64 = WAVES * PER_WAVE;
+
+    // Warm 6 stack slots so KERNEL_VMAP_BASE page-table frames exist prior to baseline.
+    let mut warm_stacks = Vec::with_capacity(PER_WAVE as usize);
+    for _ in 0..PER_WAVE {
+        if let Ok(st) = mm::alloc_kernel_stack() {
+            warm_stacks.push(st);
+        }
+    }
+    for st in warm_stacks {
+        let _ = mm::free_kernel_stack(st);
+    }
+    let _ = sched::reap_exited_threads();
+
+    let frames_before = mm::phys_stats();
+    let tables_before = mm::tables_allocated();
+    let slots_before = mm::active_stack_slots();
+    let heap_before = mm::heap_verify_integrity();
+
+    STRESS_COMPLETED.store(0, Ordering::Release);
+    STRESS_CHECKSUM.store(0, Ordering::Release);
+
+    let mut spawn_ok = true;
+    let mut inv_ok = true;
+    let mut total_reaped = 0usize;
+
+    for wave in 0..WAVES {
+        let target = (wave + 1) * PER_WAVE;
+        for i in 0..PER_WAVE {
+            let id = wave * PER_WAVE + i;
+            if sched::spawn(stress_worker, id).is_err() {
+                spawn_ok = false;
+            }
+        }
+        while STRESS_COMPLETED.load(Ordering::Acquire) < target {
+            sched::yield_now();
+        }
+        for _ in 0..64 {
+            total_reaped += sched::reap_exited_threads();
+            if sched::stats().live_threads == 2 {
+                break;
+            }
+            sched::yield_now();
+        }
+        inv_ok &= sched::check_invariants().is_ok();
+    }
+
+    let frames_after = mm::phys_stats();
+    let tables_after = mm::tables_allocated();
+    let slots_after = mm::active_stack_slots();
+    let heap_after = mm::heap_verify_integrity();
+
+    let pt_delta = tables_after.saturating_sub(tables_before);
+    let frames_match = frames_after.allocated_frames == frames_before.allocated_frames + pt_delta
+        && frames_after.free_frames + pt_delta == frames_before.free_frames;
+    let slots_match = slots_after == slots_before && slots_after == 1;
+    let heap_match = matches!(
+        (heap_before, heap_after),
+        (Ok(b), Ok(a))
+            if b.live_allocations == 0
+                && a.live_allocations == 0
+                && a.used_bytes == 0
+                && a.block_count == 1
+    );
+
+    serial::print("# sched-stress completed=");
+    serial::print_u64(STRESS_COMPLETED.load(Ordering::Acquire));
+    serial::kv(" reaped", total_reaped as u64);
+    serial::kv(" slots_after", slots_after as u64);
+    serial::kv(" pt_delta", pt_delta);
+    serial::kv(" free_before", frames_before.free_frames);
+    serial::kv(" free_after", frames_after.free_frames);
+    serial::print("\n");
+
+    let ok = spawn_ok
+        && inv_ok
+        && STRESS_COMPLETED.load(Ordering::Acquire) == TOTAL
+        && sched::stats().live_threads == 2
+        && frames_match
+        && slots_match
+        && heap_match;
+    suite.check(
+        ok,
+        if ok {
+            "stress-48-threads-reclaim-and-accounting-verified"
+        } else {
+            "stress-or-accounting-check-failed"
         },
     );
 }

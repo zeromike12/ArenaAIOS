@@ -275,6 +275,85 @@ arena_test_pf_exec_asm:
 arena_test_pf_exec_resume_rip:
     ret
     .size arena_test_pf_exec_asm, . - arena_test_pf_exec_asm
+
+    .balign 16
+    .global arena_test_preempt_gpr_asm
+    .hidden arena_test_preempt_gpr_asm
+    .type arena_test_preempt_gpr_asm, @function
+arena_test_preempt_gpr_asm:
+    # rdi = *const PreemptGprControl
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+
+    mov r15, rdi
+    mov rax, qword ptr [r15 + 32]
+    mov rbx, qword ptr [r15 + 40]
+    mov rcx, qword ptr [r15 + 48]
+    mov rdx, qword ptr [r15 + 56]
+    mov rsi, qword ptr [r15 + 64]
+    mov rdi, qword ptr [r15 + 72]
+    mov rbp, qword ptr [r15 + 80]
+    mov r8,  qword ptr [r15 + 88]
+    mov r9,  qword ptr [r15 + 96]
+    mov r10, qword ptr [r15 + 104]
+    mov r11, qword ptr [r15 + 112]
+    mov r12, qword ptr [r15 + 120]
+    mov r13, qword ptr [r15 + 128]
+    mov r14, qword ptr [r15 + 136]
+
+1:
+    cmp rax, qword ptr [r15 + 32]
+    jne 2f
+    cmp rbx, qword ptr [r15 + 40]
+    jne 2f
+    cmp rcx, qword ptr [r15 + 48]
+    jne 2f
+    cmp rdx, qword ptr [r15 + 56]
+    jne 2f
+    cmp rsi, qword ptr [r15 + 64]
+    jne 2f
+    cmp rdi, qword ptr [r15 + 72]
+    jne 2f
+    cmp rbp, qword ptr [r15 + 80]
+    jne 2f
+    cmp r8,  qword ptr [r15 + 88]
+    jne 2f
+    cmp r9,  qword ptr [r15 + 96]
+    jne 2f
+    cmp r10, qword ptr [r15 + 104]
+    jne 2f
+    cmp r11, qword ptr [r15 + 112]
+    jne 2f
+    cmp r12, qword ptr [r15 + 120]
+    jne 2f
+    cmp r13, qword ptr [r15 + 128]
+    jne 2f
+    cmp r14, qword ptr [r15 + 136]
+    jne 2f
+    cmp r15, qword ptr [r15 + 16]
+    jne 2f
+
+    add qword ptr [r15 + 0], 1
+    cmp qword ptr [r15 + 8], 0
+    je 1b
+    jmp 3f
+
+2:
+    mov qword ptr [r15 + 24], 1
+
+3:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+    .size arena_test_preempt_gpr_asm, . - arena_test_preempt_gpr_asm
     "#
 );
 
@@ -283,6 +362,7 @@ extern "C" {
     fn arena_test_pf_read_asm(addr: u64) -> u64;
     fn arena_test_pf_write_asm(addr: u64, val: u64);
     fn arena_test_pf_exec_asm(target: u64);
+    fn arena_test_preempt_gpr_asm(ctrl: *const PreemptGprControl);
 }
 
 /// Execute a genuine `int3` breakpoint trap, verifying vector, exact RIP,
@@ -579,5 +659,62 @@ pub fn trigger_fatal_guard_page(guard_addr: u64) -> ! {
             in("rdi") guard_addr,
             options(noreturn)
         );
+    }
+}
+
+/// Control block for [`run_preempt_gpr_loop`] (offsets pinned to match
+/// `arena_test_preempt_gpr_asm`).
+#[repr(C)]
+pub struct PreemptGprControl {
+    /// Progress counter incremented by the CPU-bound loop without yielding (`+0`).
+    pub iterations: core::sync::atomic::AtomicU64,
+    /// Stop flag set to `1` by the test coordinator (`+8`).
+    pub stop: core::sync::atomic::AtomicU64,
+    /// Expected address of this struct (`self_ptr`, verified against `r15`, `+16`).
+    pub self_ptr: core::sync::atomic::AtomicU64,
+    /// Set to `1` if any of the 15 GPRs ever diverged across preemption (`+24`).
+    pub corrupted: core::sync::atomic::AtomicU64,
+    /// Expected 64-bit sentinel values for `rax..r14` (`+32..+144`).
+    pub expected: [u64; 14],
+}
+
+const _: () = assert!(core::mem::offset_of!(PreemptGprControl, iterations) == 0);
+const _: () = assert!(core::mem::offset_of!(PreemptGprControl, stop) == 8);
+const _: () = assert!(core::mem::offset_of!(PreemptGprControl, self_ptr) == 16);
+const _: () = assert!(core::mem::offset_of!(PreemptGprControl, corrupted) == 24);
+const _: () = assert!(core::mem::offset_of!(PreemptGprControl, expected) == 32);
+
+impl PreemptGprControl {
+    /// Construct a control block seeded with 14 distinct per-thread 64-bit
+    /// register sentinels.
+    pub const fn new(seed: u64) -> Self {
+        let mut expected = [0u64; 14];
+        let mut i = 0;
+        while i < 14 {
+            let k = (i as u64) + 1;
+            expected[i] = seed ^ k.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            i += 1;
+        }
+        Self {
+            iterations: core::sync::atomic::AtomicU64::new(0),
+            stop: core::sync::atomic::AtomicU64::new(0),
+            self_ptr: core::sync::atomic::AtomicU64::new(0),
+            corrupted: core::sync::atomic::AtomicU64::new(0),
+            expected,
+        }
+    }
+}
+
+/// Run a CPU-bound assembly loop that NEVER voluntarily yields, sleeps, or
+/// halts while continuously verifying all 15 integer GPRs across asynchronous
+/// hardware timer preemption.
+#[no_mangle]
+pub fn run_preempt_gpr_loop(ctrl: &PreemptGprControl) {
+    let ptr = ctrl as *const PreemptGprControl;
+    ctrl.self_ptr.store(ptr as u64, Ordering::Release);
+    // SAFETY: `ptr` points to a live, pinned `PreemptGprControl` matching the
+    // compile-time asserted offsets used by `arena_test_preempt_gpr_asm`.
+    unsafe {
+        arena_test_preempt_gpr_asm(ptr);
     }
 }
