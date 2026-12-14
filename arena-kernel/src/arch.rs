@@ -56,21 +56,6 @@ pub fn interrupts_enabled() -> bool {
     flags & (1 << 9) != 0
 }
 
-/// Read `rflags` wholesale.
-pub fn read_rflags() -> u64 {
-    let flags: u64;
-    // SAFETY: as above.
-    unsafe {
-        core::arch::asm!(
-            "pushfq",
-            "pop {}",
-            out(reg) flags,
-            options(nomem, preserves_flags)
-        );
-    }
-    flags
-}
-
 /// Read `rsp`.
 pub fn read_rsp() -> u64 {
     let v: u64;
@@ -124,6 +109,7 @@ pub fn halt() {
 ///
 /// Terminates for the platform-specific reason given by the caller (`halt`
 /// loops are used when no test-exit device is present). Never returns.
+#[cfg(not(feature = "test-exit"))]
 pub unsafe fn halt_forever() -> ! {
     loop {
         halt();

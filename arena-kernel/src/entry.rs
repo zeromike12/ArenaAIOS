@@ -29,8 +29,3 @@ _start:
     .size _start, . - _start
     "#
 );
-
-extern "C" {
-    /// Provided by `main.rs`.
-    fn kernel_main(handoff: u64) -> !;
-}

@@ -43,5 +43,8 @@ fn main() {
                 .to_string()
         });
 
+    if std::path::Path::new(&path).exists() {
+        println!("cargo:rerun-if-changed={path}");
+    }
     println!("cargo:rustc-env=ARENA_KERNEL_ELF={path}");
 }

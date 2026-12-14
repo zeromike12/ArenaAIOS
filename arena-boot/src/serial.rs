@@ -17,7 +17,7 @@ pub fn init() {
         // Line control: DLAB on to program the divisor.
         arch::outb(COM1 + 1, 0x00); // disable UART interrupts
         arch::outb(COM1 + 3, 0x80); // DLAB on
-        arch::outb(COM1 + 0, 0x01); // divisor 1 = 115200 baud
+        arch::outb(COM1, 0x01); // divisor 1 (offset 0) = 115200 baud
         arch::outb(COM1 + 1, 0x00);
         arch::outb(COM1 + 3, 0x03); // 8N1
         arch::outb(COM1 + 2, 0xC7); // enable + clear FIFOs

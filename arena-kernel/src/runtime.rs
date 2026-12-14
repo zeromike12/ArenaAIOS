@@ -118,14 +118,6 @@ fn fatal_action() -> ! {
     }
 }
 
-/// Fatal path for runtime inconsistencies (never for handoff rejection).
-pub fn panic_path(reason: &str) -> ! {
-    serial::print(marker::KERNEL_PANIC);
-    serial::print(" source=runtime reason=");
-    serial::print(reason);
-    fatal_action()
-}
-
 /// Test-only termination through QEMU `isa-debug-exit`.
 ///
 /// # Safety

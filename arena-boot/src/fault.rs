@@ -19,15 +19,6 @@
 //! path (it is compiled only when `ARENA_FAULT` is set; `xtask` asserts the
 //! production loader's behaviour by building and booting it).
 
-/// Supported corruptions, in build order.
-pub const FAULTS: [&str; 5] = [
-    "bad-magic",
-    "bad-version",
-    "bad-size",
-    "bad-flags",
-    "behavior",
-];
-
 /// Build-time fault selection (`ARENA_FAULT`), or `None` for every other
 /// image kind. `xtask` sets this only for `fault*` loads.
 pub const FAULT: Option<&str> = option_env!("ARENA_FAULT");

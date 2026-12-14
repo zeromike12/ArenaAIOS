@@ -28,7 +28,3 @@ panic = "abort"
 
 [profile.release]
 panic = "abort"
-
-# Host test harnesses need unwinding (panic=abort is rejected by libtest).
-[profile.test]
-panic = "unwind"

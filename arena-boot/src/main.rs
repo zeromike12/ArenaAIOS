@@ -72,7 +72,7 @@ pub(crate) fn embedded_kernel() -> &'static [u8] {
 ///
 /// Called by firmware with a valid image handle and system table pointer.
 #[no_mangle]
-pub extern "efiapi" fn efi_main(
+pub unsafe extern "efiapi" fn efi_main(
     image_handle: *mut core::ffi::c_void,
     system_table: *mut core::ffi::c_void,
 ) -> usize {
@@ -107,13 +107,9 @@ pub extern "efiapi" fn efi_main(
     }
 
     // SAFETY: signature validated above; calls follow the UEFI protocol.
-    match unsafe { loader::run(image_handle, st, blob, image_kind()) } {
-        loader::Outcome::KernelStarted => {
-            // Unreachable in a correct boot: the kernel never returns.
-            failure("kernel-returned")
-        }
-        loader::Outcome::Failed(reason) => failure(reason),
-    }
+    let loader::Outcome::Failed(reason) =
+        unsafe { loader::run(image_handle, st, blob, image_kind()) };
+    failure(reason)
 }
 
 #[panic_handler]

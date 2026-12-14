@@ -3,28 +3,6 @@
 //! All inline assembly lives here so the unsafe invariants are reviewed in one
 //! small file. Every function documents its safety contract.
 
-/// Port I/O read of one byte.
-///
-/// # Safety
-///
-/// `port` must be an I/O port the caller is entitled to access (serial,
-/// ACPI PM, PCI config, test exit). `options(nomem, nostack)` means no memory
-/// is touched by the instruction itself.
-#[inline]
-pub unsafe fn inb(port: u16) -> u8 {
-    let value: u8;
-    // SAFETY: contract delegated to the caller.
-    unsafe {
-        core::arch::asm!(
-            "in al, dx",
-            in("dx") port,
-            out("al") value,
-            options(nomem, nostack, preserves_flags)
-        );
-    }
-    value
-}
-
 /// Port I/O write of one byte.
 ///
 /// # Safety

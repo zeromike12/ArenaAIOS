@@ -26,7 +26,7 @@ pub fn init() {
     unsafe {
         arch::outb(COM1 + 1, 0x00);
         arch::outb(COM1 + 3, 0x80);
-        arch::outb(COM1 + 0, 0x01);
+        arch::outb(COM1, 0x01); // divisor latch low (offset 0) = 1 (115200 baud)
         arch::outb(COM1 + 1, 0x00);
         arch::outb(COM1 + 3, 0x03);
         arch::outb(COM1 + 2, 0xC7);
