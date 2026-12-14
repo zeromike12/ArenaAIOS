@@ -1,43 +1,41 @@
-# Project state — P02 Physical and Virtual Memory
+# Project state — P03 Clock, Execution, and Scheduler
 
 Date: 2026-12-14
-Status: READY_FOR_REVIEW (P02 Physical and Virtual Memory — C reviews independently, M accepts; P03 not started)
-Accepted phase: P01 CPU Tables, Exceptions, and Interrupts (authoritative mainline `main` @ `63f9b9bc368f84d995a2cd36aba33905a4fb88bf`, CI run [49207906219](https://github.com/zeromike12/ArenaAIOS/actions/runs/49207906219))
-Accepted source SHA: `63f9b9bc368f84d995a2cd36aba33905a4fb88bf`
-Current candidate branch: `arena/p02-physical-virtual-memory`
-Proposed next phase: P03 — Clock, execution, and scheduler (only after C review and M acceptance; see `docs/P03-HANDOFF.md`)
+Status: READY_FOR_REVIEW (P03 Clock, Execution, and Scheduler — C reviews independently, M accepts; P04 not started)
+Accepted phase: P02 Physical and Virtual Memory (authoritative mainline `main` @ `318ea7b8508cd006a7be78d36a6f9ab6b01f0d20`, PR [#7](https://github.com/zeromike12/ArenaAIOS/pull/7) merged, CI run [49312835591](https://github.com/zeromike12/ArenaAIOS/actions/runs/49312835591))
+Accepted source SHA: `318ea7b8508cd006a7be78d36a6f9ab6b01f0d20`
+Current candidate branch: `arena/p03-clock-execution-scheduler`
+Proposed next phase: P04 — User mode, per-process address spaces, and syscalls (only after C review and M acceptance; see `docs/P04-HANDOFF.md`)
 
-## Summary of P02 implementation
+## Summary of P03 implementation
 
-1. **Physical memory ownership and deterministic frame allocator (`arena-kernel/src/phys.rs`, `mm.rs`, ADR-0008):**
-   - Pure `#![forbid(unsafe_code)]`, host-tested UEFI memory-map validator and region-indexed physical frame allocator (`reserved_bits` + `allocated_bits` + 1-byte per-frame `FrameMapState` = `320 KiB` per `1 GiB` of managed conventional RAM; zero large static `.bss` metadata; physical holes consume zero metadata storage).
-   - Validates descriptor alignment, nonzero pages, arithmetic overflow, CPU `MAXPHYSADDR` width (`CPUID 0x8000_0008`), and pairwise non-overlap; uses only `EfiConventionalMemory` (`type_id == 7`) and never automatically reclaims `EfiBootServices*`, `EfiLoader*`, ACPI, MMIO, or firmware memory.
-   - Explicitly subtracts/locks page 0, kernel image window and segments, initial kernel stack (including its guard page), `BootInfo`, loader arena, static GDT/TSS/IDT/IST1 stack, ACPI RSDP, GOP framebuffer, allocator metadata frames, newly allocated kernel page-table frames, and **every active inherited firmware page-table frame** walked from inherited `CR3` before switching.
-   - Zeroes every physical frame before assignment or reassignment (`AGENTS.md` #8) and detects exhaustion (`OutOfMemory`), unaligned frees, out-of-bounds frees, double frees (`DoubleFree`), reserved-frame frees (`ReservedFrame`), and premature frees of frames still referenced by live dynamic mappings (`FrameStillMapped`).
+1. **Memory integration prerequisite & guarded stack lifecycle (`arena-kernel/src/phys.rs`, `paging.rs`, `stack.rs`, `mm.rs`, ADR-0009):**
+   - Added `FrameMapState::Infrastructure` (`0xFE`, `MAX_PROTECTED_ALIASES = 253`) tagging all active kernel page-table frames (`new_cr3` PML4 and every dynamically allocated child table) so they cannot be mapped as ordinary memory (`MapError::InfrastructureFrame`) or freed (`FrameError::FrameStillMapped`) while retaining `FrameState::Allocated`.
+   - Split privileged pre-`CR3` `map_bootstrap_page`/`map_bootstrap_range` from ordinary runtime dynamic `map_page`/`map_range`, which fail-closed rejects direct HHDM addresses (`HhdmPolicyViolation`), `Free` frames (`FrameNotAllocated`), `Reserved`/metadata/firmware/unmanaged frames (`UnownedFrame`), and active page-table frames (`InfrastructureFrame`).
+   - Added `#![forbid(unsafe_code)]` 64-slot guarded stack allocator (`arena-kernel/src/stack.rs`) in `THREAD_STACK_VMAP_BASE` (`0xFFFF_A000_0100_0000`, 32 KiB stride: 4 KiB unmapped lower guard page + 16 KiB `RW+NX` stack + 12 KiB cushion) with atomic rollback on partial frame/mapping failure, unmap-before-free ordering, and active-`RSP` self-free protection in `mm::free_kernel_stack`.
 
-2. **Kernel-owned x86-64 4-level page tables, W^X alias policy, and safe `CR3` switch (`arena-kernel/src/paging.rs`, `arch.rs`, `mm.rs`, ADR-0008):**
-   - Pure `#![forbid(unsafe_code)]`, host-tested 4-level page-table encoder/walker (`PageTableRoot`, `PageTableMemory`) enforcing canonical 48-bit virtual addresses, 4 KiB alignment, `MAXPHYSADDR` bounds, non-zero page 0, supervisor-only (`U/S = 0`), strict W^X (`!(writable && executable)`), and duplicate-mapping rejection.
-   - Inspects CPU paging capabilities (`CR0.PG`, `CR4.PAE`, `EFER.LMA`, fail closed on `CR4.LA57` or missing `NX`), enables and read-back-verifies `EFER.NXE` and `CR0.WP`.
-   - Filtered higher-half direct map (`HHDM_BASE = 0xFFFF_8000_0000_0000`) maps only frame-allocator-managed RAM, metadata, and kernel page tables — excluding kernel `.text`, `.rodata`, `.data`/`.bss`, stack/guard, `BootInfo`, loader arena, ACPI, framebuffer, MMIO, physical holes, and inherited PT frames. Per-frame `FrameMapState` enforces at most one non-HHDM writable mapping (`ExclusiveRw`) or up to 254 simultaneous protected (`RO`/`RX`) mappings (`Protected(1..=254)`), demoting HHDM to `RO + NX` with `invlpg` and restoring `RW + NX` only when the final protected mapping is removed; direct HHDM bypasses fail with `HhdmPolicyViolation`, and failed `map_page` operations never mutate existing mappings.
-   - Conservative strong-uncacheable (`PCD | PWT`) attributes for GOP framebuffer MMIO.
-   - Validates all active code, trap stubs, stack, unmapped guard pages, GDT/TSS/IDT/IST1, `BootInfo`, loader metadata, HHDM metadata/PML4, ACPI, and framebuffer mappings before switching `CR3` with `IF = 0`; preserves inherited firmware page tables without freeing them.
+2. **Monotonic clock over 8254 PIT (`arena-kernel/src/clock.rs`, `timer.rs`, ADR-0009):**
+   - Pure `#![forbid(unsafe_code)]` monotonic clock conversion using exact 8254 PIT parameters (`1_193_182 Hz`, divisor `11_932`, ~10.00015 ms/tick) in overflow-safe `u128` arithmetic (`ticks_to_ns`, `ns_to_ticks_ceil`, `ms_to_ticks_ceil`, `MonotonicInstant`).
+   - Deterministic sleep deadlines (`sleep_deadline_ticks`, `sleep_deadline_ns`) add a `+1` quantization guard tick so threads never wake prematurely before the requested duration, alongside saturating monotonic (`deadline_reached`) and wrap-safe (`wrapping_deadline_reached`) comparisons. Explicitly documents coarse ~10 ms resolution and TCG jitter limits without claiming wall-clock or nanosecond precision.
 
-3. **Guard pages and hardware fault containment (`arena-kernel/src/mm.rs`, `test_probes.rs`, `runtime.rs`, `guest.rs`):**
-   - Unmapped 4 KiB guard page at `[stack_bottom, stack_bottom + 4096)` (owned bottom page of the 96 KiB kernel stack, guaranteed disjoint from adjacent allocations) plus unmapped lower (`0xFFFF_9000_0000_0000`) and upper (`KERNEL_HEAP_BASE + heap_size`) heap guard pages.
-   - Proves real CPU-generated `#PF` (vector 14, `CR2`, hardware error-code bits, faulting `RIP`) for unmapped memory after `unmap + invlpg`, stack/heap guard pages, `CR0.WP` supervisor write-protection on `.rodata` + dynamic `RO` + demoted HHDM alias (`error = 0x3`), and `EFER.NXE` instruction fetch (`error = 0x11`) + live `RX` execution.
-   - Adds dedicated `guardfault` (`x2`) negative containment boot proving fail-closed `#PF` containment (`vector=14, name=page-fault, error=0x2, cr2=<stack_guard>`, status `63`) with no recovery hook, while preserving `x0` (`#UD`) and `x1` (`#DF` IST1) on kernel-owned `CR3`.
+3. **Kernel threads & audited x86-64 context switching (`arena-kernel/src/sched_core.rs`, `context.rs`, `sched.rs`, `traps.rs`, `arch.rs`, ADR-0009):**
+   - Generation-checked 64-bit `ThreadId`, bounded `MAX_THREADS = 64` TCB table, explicit lifecycle (`Unused`, `Ready`, `Running`, `Blocked`, `Sleeping`, `Exited`, `Reclaiming`), explicit bootstrap thread (slot 0), and unkillable/unblockable dedicated idle thread (slot 1).
+   - Audited x86-64 `global_asm!` context switching (`arena_switch_context` + `arena_thread_trampoline`) distinguishing SysV cooperative switches (`64`-byte `#[repr(C)]` `SwitchFrame`) from asynchronous hardware-timer preemption (reusing P01's 22-qword `TrapFrame` saving all 15 GPRs + `RIP`/`CS`/`RFLAGS`/`RSP`/`SS` and returning via `iretq`).
+   - Enforces exact SysV stack alignment (`RSP % 16 == 8`), `DF = 0` (`cld`), per-context `IF` preservation, zero live Rust borrows or locks across switches (`SAVED_RSPS` table independent of `IrqLock<SchedulerCore>`), deferred stack reclamation from a different safe stack, and three-layer FPU/SIMD + red-zone prohibition (`x86_64-unknown-none` soft-float + `xtask::build` ELF disassembly audit + hardware `CR0.TS = 1` `#NM` trap until P05).
 
-4. **Bounded higher-half kernel heap (`arena-kernel/src/heap.rs`, `mm.rs`, `tests/heap_aliasing.rs`):**
-   - Pure `#![forbid(unsafe_code)]`, host-tested boundary-tag allocator operating over a range-scoped `HeapMemory` trait (never constructing a whole-heap `&mut [u8]` slice aliasing live allocations) with 32-byte magic-checked headers, arbitrary power-of-two alignments, immediate forward + backward coalescing, payload zeroing on alloc/free, exhaustion (`OutOfMemory`), double-free/corruption/layout-mismatch detection, and full integrity walking.
-   - Mapped over owned physical frames at `KERNEL_HEAP_BASE = 0xFFFF_9000_0000_1000` (default 2 MiB, capped to available RAM) after `CR3` activation, accessed via audited raw-pointer `RawHeapMemory` and wired to Rust `alloc` via `#[global_allocator]` with single-CPU non-reentrant critical-section guard (interrupt-context allocation forbidden in P02).
+4. **Deterministic single-CPU preemptive scheduler & IRQ-safe synchronization (`arena-kernel/src/sched_core.rs`, `sched.rs`, `sync_model.rs`, `sync.rs`, ADR-0009):**
+   - Bounded FIFO round-robin scheduler (`DEFAULT_TIME_SLICE_TICKS = 2` ≈ 20 ms) supporting timer-driven preemption, cooperative `yield_now`, deadline sleep (`sleep_ticks`, `sleep_ns`, `sleep_ms`), race-free blocking and explicit wakeup (`block_on`, `WaitEvent`, `wake_one`, `wake_all`, `wake_thread`) preventing lost wakeups, idle fallback (`sti; hlt`), thread exit, and deferred reaping.
+   - 8259A PIC EOI is sent once **before** any preemptive switch; timer IRQ never allocates heap memory or enters `MM`.
+   - `IrqGuard` preserves nested `RFLAGS.IF` per stack frame across arbitrary nesting and cooperative switches; `IrqLock<T>` enforces non-reentrancy, `forbid_in_irq` (on `MM`), and `NON_SLEEPABLE_LOCK_DEPTH` (failing closed if a switch is attempted while any lock is held).
 
-5. **Verification and preservation of P00/P01:**
-   - All 13 P00 assertions (with `handoff-image-identity` before mutable `.bss` changes) + all 5 P01 live CPU/exception/timer assertions (run post-`CR3` switch) + 7 new P02 assertions = 25/25 guest assertions in `qualify`.
-   - Full 13-case phase matrix including `q` (256 MiB), `q512` (512 MiB multi-RAM qualification), `n` (normal product boot verifying live kernel `cr3`, `heap_bytes`, `if=1`, and advancing timer heartbeats), `h`, `p`, `x0`, `x1`, `x2`, and `f0`..`f4`, plus expanded `xtask::purity` verification of `arenaos.img`.
+5. **Production execution & full verification (`arena-kernel/src/runtime.rs`, `guest.rs`, `test_probes.rs`, `arena-abi/src/marker.rs`, `xtask/src/*`, `.github/workflows/product.yml`):**
+   - Production `normal_boot` (`arenaos.img`) initializes the scheduler and dedicated idle thread, spawns permanent `kernel_heartbeat_thread` on its own guarded stack, sleeps via monotonic deadlines, emits `ARENAOS-KERNEL-IDLE` (`scheduler=rr-preemptive`, `mono_ns`, `threads`, `switches`) and periodic `ARENAOS-KERNEL-HEARTBEAT` lines (`ticks`, `mono_ns`, `tid`, `switches`, `if=1`), and preserves complete `xtask::purity` separation.
+   - Expanded workspace host tests to 146 tests (covering dynamic ownership, stack rollback, clock math/wraparound, sync model, scheduler fairness/exhaustion/reclaim, ELF disassembly audit, and P03 normal-boot classifier negatives).
+   - Expanded guest qualification suite from 25 to **34/34** guest assertions across both 256 MiB (`q`) and 512 MiB (`q512`), including true zero-yield CPU-bound hardware preemption with 15-GPR verification, thread-stack guard `#PF`, nested IRQ sync + concurrent heap allocations, and 48-thread stress/reclamation with exact 0-frame/0-PT/0-heap leak accounting, while preserving all 13 boot cases (`q`, `q512`, `n`, `h`, `p`, `x0`, `x1`, `x2`, `f0`..`f4`).
 
 ## Open decisions
 
 - License selection (pending M).
 - Reference physical hardware and KVM/hardware qualification cadence for later phases (current evidence is TCG-only).
-- Higher-half kernel image relocation ABI v2 timing (expected for P04 user-mode lower-half address spaces).
-- Access/merge policy for `main` (M retains merge authority; C retains independent review authority; PR opened from `arena/p02-physical-virtual-memory`, not self-merged).
+- Higher-half kernel image relocation (Boot ABI v2) design for P04 user-mode lower-half address spaces.
+- Access/merge policy for `main` (M retains merge authority; C retains independent review authority; PR opened from `arena/p03-clock-execution-scheduler`, not self-merged).
