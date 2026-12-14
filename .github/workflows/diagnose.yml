@@ -45,7 +45,17 @@ jobs:
           cargo fmt --all > out.fmt.log 2>&1
           echo "fmt rc=$?"
           git diff --no-color > out.fmt.diff
-          python3 tools/annotate-chunks.py fmt-diff out.fmt.diff
+          python3 tools/annotate-chunks.py fmt-diff out.fmt.diff 4000 1 9
+          exit 0
+
+      - name: Formatter patch (remainder)
+        run: |
+          set +e
+          # A step keeps only about ten annotations, so the rest of the patch
+          # is emitted from a second step. Same file, same chunking.
+          cargo fmt --all > out.fmt.log 2>&1
+          git diff --no-color > out.fmt.diff
+          python3 tools/annotate-chunks.py fmt-diff out.fmt.diff 4000 10 40
           git checkout -- . 2>/dev/null
           exit 0
 
