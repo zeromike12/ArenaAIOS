@@ -33,7 +33,7 @@
 
 use crate::arch;
 use crate::cpu_tables;
-use crate::heap::{BoundedHeap, HeapError, HeapStats};
+use crate::heap::{BoundedHeap, HeapError, HeapMemory, HeapStats};
 #[cfg(feature = "test-exit")]
 use crate::paging::Translation;
 use crate::paging::{
@@ -44,7 +44,7 @@ use crate::paging::{
 };
 #[cfg(feature = "test-exit")]
 use crate::phys::FrameStats;
-use crate::phys::{FrameError, FrameState, FrameTracker, PhysRange};
+use crate::phys::{FrameError, FrameMapState, FrameState, FrameTracker, PhysRange};
 use crate::runtime;
 use crate::serial;
 use crate::traps;
@@ -94,6 +94,73 @@ pub struct MemorySummary {
     pub heap_guard_high: u64,
 }
 
+/// Range-scoped raw-pointer [`HeapMemory`] over the mapped higher-half kernel
+/// heap.
+///
+/// Never constructs a Rust slice (`&[u8]` or `&mut [u8]`) spanning the complete
+/// heap, preventing Stacked/Tree Borrows aliasing violations with live
+/// allocations returned to callers of [`ArenaGlobalAllocator`] or
+/// [`heap_try_alloc`].
+struct RawHeapMemory {
+    base: *mut u8,
+    len: usize,
+}
+
+impl HeapMemory for RawHeapMemory {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn read_bytes(&self, off: usize, dst: &mut [u8]) -> Result<(), HeapError> {
+        let end = off
+            .checked_add(dst.len())
+            .ok_or(HeapError::CorruptMetadata)?;
+        if self.base.is_null() || end > self.len {
+            return Err(HeapError::CorruptMetadata);
+        }
+        // SAFETY: `self.base..+self.len` is mapped `RW + NX` over owned frames
+        // inside the exclusive `with_mm` critical section, `dst` is a disjoint
+        // stack buffer, and `BoundedHeap` reads only 32-byte block headers
+        // strictly disjoint from live caller payloads.
+        unsafe {
+            core::ptr::copy_nonoverlapping(self.base.add(off), dst.as_mut_ptr(), dst.len());
+        }
+        Ok(())
+    }
+
+    fn write_bytes(&mut self, off: usize, src: &[u8]) -> Result<(), HeapError> {
+        let end = off
+            .checked_add(src.len())
+            .ok_or(HeapError::CorruptMetadata)?;
+        if self.base.is_null() || end > self.len {
+            return Err(HeapError::CorruptMetadata);
+        }
+        // SAFETY: `self.base..+self.len` is mapped `RW + NX` over owned frames
+        // inside the exclusive `with_mm` critical section, `src` is a disjoint
+        // stack buffer, and `BoundedHeap` writes only 32-byte block headers
+        // strictly disjoint from live caller payloads.
+        unsafe {
+            core::ptr::copy_nonoverlapping(src.as_ptr(), self.base.add(off), src.len());
+        }
+        Ok(())
+    }
+
+    fn zero_range(&mut self, off: usize, len: usize) -> Result<(), HeapError> {
+        let end = off.checked_add(len).ok_or(HeapError::CorruptMetadata)?;
+        if self.base.is_null() || end > self.len {
+            return Err(HeapError::CorruptMetadata);
+        }
+        // SAFETY: `self.base..+self.len` is mapped `RW + NX` over owned frames
+        // inside the exclusive `with_mm` critical section, and `BoundedHeap`
+        // zeroes only unowned/newly-allocated/just-freed ranges, never live
+        // caller payloads.
+        unsafe {
+            core::ptr::write_bytes(self.base.add(off), 0, len);
+        }
+        Ok(())
+    }
+}
+
 struct MmState {
     initialized: bool,
     hhdm_active: bool,
@@ -105,7 +172,7 @@ struct MmState {
     meta_vaddr: u64,
     meta_words: usize,
     stack_guard_addr: u64,
-    heap_base: u64,
+    heap_ptr: *mut u8,
     heap_size: u64,
     tracker: Option<FrameTracker>,
     root: Option<PageTableRoot>,
@@ -124,7 +191,7 @@ impl MmState {
         meta_vaddr: 0,
         meta_words: 0,
         stack_guard_addr: 0,
-        heap_base: 0,
+        heap_ptr: core::ptr::null_mut(),
         heap_size: 0,
         tracker: None,
         root: None,
@@ -140,7 +207,7 @@ impl MmState {
         }
     }
 
-    /// Borrow the dynamically placed dual bitmap slice.
+    /// Borrow the dynamically placed dual bitmap + mapping-state metadata slice.
     ///
     /// # Safety
     ///
@@ -151,27 +218,26 @@ impl MmState {
         unsafe { core::slice::from_raw_parts_mut(self.meta_vaddr as *mut u64, self.meta_words) }
     }
 
-    /// Borrow the dynamically placed dual bitmap slice read-only.
+    /// Borrow the dynamically placed metadata slice read-only.
     ///
     /// # Safety
     ///
     /// Caller holds exclusive access via `MM_LOCKED`.
-    #[cfg(feature = "test-exit")]
     unsafe fn bitmap(&self) -> &'static [u64] {
         // SAFETY: delegated to exclusive critical-section invariant.
         unsafe { core::slice::from_raw_parts(self.meta_vaddr as *const u64, self.meta_words) }
     }
 
-    /// Borrow the mapped kernel heap backing slice.
+    /// Construct a range-scoped raw-pointer handle to the mapped kernel heap.
     ///
     /// # Safety
     ///
-    /// Caller holds exclusive access via `MM_LOCKED`, and `heap_base..+heap_size`
-    /// is mapped `RW + NX` over owned frames.
-    unsafe fn heap_slice_mut(&self) -> &'static mut [u8] {
-        // SAFETY: delegated to exclusive critical-section invariant.
-        unsafe {
-            core::slice::from_raw_parts_mut(self.heap_base as *mut u8, self.heap_size as usize)
+    /// Caller holds exclusive access via `MM_LOCKED`, and
+    /// `heap_ptr..heap_ptr + heap_size` is mapped `RW + NX` over owned frames.
+    unsafe fn heap_mem(&self) -> RawHeapMemory {
+        RawHeapMemory {
+            base: self.heap_ptr,
+            len: self.heap_size as usize,
         }
     }
 
@@ -258,14 +324,26 @@ impl PageTableMemory for KernelTableMem<'_> {
         }
         Ok(phys)
     }
+
+    fn frame_map_state(&self, paddr: u64) -> Option<FrameMapState> {
+        self.tracker.frame_map_state(self.bitmap, paddr)
+    }
+
+    fn set_frame_map_state(&mut self, paddr: u64, state: FrameMapState) {
+        if let Err(e) = self.tracker.set_frame_map_state(self.bitmap, paddr, state) {
+            runtime::fault_fail(e.as_str());
+        }
+    }
 }
 
 /// Read-only [`PageTableMemory`] view for translations and pre-CR3 validation.
-struct ReadOnlyTableMem {
+struct ReadOnlyTableMem<'a> {
+    tracker: &'a FrameTracker,
+    bitmap: &'a [u64],
     phys_offset: u64,
 }
 
-impl PageTableMemory for ReadOnlyTableMem {
+impl PageTableMemory for ReadOnlyTableMem<'_> {
     fn read_entry(&self, table_phys: u64, index: usize) -> u64 {
         debug_assert!(index < PT_ENTRIES);
         let ptr = (self.phys_offset + table_phys) as *const u64;
@@ -280,6 +358,14 @@ impl PageTableMemory for ReadOnlyTableMem {
 
     fn alloc_zeroed_table(&mut self) -> Result<u64, MapError> {
         Err(MapError::OutOfMemory)
+    }
+
+    fn frame_map_state(&self, paddr: u64) -> Option<FrameMapState> {
+        self.tracker.frame_map_state(self.bitmap, paddr)
+    }
+
+    fn set_frame_map_state(&mut self, _paddr: u64, _state: FrameMapState) {
+        unreachable!("ReadOnlyTableMem cannot mutate map state");
     }
 }
 
@@ -743,7 +829,11 @@ pub fn init_memory(info: &BootInfo) -> MemorySummary {
     if tracker.frame_state(bitmap, new_cr3) != FrameState::Allocated {
         runtime::fault_fail("new-cr3-not-owned");
     }
-    let ro_mem = ReadOnlyTableMem { phys_offset: 0 };
+    let ro_mem = ReadOnlyTableMem {
+        tracker: &tracker,
+        bitmap,
+        phys_offset: 0,
+    };
     validate_pre_cr3_mappings(
         &root,
         &ro_mem,
@@ -842,7 +932,7 @@ fn map_ro_idempotent(root: &mut PageTableRoot, mem: &mut KernelTableMem<'_>, sta
 #[allow(clippy::too_many_arguments)]
 fn validate_pre_cr3_mappings(
     root: &PageTableRoot,
-    mem: &ReadOnlyTableMem,
+    mem: &ReadOnlyTableMem<'_>,
     info: &BootInfo,
     handoff_phys: u64,
     stack_guard: u64,
@@ -979,24 +1069,31 @@ fn init_kernel_heap() -> (u64, u64) {
         }
 
         // Verify lower and upper heap guard pages remain unmapped.
-        let ro_mem = ReadOnlyTableMem {
-            phys_offset: HHDM_BASE,
-        };
-        let root = mm.root.as_ref().unwrap();
-        if root.translate(&ro_mem, KERNEL_HEAP_GUARD_LOW).is_some()
-            || root
-                .translate(&ro_mem, KERNEL_HEAP_BASE + heap_size)
-                .is_some()
         {
-            runtime::fault_fail("heap-guard-page-mapped");
+            // SAFETY: exclusive `with_mm` critical section.
+            let bitmap = unsafe { mm.bitmap() };
+            let tracker = mm.tracker.as_ref().unwrap();
+            let ro_mem = ReadOnlyTableMem {
+                tracker,
+                bitmap,
+                phys_offset: HHDM_BASE,
+            };
+            let root = mm.root.as_ref().unwrap();
+            if root.translate(&ro_mem, KERNEL_HEAP_GUARD_LOW).is_some()
+                || root
+                    .translate(&ro_mem, KERNEL_HEAP_BASE + heap_size)
+                    .is_some()
+            {
+                runtime::fault_fail("heap-guard-page-mapped");
+            }
         }
 
-        mm.heap_base = KERNEL_HEAP_BASE;
+        mm.heap_ptr = KERNEL_HEAP_BASE as *mut u8;
         mm.heap_size = heap_size;
         // SAFETY: `KERNEL_HEAP_BASE..+heap_size` was just mapped `RW + NX` over
         // exclusively owned frames and TLB entries were flushed.
-        let slice = unsafe { mm.heap_slice_mut() };
-        let heap = match BoundedHeap::init(KERNEL_HEAP_BASE as usize, slice) {
+        let mut heap_mem = unsafe { mm.heap_mem() };
+        let heap = match BoundedHeap::init(KERNEL_HEAP_BASE as usize, &mut heap_mem) {
             Ok(h) => h,
             Err(e) => runtime::fault_fail(e.as_str()),
         };
@@ -1100,10 +1197,11 @@ pub fn protect_page(vaddr: u64, new_perms: PagePerms) -> Result<TlbInvalidations
     })
 }
 
-/// Unmap a 4 KiB page in the active kernel address space, optionally restoring
-/// its HHDM alias back to `RW + NX`, and invalidate affected TLB entries.
+/// Unmap a non-HHDM 4 KiB page in the active kernel address space, restoring
+/// its HHDM alias back to `RW + NX` only when the final protected mapping is
+/// removed, and invalidate affected TLB entries.
 #[cfg(feature = "test-exit")]
-pub fn unmap_page(vaddr: u64, restore_hhdm_rw: bool) -> Result<u64, MapError> {
+pub fn unmap_page(vaddr: u64) -> Result<u64, MapError> {
     with_mm(|mm| {
         let phys_offset = mm.phys_to_access(0);
         let (phys, inv) = {
@@ -1116,7 +1214,7 @@ pub fn unmap_page(vaddr: u64, restore_hhdm_rw: bool) -> Result<u64, MapError> {
                 bitmap,
                 phys_offset,
             };
-            root.unmap_page(&mut table_mem, vaddr, restore_hhdm_rw)?
+            root.unmap_page(&mut table_mem, vaddr)?
         };
         flush_tlb(inv);
         Ok(phys)
@@ -1127,9 +1225,15 @@ pub fn unmap_page(vaddr: u64, restore_hhdm_rw: bool) -> Result<u64, MapError> {
 #[cfg(feature = "test-exit")]
 pub fn translate(vaddr: u64) -> Option<Translation> {
     with_mm(|mm| {
+        let phys_offset = mm.phys_to_access(0);
+        // SAFETY: exclusive `with_mm` critical section.
+        let bitmap = unsafe { mm.bitmap() };
+        let tracker = mm.tracker.as_ref()?;
         let root = mm.root.as_ref()?;
         let mem = ReadOnlyTableMem {
-            phys_offset: mm.phys_to_access(0),
+            tracker,
+            bitmap,
+            phys_offset,
         };
         root.translate(&mem, vaddr)
     })
@@ -1139,9 +1243,15 @@ pub fn translate(vaddr: u64) -> Option<Translation> {
 #[cfg(feature = "test-exit")]
 pub fn verify_no_writable_hhdm_alias(vaddr: u64) -> Result<bool, MapError> {
     with_mm(|mm| {
+        let phys_offset = mm.phys_to_access(0);
+        // SAFETY: exclusive `with_mm` critical section.
+        let bitmap = unsafe { mm.bitmap() };
+        let tracker = mm.tracker.as_ref().ok_or(MapError::NotMapped)?;
         let root = mm.root.as_ref().ok_or(MapError::NotMapped)?;
         let mem = ReadOnlyTableMem {
-            phys_offset: mm.phys_to_access(0),
+            tracker,
+            bitmap,
+            phys_offset,
         };
         root.verify_no_writable_hhdm_alias(&mem, vaddr)
     })
@@ -1151,9 +1261,10 @@ pub fn verify_no_writable_hhdm_alias(vaddr: u64) -> Result<bool, MapError> {
 pub fn heap_verify_integrity() -> Result<HeapStats, HeapError> {
     with_mm(|mm| {
         let heap = mm.heap.as_ref().ok_or(HeapError::InvalidRegion)?;
-        // SAFETY: exclusive `with_mm` critical section.
-        let slice = unsafe { mm.heap_slice_mut() };
-        heap.verify_integrity(slice)
+        // SAFETY: exclusive `with_mm` critical section; `RawHeapMemory` reads
+        // only 32-byte block headers and never constructs a whole-heap slice.
+        let heap_mem = unsafe { mm.heap_mem() };
+        heap.verify_integrity(&heap_mem)
     })
 }
 
@@ -1162,12 +1273,14 @@ pub fn heap_verify_integrity() -> Result<HeapStats, HeapError> {
 #[cfg(feature = "test-exit")]
 pub fn heap_try_alloc(size: usize, align: usize) -> Result<*mut u8, HeapError> {
     with_mm(|mm| {
-        let base = mm.heap_base as usize;
-        // SAFETY: exclusive `with_mm` critical section.
-        let slice = unsafe { mm.heap_slice_mut() };
+        let base_ptr = mm.heap_ptr;
+        // SAFETY: exclusive `with_mm` critical section; `RawHeapMemory` never
+        // aliases live caller payloads.
+        let mut heap_mem = unsafe { mm.heap_mem() };
         let heap = mm.heap.as_mut().ok_or(HeapError::InvalidRegion)?;
-        let off = heap.alloc(slice, size, align)?;
-        Ok((base + off) as *mut u8)
+        let off = heap.alloc(&mut heap_mem, size, align)?;
+        // SAFETY: `off` lies strictly inside the mapped heap `[0, heap_size)`.
+        Ok(unsafe { base_ptr.add(off) })
     })
 }
 
@@ -1175,44 +1288,49 @@ pub fn heap_try_alloc(size: usize, align: usize) -> Result<*mut u8, HeapError> {
 #[cfg(feature = "test-exit")]
 pub fn heap_try_dealloc(ptr: *mut u8, size: usize, align: usize) -> Result<(), HeapError> {
     with_mm(|mm| {
-        let base = mm.heap_base as usize;
+        let base = mm.heap_ptr as usize;
         let addr = ptr as usize;
         let off = addr.checked_sub(base).ok_or(HeapError::InvalidPointer)?;
-        // SAFETY: exclusive `with_mm` critical section.
-        let slice = unsafe { mm.heap_slice_mut() };
+        // SAFETY: exclusive `with_mm` critical section; `RawHeapMemory` never
+        // aliases other live caller payloads.
+        let mut heap_mem = unsafe { mm.heap_mem() };
         let heap = mm.heap.as_mut().ok_or(HeapError::InvalidRegion)?;
-        heap.dealloc(slice, off, size, align)
+        heap.dealloc(&mut heap_mem, off, size, align)
     })
 }
 
 // ---- Rust `alloc` global allocator -----------------------------------------
 
 /// Kernel `#[global_allocator]` backed by [`BoundedHeap`] over owned higher-half
-/// mapped frames.
+/// mapped frames accessed strictly through [`RawHeapMemory`] (no whole-heap
+/// mutable slice aliasing live allocations).
 ///
 /// Single-CPU (`-smp 1`): serialized with interrupt masking and a non-reentrant
 /// latch in [`with_mm`]. Must NOT be invoked from interrupt or exception
 /// handlers.
 pub struct ArenaGlobalAllocator;
 
-// SAFETY: `alloc` returns a properly aligned, exclusively owned pointer inside
-// the mapped kernel heap (or null on exhaustion / uninitialized heap); `dealloc`
-// validates the pointer and layout against the recorded block header and
-// coalesces free blocks cleanly.
+// SAFETY: `alloc` returns a properly aligned, exclusively owned pointer derived
+// from `mm.heap_ptr` inside the mapped kernel heap (or null on exhaustion /
+// uninitialized heap); `RawHeapMemory` accesses only disjoint 32-byte block
+// headers or unowned/free ranges and never creates a whole-heap slice aliasing
+// live allocations; `dealloc` validates the pointer and layout against the
+// recorded block header and coalesces free blocks cleanly.
 unsafe impl GlobalAlloc for ArenaGlobalAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         with_mm(|mm| {
             if !mm.initialized || mm.heap.is_none() {
                 return core::ptr::null_mut();
             }
-            let base = mm.heap_base as usize;
+            let base_ptr = mm.heap_ptr;
             // SAFETY: exclusive `with_mm` critical section.
-            let slice = unsafe { mm.heap_slice_mut() };
+            let mut heap_mem = unsafe { mm.heap_mem() };
             let Some(heap) = mm.heap.as_mut() else {
                 return core::ptr::null_mut();
             };
-            match heap.alloc(slice, layout.size(), layout.align()) {
-                Ok(off) => (base + off) as *mut u8,
+            match heap.alloc(&mut heap_mem, layout.size(), layout.align()) {
+                // SAFETY: `off` lies strictly inside `[0, mm.heap_size)`.
+                Ok(off) => unsafe { base_ptr.add(off) },
                 Err(_) => core::ptr::null_mut(),
             }
         })
@@ -1226,17 +1344,17 @@ unsafe impl GlobalAlloc for ArenaGlobalAllocator {
             if !mm.initialized || mm.heap.is_none() {
                 runtime::fault_fail("heap-dealloc-before-init");
             }
-            let base = mm.heap_base as usize;
+            let base = mm.heap_ptr as usize;
             let addr = ptr as usize;
             let Some(off) = addr.checked_sub(base) else {
                 runtime::fault_fail("heap-dealloc-out-of-range");
             };
             // SAFETY: exclusive `with_mm` critical section.
-            let slice = unsafe { mm.heap_slice_mut() };
+            let mut heap_mem = unsafe { mm.heap_mem() };
             let Some(heap) = mm.heap.as_mut() else {
                 runtime::fault_fail("heap-dealloc-missing");
             };
-            if let Err(e) = heap.dealloc(slice, off, layout.size(), layout.align()) {
+            if let Err(e) = heap.dealloc(&mut heap_mem, off, layout.size(), layout.align()) {
                 runtime::fault_fail(e.as_str());
             }
         });

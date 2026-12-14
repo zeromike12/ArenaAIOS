@@ -31,11 +31,17 @@ After `arena-kernel` validates `BootInfo` and executes
     GOP framebuffer (`RW+NX+PCD+PWT`).
   - Filtered HHDM at `0xFFFF_8000_0000_0000 .. +16 TiB`: maps managed
     conventional RAM, allocator metadata, and kernel page tables (`RW+NX`,
-    demoted to `RO+NX` with `invlpg` whenever a frame is mapped `RO` or `RX`).
+    demoted to `RO+NX` with `invlpg` while any protected non-HHDM mapping
+    exists, and restored to `RW+NX` only when the final protected mapping is
+    removed). Per-frame `FrameMapState` enforces exclusive non-HHDM writable
+    ownership (`ExclusiveRw`) or refcounted protected aliases
+    (`Protected(1..=254)`), blocks direct HHDM `protect`/`unmap` bypasses, and
+    requires unmapping a managed frame before `free_frame` will release it.
   - Bounded kernel heap at `0xFFFF_9000_0000_1000` (default 2 MiB, `RW+NX`)
     flanked by unmapped lower (`0xFFFF_9000_0000_0000`) and upper
-    (`KERNEL_HEAP_BASE + heap_size`) guard pages, wired to Rust `alloc` via
-    `#[global_allocator]`.
+    (`KERNEL_HEAP_BASE + heap_size`) guard pages, backed by range-scoped
+    `RawHeapMemory` (no whole-heap slice aliasing live allocations) and wired
+    to Rust `alloc` via `#[global_allocator]`.
   - Dynamic kernel `vmap` window at `0xFFFF_A000_0000_0000 .. +512 GiB` for
     per-thread kernel stacks with guard pages and future kernel mappings.
 
@@ -48,7 +54,8 @@ After `arena-kernel` validates `BootInfo` and executes
 2. **Kernel threads and context switching:**
    - Allocate per-thread kernel stacks in `KERNEL_VMAP_BASE` backed by owned
      physical frames from `mm` with an **unmapped guard page below every thread
-     stack** (reusing P02's `PageTableRoot` and `FrameTracker`).
+     stack** (reusing P02's `PageTableRoot` and `FrameTracker`, and always
+     unmapping thread stack pages before freeing their backing frames).
    - Implement explicit, audited x86-64 callee-saved context switch assembly
      (SysV AMD64 registers + `RSP` + `RFLAGS`; keep FPU/SIMD deferral explicit
      for P05).
@@ -71,6 +78,10 @@ After `arena-kernel` validates `BootInfo` and executes
 
 - Keep `handoff-image-identity` executing before mutable `.bss` state modifies
   the loaded image window in `qualify`.
+- Preserve per-frame `FrameMapState` W^X alias enforcement (no conflicting
+  writable/protected aliases, unmap before `free_frame`, no direct HHDM bypass)
+  and range-scoped `RawHeapMemory` aliasing safety (never materialize a
+  whole-heap `&mut [u8]` slice spanning live allocations).
 - Keep all P00, P01, and P02 assertions passing (including post-`CR3` CPU
   tests, W^X/NX/guard-page `#PF` tests, `x0`/`x1`/`x2` negative containment
   boots, and `q512` multi-RAM qualification).

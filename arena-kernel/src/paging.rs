@@ -14,7 +14,7 @@
 //! flag invariant, W^X alias demotion/restoration rule, and 4-level walk runs
 //! identically on the host and inside the freestanding kernel.
 
-use crate::phys::{max_phys_addr_for_bits, PAGE_SHIFT};
+use crate::phys::{max_phys_addr_for_bits, FrameMapState, MAX_PROTECTED_ALIASES, PAGE_SHIFT};
 use arena_abi::elf::{PAGE_SIZE, PF_W, PF_X};
 use arena_abi::handoff::SegmentRecord;
 
@@ -423,9 +423,16 @@ pub enum MapError {
     UnexpectedHugePage,
     /// Physical frame allocator ran out of frames while allocating a page table.
     OutOfMemory,
-    /// Mapping a non-HHDM virtual address would violate W^X with an active
-    /// writable alias that cannot be demoted.
+    /// Mapping or permission change would violate W^X or the single-writer
+    /// alias invariant across HHDM or non-HHDM mappings of the same physical
+    /// frame.
     AliasWxConflict,
+    /// Direct HHDM mapping, protection, or unmap operation violated the
+    /// filtered HHDM policy.
+    HhdmPolicyViolation,
+    /// Managed physical frame reached [`MAX_PROTECTED_ALIASES`] simultaneous
+    /// protected (`RO`/`RX`) non-HHDM mappings.
+    AliasLimitReached,
 }
 
 impl MapError {
@@ -445,6 +452,8 @@ impl MapError {
             MapError::UnexpectedHugePage => "unexpected-huge-page",
             MapError::OutOfMemory => "out-of-memory",
             MapError::AliasWxConflict => "alias-wx-conflict",
+            MapError::HhdmPolicyViolation => "hhdm-policy-violation",
+            MapError::AliasLimitReached => "alias-limit-reached",
         }
     }
 }
@@ -459,10 +468,11 @@ pub struct TlbInvalidations {
     pub hhdm_alias: Option<u64>,
 }
 
-/// Abstract read/write/allocate interface to physical 4 KiB page-table frames.
+/// Abstract read/write/allocate interface to physical 4 KiB page-table frames
+/// and per-frame dynamic mapping ownership state.
 ///
 /// Implemented in host tests with an in-memory map (zero `unsafe`) and in the
-/// kernel runtime with direct physical/HHDM accesses.
+/// kernel runtime with direct physical/HHDM accesses plus [`crate::phys::FrameTracker`].
 pub trait PageTableMemory {
     /// Read entry `index` (`0..512`) from the 4 KiB table at `table_phys`.
     fn read_entry(&self, table_phys: u64, index: usize) -> u64;
@@ -470,6 +480,11 @@ pub trait PageTableMemory {
     fn write_entry(&mut self, table_phys: u64, index: usize, value: u64);
     /// Allocate a fresh, zero-filled 4 KiB physical frame for a new page table.
     fn alloc_zeroed_table(&mut self) -> Result<u64, MapError>;
+    /// Read the dynamic non-HHDM mapping ownership state for `paddr`, returning
+    /// `None` for unmanaged bootstrap/firmware/device frames.
+    fn frame_map_state(&self, paddr: u64) -> Option<FrameMapState>;
+    /// Update the dynamic non-HHDM mapping ownership state for a managed frame.
+    fn set_frame_map_state(&mut self, paddr: u64, state: FrameMapState);
 }
 
 /// Pure 4-level x86-64 page-table manager rooted at `pml4_phys`.
@@ -512,16 +527,30 @@ impl PageTableRoot {
         self.tables_allocated
     }
 
-    /// Map one 4 KiB page `vaddr -> paddr` with strict W^X enforcement.
+    /// Map one 4 KiB page `vaddr -> paddr` with strict W^X, HHDM, and
+    /// cross-alias ownership enforcement.
     ///
     /// Rejects noncanonical addresses, unaligned addresses, page 0, out-of-bounds
-    /// physical addresses, `W^X` violations, and duplicate mappings.
+    /// physical addresses, `W^X` violations, duplicate mappings, direct HHDM
+    /// policy bypasses, and conflicting writable/protected aliases.
     ///
-    /// **W^X alias policy:** If `vaddr` is outside the HHDM window and `perms`
-    /// is read-only or executable (`!writable || executable`), and `paddr` is
-    /// mapped in the HHDM (`HHDM_BASE + paddr`), this automatically demotes the
-    /// HHDM PTE to `P | NX` (read-only, non-executable) and reports the HHDM
-    /// virtual address in [`TlbInvalidations::hhdm_alias`] for `invlpg`.
+    /// **Atomicity:** All validation checks (duplicate leaf, alias conflict,
+    /// HHDM policy) and child page-table allocations execute *before* any
+    /// existing HHDM leaf PTE or [`FrameMapState`] entry is mutated, so a failed
+    /// `map_page` never leaves existing mappings modified without TLB
+    /// invalidation.
+    ///
+    /// **W^X alias policy (ADR-0008):**
+    /// * Managed frames permit at most one non-HHDM writable (`RW + NX`)
+    ///   mapping ([`FrameMapState::ExclusiveRw`]), OR up to
+    ///   [`MAX_PROTECTED_ALIASES`] simultaneous non-HHDM protected (`RO`/`RX`)
+    ///   mappings ([`FrameMapState::Protected`]).
+    /// * While a managed frame is in [`FrameMapState::Protected`], its HHDM
+    ///   alias MUST be `RO + NX` and no writable mapping is permitted.
+    /// * Direct HHDM mappings (`HHDM_BASE..HHDM_LIMIT`) are accepted only when
+    ///   `vaddr == HHDM_BASE + paddr`, `paddr` is a managed frame, permissions
+    ///   are non-executable normal RAM, and no conflicting protected mapping
+    ///   forbids writability.
     pub fn map_page<M: PageTableMemory>(
         &mut self,
         mem: &mut M,
@@ -532,35 +561,122 @@ impl PageTableRoot {
         validate_page_vaddr(vaddr)?;
         let leaf_pte = encode_leaf_pte(paddr, perms, self.max_phys_addr)?;
 
-        // Enforce W^X across aliases if mapping outside HHDM.
-        let mut hhdm_alias = None;
+        // Fail fast BEFORE allocating tables or mutating HHDM/map state.
+        if self.read_leaf_pte(mem, vaddr)?.is_some() {
+            return Err(MapError::AlreadyMapped);
+        }
+
         let is_hhdm_vaddr = (HHDM_BASE..HHDM_LIMIT).contains(&vaddr);
-        if !is_hhdm_vaddr && perms.requires_hhdm_ro_demotion() {
-            if let Some(hhdm_va) = phys_to_hhdm(paddr, self.max_phys_addr) {
-                if let Some(hhdm_cur) = self.read_leaf_pte(mem, hhdm_va)? {
-                    if pte_phys_addr(hhdm_cur) == paddr && pte_is_writable(hhdm_cur) {
-                        let ro_pte =
-                            encode_leaf_pte(paddr, PagePerms::KERNEL_RO, self.max_phys_addr)?;
-                        self.write_existing_leaf_pte(mem, hhdm_va, ro_pte)?;
-                        hhdm_alias = Some(hhdm_va);
+        if is_hhdm_vaddr {
+            if phys_to_hhdm(paddr, self.max_phys_addr) != Some(vaddr)
+                || perms.executable
+                || matches!(perms.mem_type, MemoryType::DeviceUc)
+            {
+                return Err(MapError::HhdmPolicyViolation);
+            }
+            let Some(state) = mem.frame_map_state(paddr) else {
+                return Err(MapError::HhdmPolicyViolation);
+            };
+            if matches!(state, FrameMapState::Protected(_)) && perms.writable {
+                return Err(MapError::AliasWxConflict);
+            }
+
+            let (i4, i3, i2, i1) = table_indices(vaddr);
+            let pdpt = self.ensure_child_table(mem, self.pml4_phys, i4)?;
+            let pd = self.ensure_child_table(mem, pdpt, i3)?;
+            let pt = self.ensure_child_table(mem, pd, i2)?;
+            if pte_is_present(mem.read_entry(pt, i1)) {
+                return Err(MapError::AlreadyMapped);
+            }
+            mem.write_entry(pt, i1, leaf_pte);
+            return Ok(TlbInvalidations {
+                primary: vaddr,
+                hhdm_alias: None,
+            });
+        }
+
+        // Non-HHDM mapping: validate FrameMapState transition and inspect HHDM
+        // read-only BEFORE allocating child tables or modifying any PTE.
+        let wants_protected = perms.requires_hhdm_ro_demotion();
+        let next_state: Option<FrameMapState>;
+        let mut demote_hhdm: Option<(u64, u64)> = None;
+
+        match mem.frame_map_state(paddr) {
+            Some(cur_state) => {
+                let ns = if wants_protected {
+                    match cur_state {
+                        FrameMapState::Unmapped => FrameMapState::Protected(1),
+                        FrameMapState::Protected(n) => {
+                            if n >= MAX_PROTECTED_ALIASES {
+                                return Err(MapError::AliasLimitReached);
+                            }
+                            FrameMapState::Protected(n + 1)
+                        }
+                        FrameMapState::ExclusiveRw => return Err(MapError::AliasWxConflict),
+                    }
+                } else {
+                    match cur_state {
+                        FrameMapState::Unmapped => FrameMapState::ExclusiveRw,
+                        FrameMapState::ExclusiveRw | FrameMapState::Protected(_) => {
+                            return Err(MapError::AliasWxConflict);
+                        }
+                    }
+                };
+                next_state = Some(ns);
+
+                if wants_protected {
+                    if let Some(hhdm_va) = phys_to_hhdm(paddr, self.max_phys_addr) {
+                        if let Some(hhdm_cur) = self.read_leaf_pte(mem, hhdm_va)? {
+                            if pte_phys_addr(hhdm_cur) == paddr && pte_is_writable(hhdm_cur) {
+                                let ro_pte = encode_leaf_pte(
+                                    paddr,
+                                    PagePerms::KERNEL_RO,
+                                    self.max_phys_addr,
+                                )?;
+                                demote_hhdm = Some((hhdm_va, ro_pte));
+                            }
+                        }
                     }
                 }
             }
+            None => {
+                // Unmanaged bootstrap/firmware/device frame: fail closed if an
+                // unexpected writable HHDM alias somehow exists for a protected page.
+                if wants_protected {
+                    if let Some(hhdm_va) = phys_to_hhdm(paddr, self.max_phys_addr) {
+                        if let Some(hhdm_cur) = self.read_leaf_pte(mem, hhdm_va)? {
+                            if pte_phys_addr(hhdm_cur) == paddr && pte_is_writable(hhdm_cur) {
+                                return Err(MapError::AliasWxConflict);
+                            }
+                        }
+                    }
+                }
+                next_state = None;
+            }
         }
-        // Conversely, refuse mapping a writable HHDM alias if someone tries to
-        // map HHDM directly with RW on an already-mapped page (duplicate check
-        // below also rejects overwriting any existing mapping).
 
+        // Allocate intermediate page tables before mutating HHDM or map state so
+        // `OutOfMemory` leaves zero existing mappings modified.
         let (i4, i3, i2, i1) = table_indices(vaddr);
         let pdpt = self.ensure_child_table(mem, self.pml4_phys, i4)?;
         let pd = self.ensure_child_table(mem, pdpt, i3)?;
         let pt = self.ensure_child_table(mem, pd, i2)?;
 
-        let existing = mem.read_entry(pt, i1);
-        if pte_is_present(existing) {
+        if pte_is_present(mem.read_entry(pt, i1)) {
             return Err(MapError::AlreadyMapped);
         }
+
+        // Commit in strict W^X order: demote HHDM to RO+NX first, then expose
+        // the new non-HHDM leaf, then record the updated FrameMapState.
+        let mut hhdm_alias = None;
+        if let Some((hhdm_va, ro_pte)) = demote_hhdm {
+            self.write_existing_leaf_pte(mem, hhdm_va, ro_pte)?;
+            hhdm_alias = Some(hhdm_va);
+        }
         mem.write_entry(pt, i1, leaf_pte);
+        if let Some(ns) = next_state {
+            mem.set_frame_map_state(paddr, ns);
+        }
 
         Ok(TlbInvalidations {
             primary: vaddr,
@@ -622,19 +738,26 @@ impl PageTableRoot {
         )
     }
 
-    /// Unmap one mapped 4 KiB page at `vaddr`, returning its physical frame
-    /// address and required TLB invalidations.
+    /// Unmap one mapped non-HHDM 4 KiB page at `vaddr`, returning its physical
+    /// frame address and required TLB invalidations.
     ///
-    /// If `restore_hhdm_rw` is `true` and the unmapped frame has a demoted
-    /// read-only HHDM alias (`HHDM_BASE + paddr`), restores the HHDM PTE back
-    /// to `RW + NX` so the physical frame allocator can zero and reuse it.
+    /// Rejects direct unmap attempts targeting `HHDM_BASE..HHDM_LIMIT` with
+    /// [`MapError::HhdmPolicyViolation`].
+    ///
+    /// For managed frames, decrements the dynamic mapping state and restores
+    /// the HHDM alias back to `RW + NX` **only** when the final protected
+    /// (`RO`/`RX`) mapping is removed (`Protected(1) -> Unmapped`). While any
+    /// other protected mapping remains (`Protected(n)` with `n > 1`), the HHDM
+    /// alias stays `RO + NX`.
     pub fn unmap_page<M: PageTableMemory>(
         &mut self,
         mem: &mut M,
         vaddr: u64,
-        restore_hhdm_rw: bool,
     ) -> Result<(u64, TlbInvalidations), MapError> {
         validate_page_vaddr(vaddr)?;
+        if (HHDM_BASE..HHDM_LIMIT).contains(&vaddr) {
+            return Err(MapError::HhdmPolicyViolation);
+        }
         let (i4, i3, i2, i1) = table_indices(vaddr);
 
         let e4 = mem.read_entry(self.pml4_phys, i4);
@@ -666,21 +789,43 @@ impl PageTableRoot {
             return Err(MapError::NotMapped);
         }
         let paddr = pte_phys_addr(e1);
-        mem.write_entry(pt, i1, 0);
+        let was_protected = !pte_is_writable(e1) || !pte_is_no_execute(e1);
 
-        let mut hhdm_alias = None;
-        let is_hhdm_vaddr = (HHDM_BASE..HHDM_LIMIT).contains(&vaddr);
-        if restore_hhdm_rw && !is_hhdm_vaddr {
+        // Validate state transition BEFORE mutating the leaf PTE or HHDM.
+        let (next_state, restore_hhdm) = match (mem.frame_map_state(paddr), was_protected) {
+            (Some(FrameMapState::ExclusiveRw), false) => (Some(FrameMapState::Unmapped), false),
+            (Some(FrameMapState::Protected(1)), true) => (Some(FrameMapState::Unmapped), true),
+            (Some(FrameMapState::Protected(n)), true) if n > 1 => {
+                (Some(FrameMapState::Protected(n - 1)), false)
+            }
+            (None, _) => (None, false),
+            _ => return Err(MapError::AliasWxConflict),
+        };
+
+        let mut restore_target = None;
+        if restore_hhdm {
             if let Some(hhdm_va) = phys_to_hhdm(paddr, self.max_phys_addr) {
                 if let Some(hhdm_cur) = self.read_leaf_pte(mem, hhdm_va)? {
                     if pte_phys_addr(hhdm_cur) == paddr && !pte_is_writable(hhdm_cur) {
                         let rw_pte =
                             encode_leaf_pte(paddr, PagePerms::KERNEL_RW, self.max_phys_addr)?;
-                        self.write_existing_leaf_pte(mem, hhdm_va, rw_pte)?;
-                        hhdm_alias = Some(hhdm_va);
+                        restore_target = Some((hhdm_va, rw_pte));
                     }
                 }
             }
+        }
+
+        // Commit: clear the non-HHDM leaf PTE first, then update map state,
+        // then restore HHDM only when zero protected aliases remain.
+        mem.write_entry(pt, i1, 0);
+        if let Some(ns) = next_state {
+            mem.set_frame_map_state(paddr, ns);
+        }
+
+        let mut hhdm_alias = None;
+        if let Some((hhdm_va, rw_pte)) = restore_target {
+            self.write_existing_leaf_pte(mem, hhdm_va, rw_pte)?;
+            hhdm_alias = Some(hhdm_va);
         }
 
         Ok((
@@ -692,44 +837,129 @@ impl PageTableRoot {
         ))
     }
 
-    /// Update permissions on an existing mapped 4 KiB page while enforcing
-    /// strict W^X and HHDM alias policy.
+    /// Update permissions on an existing mapped non-HHDM 4 KiB page while
+    /// enforcing strict W^X and cross-alias ownership invariants.
+    ///
+    /// Rejects direct HHDM protection changes with
+    /// [`MapError::HhdmPolicyViolation`] and rejects promoting a protected
+    /// mapping to writable while any other protected alias references the same
+    /// physical frame ([`MapError::AliasWxConflict`]).
     pub fn protect_page<M: PageTableMemory>(
         &mut self,
         mem: &mut M,
         vaddr: u64,
         new_perms: PagePerms,
     ) -> Result<TlbInvalidations, MapError> {
+        enum HhdmAction {
+            None,
+            DemoteRo(u64, u64),
+            RestoreRw(u64, u64),
+        }
+
         validate_page_vaddr(vaddr)?;
+        if (HHDM_BASE..HHDM_LIMIT).contains(&vaddr) {
+            return Err(MapError::HhdmPolicyViolation);
+        }
         let cur = self.read_leaf_pte(mem, vaddr)?.ok_or(MapError::NotMapped)?;
         let paddr = pte_phys_addr(cur);
         let new_pte = encode_leaf_pte(paddr, new_perms, self.max_phys_addr)?;
 
-        let mut hhdm_alias = None;
-        let is_hhdm_vaddr = (HHDM_BASE..HHDM_LIMIT).contains(&vaddr);
-        if !is_hhdm_vaddr {
-            if let Some(hhdm_va) = phys_to_hhdm(paddr, self.max_phys_addr) {
-                if let Some(hhdm_cur) = self.read_leaf_pte(mem, hhdm_va)? {
-                    if pte_phys_addr(hhdm_cur) == paddr {
-                        if new_perms.requires_hhdm_ro_demotion() && pte_is_writable(hhdm_cur) {
-                            let ro_pte =
-                                encode_leaf_pte(paddr, PagePerms::KERNEL_RO, self.max_phys_addr)?;
-                            self.write_existing_leaf_pte(mem, hhdm_va, ro_pte)?;
-                            hhdm_alias = Some(hhdm_va);
-                        } else if !new_perms.requires_hhdm_ro_demotion()
-                            && !pte_is_writable(hhdm_cur)
-                        {
-                            let rw_pte =
-                                encode_leaf_pte(paddr, PagePerms::KERNEL_RW, self.max_phys_addr)?;
-                            self.write_existing_leaf_pte(mem, hhdm_va, rw_pte)?;
-                            hhdm_alias = Some(hhdm_va);
+        let old_protected = !pte_is_writable(cur) || !pte_is_no_execute(cur);
+        let new_protected = new_perms.requires_hhdm_ro_demotion();
+
+        let (next_state, hhdm_action) =
+            match (mem.frame_map_state(paddr), old_protected, new_protected) {
+                (Some(FrameMapState::ExclusiveRw), false, false) => {
+                    (Some(FrameMapState::ExclusiveRw), HhdmAction::None)
+                }
+                (Some(FrameMapState::ExclusiveRw), false, true) => {
+                    let mut action = HhdmAction::None;
+                    if let Some(hhdm_va) = phys_to_hhdm(paddr, self.max_phys_addr) {
+                        if let Some(hhdm_cur) = self.read_leaf_pte(mem, hhdm_va)? {
+                            if pte_phys_addr(hhdm_cur) == paddr && pte_is_writable(hhdm_cur) {
+                                let ro_pte = encode_leaf_pte(
+                                    paddr,
+                                    PagePerms::KERNEL_RO,
+                                    self.max_phys_addr,
+                                )?;
+                                action = HhdmAction::DemoteRo(hhdm_va, ro_pte);
+                            }
                         }
                     }
+                    (Some(FrameMapState::Protected(1)), action)
                 }
+                (Some(FrameMapState::Protected(n)), true, true) if n >= 1 => {
+                    let mut action = HhdmAction::None;
+                    if let Some(hhdm_va) = phys_to_hhdm(paddr, self.max_phys_addr) {
+                        if let Some(hhdm_cur) = self.read_leaf_pte(mem, hhdm_va)? {
+                            if pte_phys_addr(hhdm_cur) == paddr && pte_is_writable(hhdm_cur) {
+                                let ro_pte = encode_leaf_pte(
+                                    paddr,
+                                    PagePerms::KERNEL_RO,
+                                    self.max_phys_addr,
+                                )?;
+                                action = HhdmAction::DemoteRo(hhdm_va, ro_pte);
+                            }
+                        }
+                    }
+                    (Some(FrameMapState::Protected(n)), action)
+                }
+                (Some(FrameMapState::Protected(1)), true, false) => {
+                    let mut action = HhdmAction::None;
+                    if let Some(hhdm_va) = phys_to_hhdm(paddr, self.max_phys_addr) {
+                        if let Some(hhdm_cur) = self.read_leaf_pte(mem, hhdm_va)? {
+                            if pte_phys_addr(hhdm_cur) == paddr && !pte_is_writable(hhdm_cur) {
+                                let rw_pte = encode_leaf_pte(
+                                    paddr,
+                                    PagePerms::KERNEL_RW,
+                                    self.max_phys_addr,
+                                )?;
+                                action = HhdmAction::RestoreRw(hhdm_va, rw_pte);
+                            }
+                        }
+                    }
+                    (Some(FrameMapState::ExclusiveRw), action)
+                }
+                (Some(FrameMapState::Protected(n)), true, false) if n > 1 => {
+                    return Err(MapError::AliasWxConflict);
+                }
+                (Some(_), _, _) => return Err(MapError::AliasWxConflict),
+                (None, _, _) => {
+                    if new_protected {
+                        if let Some(hhdm_va) = phys_to_hhdm(paddr, self.max_phys_addr) {
+                            if let Some(hhdm_cur) = self.read_leaf_pte(mem, hhdm_va)? {
+                                if pte_phys_addr(hhdm_cur) == paddr && pte_is_writable(hhdm_cur) {
+                                    return Err(MapError::AliasWxConflict);
+                                }
+                            }
+                        }
+                    }
+                    (None, HhdmAction::None)
+                }
+            };
+
+        // Commit in strict W^X order so writable HHDM and protected mappings
+        // never overlap even transiently.
+        let hhdm_alias = match hhdm_action {
+            HhdmAction::None => {
+                self.write_existing_leaf_pte(mem, vaddr, new_pte)?;
+                None
             }
+            HhdmAction::DemoteRo(hhdm_va, ro_pte) => {
+                self.write_existing_leaf_pte(mem, hhdm_va, ro_pte)?;
+                self.write_existing_leaf_pte(mem, vaddr, new_pte)?;
+                Some(hhdm_va)
+            }
+            HhdmAction::RestoreRw(hhdm_va, rw_pte) => {
+                self.write_existing_leaf_pte(mem, vaddr, new_pte)?;
+                self.write_existing_leaf_pte(mem, hhdm_va, rw_pte)?;
+                Some(hhdm_va)
+            }
+        };
+        if let Some(ns) = next_state {
+            mem.set_frame_map_state(paddr, ns);
         }
 
-        self.write_existing_leaf_pte(mem, vaddr, new_pte)?;
         Ok(TlbInvalidations {
             primary: vaddr,
             hhdm_alias,
@@ -756,8 +986,8 @@ impl PageTableRoot {
     }
 
     /// Check that a non-HHDM virtual address `vaddr` has strict supervisor W^X
-    /// AND has no writable alias in the HHDM (`HHDM_BASE + phys`) when `vaddr`
-    /// is read-only or executable.
+    /// AND has no writable alias in the HHDM (`HHDM_BASE + phys`) or
+    /// inconsistent [`FrameMapState`] when `vaddr` is read-only or executable.
     pub fn verify_no_writable_hhdm_alias<M: PageTableMemory>(
         &self,
         mem: &M,
@@ -771,6 +1001,11 @@ impl PageTableRoot {
         }
         if !t.writable || t.executable {
             let page_phys = t.phys & !(PAGE_SIZE - 1);
+            if let Some(state) = mem.frame_map_state(page_phys) {
+                if !matches!(state, FrameMapState::Protected(n) if n >= 1) {
+                    return Ok(false);
+                }
+            }
             if let Some(hhdm_va) = phys_to_hhdm(page_phys, self.max_phys_addr) {
                 if let Some(hhdm_t) = self.translate(mem, hhdm_va) {
                     if hhdm_t.writable || hhdm_t.executable {
@@ -912,12 +1147,17 @@ impl PageFaultError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
+    use crate::phys::{FrameError, FrameTracker};
+    use arena_abi::handoff::MemoryDescriptor;
+    use arena_abi::validate::MEMORY_TYPE_CONVENTIONAL;
+    use std::collections::{BTreeMap, BTreeSet};
 
     struct MockTableMem {
         next_phys: u64,
         limit_tables: usize,
         tables: BTreeMap<u64, [u64; PT_ENTRIES]>,
+        map_states: BTreeMap<u64, FrameMapState>,
+        unmanaged: BTreeSet<u64>,
     }
 
     impl MockTableMem {
@@ -926,6 +1166,8 @@ mod tests {
                 next_phys: 0x10_0000,
                 limit_tables,
                 tables: BTreeMap::new(),
+                map_states: BTreeMap::new(),
+                unmanaged: BTreeSet::new(),
             };
             m.tables.insert(0x10_0000, [0u64; PT_ENTRIES]);
             m.next_phys += PAGE_SIZE;
@@ -950,6 +1192,26 @@ mod tests {
             self.next_phys += PAGE_SIZE;
             self.tables.insert(p, [0u64; PT_ENTRIES]);
             Ok(p)
+        }
+
+        fn frame_map_state(&self, paddr: u64) -> Option<FrameMapState> {
+            if self.unmanaged.contains(&paddr) {
+                return None;
+            }
+            Some(
+                self.map_states
+                    .get(&paddr)
+                    .copied()
+                    .unwrap_or(FrameMapState::Unmapped),
+            )
+        }
+
+        fn set_frame_map_state(&mut self, paddr: u64, state: FrameMapState) {
+            assert!(
+                !self.unmanaged.contains(&paddr),
+                "cannot update map state of unmanaged frame"
+            );
+            self.map_states.insert(paddr, state);
         }
     }
 
@@ -1088,12 +1350,12 @@ mod tests {
         assert!(!t.executable);
         assert!(!t.user);
 
-        let (unmapped_phys, inv) = root.unmap_page(&mut mem, KERNEL_VMAP_BASE, true).unwrap();
+        let (unmapped_phys, inv) = root.unmap_page(&mut mem, KERNEL_VMAP_BASE).unwrap();
         assert_eq!(unmapped_phys, 0x20_0000);
         assert_eq!(inv.primary, KERNEL_VMAP_BASE);
         assert!(root.translate(&mem, KERNEL_VMAP_BASE).is_none());
         assert_eq!(
-            root.unmap_page(&mut mem, KERNEL_VMAP_BASE, true),
+            root.unmap_page(&mut mem, KERNEL_VMAP_BASE),
             Err(MapError::NotMapped)
         );
     }
@@ -1138,10 +1400,339 @@ mod tests {
         assert!(!root.translate(&mem, hhdm_va).unwrap().writable);
         assert!(root.verify_no_writable_hhdm_alias(&mem, alias_va).unwrap());
 
-        // Unmapping alias_va with restore_hhdm_rw restores HHDM to RW + NX for zeroing/reuse.
-        let (_, inv4) = root.unmap_page(&mut mem, alias_va, true).unwrap();
+        // Unmapping the sole protected alias restores HHDM to RW + NX for zeroing/reuse.
+        let (_, inv4) = root.unmap_page(&mut mem, alias_va).unwrap();
         assert_eq!(inv4.hhdm_alias, Some(hhdm_va));
         assert!(root.translate(&mem, hhdm_va).unwrap().writable);
+    }
+
+    #[test]
+    fn rejects_conflicting_non_hhdm_aliases_and_tracks_multiple_protected_mappings() {
+        let max_phys = 1u64 << 40;
+        let mut mem = MockTableMem::new(64);
+        let mut root = PageTableRoot::new(0x10_0000, max_phys).unwrap();
+
+        let frame_a = 0x60_0000u64;
+        let frame_b = 0x61_0000u64;
+        let hhdm_a = phys_to_hhdm(frame_a, max_phys).unwrap();
+        let hhdm_b = phys_to_hhdm(frame_b, max_phys).unwrap();
+        root.map_page(&mut mem, hhdm_a, frame_a, PagePerms::KERNEL_RW)
+            .unwrap();
+        root.map_page(&mut mem, hhdm_b, frame_b, PagePerms::KERNEL_RW)
+            .unwrap();
+
+        // 1. RX mapping followed by a conflicting RW alias -> rejected.
+        let va_rx = KERNEL_VMAP_BASE + 0x1000;
+        let va_rw_conflict = KERNEL_VMAP_BASE + 0x2000;
+        let inv = root
+            .map_page(&mut mem, va_rx, frame_a, PagePerms::KERNEL_RX)
+            .unwrap();
+        assert_eq!(inv.hhdm_alias, Some(hhdm_a));
+        assert_eq!(
+            root.map_page(&mut mem, va_rw_conflict, frame_a, PagePerms::KERNEL_RW),
+            Err(MapError::AliasWxConflict)
+        );
+        assert!(root.translate(&mem, va_rw_conflict).is_none());
+        assert!(!root.translate(&mem, hhdm_a).unwrap().writable);
+        assert_eq!(
+            mem.frame_map_state(frame_a),
+            Some(FrameMapState::Protected(1))
+        );
+
+        // 2. Multiple protected mappings (RX + RO) allowed; HHDM stays RO+NX;
+        //    promoting either to RW while the other exists is rejected.
+        let va_ro = KERNEL_VMAP_BASE + 0x3000;
+        let inv2 = root
+            .map_page(&mut mem, va_ro, frame_a, PagePerms::KERNEL_RO)
+            .unwrap();
+        assert_eq!(inv2.hhdm_alias, None);
+        assert_eq!(
+            mem.frame_map_state(frame_a),
+            Some(FrameMapState::Protected(2))
+        );
+        assert_eq!(
+            root.protect_page(&mut mem, va_rx, PagePerms::KERNEL_RW),
+            Err(MapError::AliasWxConflict)
+        );
+        assert_eq!(
+            root.protect_page(&mut mem, va_ro, PagePerms::KERNEL_RW),
+            Err(MapError::AliasWxConflict)
+        );
+        assert!(!root.translate(&mem, hhdm_a).unwrap().writable);
+
+        // 3. Unmapping one protected mapping MUST NOT restore a writable HHDM alias
+        //    while the second protected mapping remains!
+        let (p1, inv_u1) = root.unmap_page(&mut mem, va_rx).unwrap();
+        assert_eq!(p1, frame_a);
+        assert_eq!(inv_u1.hhdm_alias, None);
+        assert!(!root.translate(&mem, hhdm_a).unwrap().writable);
+        assert_eq!(
+            mem.frame_map_state(frame_a),
+            Some(FrameMapState::Protected(1))
+        );
+        assert!(root.verify_no_writable_hhdm_alias(&mem, va_ro).unwrap());
+
+        // 4. Unmapping the final protected mapping restores HHDM to RW+NX.
+        let (p2, inv_u2) = root.unmap_page(&mut mem, va_ro).unwrap();
+        assert_eq!(p2, frame_a);
+        assert_eq!(inv_u2.hhdm_alias, Some(hhdm_a));
+        assert!(root.translate(&mem, hhdm_a).unwrap().writable);
+        assert_eq!(mem.frame_map_state(frame_a), Some(FrameMapState::Unmapped));
+
+        // 5. RW mapping followed by conflicting RX, RO, or second RW alias -> rejected.
+        let va_rw = KERNEL_VMAP_BASE + 0x4000;
+        let va_rx_conflict = KERNEL_VMAP_BASE + 0x5000;
+        root.map_page(&mut mem, va_rw, frame_b, PagePerms::KERNEL_RW)
+            .unwrap();
+        assert_eq!(
+            mem.frame_map_state(frame_b),
+            Some(FrameMapState::ExclusiveRw)
+        );
+        assert_eq!(
+            root.map_page(&mut mem, va_rx_conflict, frame_b, PagePerms::KERNEL_RX),
+            Err(MapError::AliasWxConflict)
+        );
+        assert_eq!(
+            root.map_page(&mut mem, va_rx_conflict, frame_b, PagePerms::KERNEL_RO),
+            Err(MapError::AliasWxConflict)
+        );
+        assert_eq!(
+            root.map_page(&mut mem, va_rx_conflict, frame_b, PagePerms::KERNEL_RW),
+            Err(MapError::AliasWxConflict)
+        );
+        assert!(root.translate(&mem, va_rx_conflict).is_none());
+        assert!(root.translate(&mem, hhdm_b).unwrap().writable);
+        root.unmap_page(&mut mem, va_rw).unwrap();
+        assert_eq!(mem.frame_map_state(frame_b), Some(FrameMapState::Unmapped));
+
+        // 6. Protected alias count saturates cleanly at MAX_PROTECTED_ALIASES (254).
+        let cap_base = KERNEL_VMAP_BASE + 0x10_0000;
+        for i in 0..(MAX_PROTECTED_ALIASES as u64) {
+            root.map_page(
+                &mut mem,
+                cap_base + i * PAGE_SIZE,
+                frame_b,
+                PagePerms::KERNEL_RO,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            mem.frame_map_state(frame_b),
+            Some(FrameMapState::Protected(MAX_PROTECTED_ALIASES))
+        );
+        let overflow_va = cap_base + (MAX_PROTECTED_ALIASES as u64) * PAGE_SIZE;
+        assert_eq!(
+            root.map_page(&mut mem, overflow_va, frame_b, PagePerms::KERNEL_RO),
+            Err(MapError::AliasLimitReached)
+        );
+        assert!(root.translate(&mem, overflow_va).is_none());
+        for i in 0..(MAX_PROTECTED_ALIASES as u64) {
+            root.unmap_page(&mut mem, cap_base + i * PAGE_SIZE).unwrap();
+        }
+        assert_eq!(mem.frame_map_state(frame_b), Some(FrameMapState::Unmapped));
+        assert!(root.translate(&mem, hhdm_b).unwrap().writable);
+    }
+
+    #[test]
+    fn direct_hhdm_operations_cannot_bypass_wx_policy() {
+        let max_phys = 1u64 << 40;
+        let mut mem = MockTableMem::new(64);
+        let mut root = PageTableRoot::new(0x10_0000, max_phys).unwrap();
+
+        let managed = 0x70_0000u64;
+        let unmanaged = 0x71_0000u64;
+        mem.unmanaged.insert(unmanaged);
+        let hhdm_managed = phys_to_hhdm(managed, max_phys).unwrap();
+        let hhdm_unmanaged = phys_to_hhdm(unmanaged, max_phys).unwrap();
+
+        // Direct HHDM map of unmanaged frame, mismatched VA, executable, or DeviceUc rejected.
+        assert_eq!(
+            root.map_page(&mut mem, hhdm_unmanaged, unmanaged, PagePerms::KERNEL_RW),
+            Err(MapError::HhdmPolicyViolation)
+        );
+        assert_eq!(
+            root.map_page(
+                &mut mem,
+                hhdm_managed + PAGE_SIZE,
+                managed,
+                PagePerms::KERNEL_RW
+            ),
+            Err(MapError::HhdmPolicyViolation)
+        );
+        assert_eq!(
+            root.map_page(&mut mem, hhdm_managed, managed, PagePerms::KERNEL_RX),
+            Err(MapError::HhdmPolicyViolation)
+        );
+        assert_eq!(
+            root.map_page(&mut mem, hhdm_managed, managed, PagePerms::DEVICE_RW),
+            Err(MapError::HhdmPolicyViolation)
+        );
+
+        // If a managed frame already has a protected mapping, direct writable HHDM map is rejected.
+        let prot_va = KERNEL_VMAP_BASE + 0x6000;
+        root.map_page(&mut mem, prot_va, managed, PagePerms::KERNEL_RX)
+            .unwrap();
+        assert_eq!(
+            root.map_page(&mut mem, hhdm_managed, managed, PagePerms::KERNEL_RW),
+            Err(MapError::AliasWxConflict)
+        );
+        // RO HHDM map is permitted while protected, then direct protect/unmap on HHDM is blocked.
+        root.map_page(&mut mem, hhdm_managed, managed, PagePerms::KERNEL_RO)
+            .unwrap();
+        assert_eq!(
+            root.protect_page(&mut mem, hhdm_managed, PagePerms::KERNEL_RW),
+            Err(MapError::HhdmPolicyViolation)
+        );
+        assert_eq!(
+            root.unmap_page(&mut mem, hhdm_managed),
+            Err(MapError::HhdmPolicyViolation)
+        );
+        assert!(!root.translate(&mem, hhdm_managed).unwrap().writable);
+    }
+
+    #[test]
+    fn failed_map_operations_do_not_mutate_existing_hhdm_or_state() {
+        let max_phys = 1u64 << 40;
+        // 1 (PML4) + 3 (HHDM PDPT/PD/PT) + 3 (VMAP PDPT/PD/PT) = 7 tables.
+        // We set limit to 8 so HHDM + VMAP_BASE succeed, then mapping a new PML4
+        // branch hits OutOfMemory after only 1 table remains!
+        let mut mem = MockTableMem::new(8);
+        let mut root = PageTableRoot::new(0x10_0000, max_phys).unwrap();
+
+        let frame_existing = 0x80_0000u64;
+        let frame_target = 0x81_0000u64;
+        let hhdm_target = phys_to_hhdm(frame_target, max_phys).unwrap();
+        root.map_page(&mut mem, hhdm_target, frame_target, PagePerms::KERNEL_RW)
+            .unwrap();
+
+        // Occupy KERNEL_VMAP_BASE with frame_existing.
+        root.map_page(
+            &mut mem,
+            KERNEL_VMAP_BASE,
+            frame_existing,
+            PagePerms::KERNEL_RW,
+        )
+        .unwrap();
+
+        // 1. Failed RX map onto AlreadyMapped VA MUST NOT demote frame_target's HHDM PTE!
+        assert_eq!(
+            root.map_page(
+                &mut mem,
+                KERNEL_VMAP_BASE,
+                frame_target,
+                PagePerms::KERNEL_RX
+            ),
+            Err(MapError::AlreadyMapped)
+        );
+        assert!(
+            root.translate(&mem, hhdm_target).unwrap().writable,
+            "AlreadyMapped failure must not silently demote HHDM alias"
+        );
+        assert_eq!(
+            mem.frame_map_state(frame_target),
+            Some(FrameMapState::Unmapped)
+        );
+
+        // 2. Failed RX map hitting OutOfMemory while allocating child tables MUST NOT
+        //    demote frame_target's HHDM PTE or alter FrameMapState!
+        let oom_va = 0xFFFF_B000_0000_0000u64; // distinct PML4 slot requiring 3 new tables (only 1 free)
+        assert_eq!(
+            root.map_page(&mut mem, oom_va, frame_target, PagePerms::KERNEL_RX),
+            Err(MapError::OutOfMemory)
+        );
+        assert!(
+            root.translate(&mem, hhdm_target).unwrap().writable,
+            "OutOfMemory failure must not silently demote HHDM alias"
+        );
+        assert_eq!(
+            mem.frame_map_state(frame_target),
+            Some(FrameMapState::Unmapped)
+        );
+    }
+
+    #[test]
+    fn frame_release_blocked_while_live_dynamic_mapping_references_frame() {
+        struct TrackerBackedMem {
+            tracker: FrameTracker,
+            bitmap: Vec<u64>,
+            tables: BTreeMap<u64, [u64; PT_ENTRIES]>,
+        }
+
+        impl PageTableMemory for TrackerBackedMem {
+            fn read_entry(&self, table_phys: u64, index: usize) -> u64 {
+                self.tables[&table_phys][index]
+            }
+
+            fn write_entry(&mut self, table_phys: u64, index: usize, value: u64) {
+                self.tables.get_mut(&table_phys).unwrap()[index] = value;
+            }
+
+            fn alloc_zeroed_table(&mut self) -> Result<u64, MapError> {
+                let p = self
+                    .tracker
+                    .alloc_frame(&mut self.bitmap)
+                    .map_err(|_| MapError::OutOfMemory)?;
+                self.tables.insert(p, [0u64; PT_ENTRIES]);
+                Ok(p)
+            }
+
+            fn frame_map_state(&self, paddr: u64) -> Option<FrameMapState> {
+                self.tracker.frame_map_state(&self.bitmap, paddr)
+            }
+
+            fn set_frame_map_state(&mut self, paddr: u64, state: FrameMapState) {
+                self.tracker
+                    .set_frame_map_state(&mut self.bitmap, paddr, state)
+                    .unwrap();
+            }
+        }
+
+        let map = [MemoryDescriptor {
+            type_id: MEMORY_TYPE_CONVENTIONAL,
+            physical_start: 0x10_0000,
+            virtual_start: 0x10_0000,
+            number_of_pages: 64,
+            attribute: 0,
+        }];
+        let mut tracker = FrameTracker::from_memory_map(&map, &[], 40).unwrap();
+        let mut bitmap = vec![0u64; tracker.required_bitmap_words()];
+        let pml4 = tracker.alloc_frame(&mut bitmap).unwrap();
+        let frame = tracker.alloc_frame(&mut bitmap).unwrap();
+        let mut tables = BTreeMap::new();
+        tables.insert(pml4, [0u64; PT_ENTRIES]);
+
+        let mut mem = TrackerBackedMem {
+            tracker,
+            bitmap,
+            tables,
+        };
+        let mut root = PageTableRoot::new(pml4, 1u64 << 40).unwrap();
+        let hhdm_va = phys_to_hhdm(frame, 1u64 << 40).unwrap();
+        root.map_page(&mut mem, hhdm_va, frame, PagePerms::KERNEL_RW)
+            .unwrap();
+
+        let va1 = KERNEL_VMAP_BASE + 0x1000;
+        let va2 = KERNEL_VMAP_BASE + 0x2000;
+        root.map_page(&mut mem, va1, frame, PagePerms::KERNEL_RX)
+            .unwrap();
+        root.map_page(&mut mem, va2, frame, PagePerms::KERNEL_RO)
+            .unwrap();
+
+        // Release blocked while 2 mappings exist.
+        assert_eq!(
+            mem.tracker.free_frame(&mut mem.bitmap, frame),
+            Err(FrameError::FrameStillMapped)
+        );
+        // Unmap first; release STILL blocked while va2 remains.
+        root.unmap_page(&mut mem, va1).unwrap();
+        assert_eq!(
+            mem.tracker.free_frame(&mut mem.bitmap, frame),
+            Err(FrameError::FrameStillMapped)
+        );
+        // Unmap second; now release and deterministic reuse succeed.
+        root.unmap_page(&mut mem, va2).unwrap();
+        mem.tracker.free_frame(&mut mem.bitmap, frame).unwrap();
+        assert_eq!(mem.tracker.alloc_frame(&mut mem.bitmap).unwrap(), frame);
     }
 
     #[test]

@@ -891,10 +891,13 @@ fn mm_vmap_unmap_tlb(suite: &mut Suite) {
     let reject_unaligned =
         mm::map_page(vaddr + 8, frame, PagePerms::KERNEL_RW) == Err(MapError::UnalignedVirt);
 
-    // Map RW+NX, reject duplicate, perform real read/write through new mapping.
+    // Map RW+NX, reject duplicate/conflicting alias/premature free, perform real read/write.
     let mapped = mm::map_page(vaddr, frame, PagePerms::KERNEL_RW).is_ok();
     let reject_dup =
         mm::map_page(vaddr, frame, PagePerms::KERNEL_RW) == Err(MapError::AlreadyMapped);
+    let reject_rw_rx_alias = mm::map_page(vaddr + elf::PAGE_SIZE, frame, PagePerms::KERNEL_RX)
+        == Err(MapError::AliasWxConflict);
+    let reject_still_mapped = mm::free_frame(frame) == Err(FrameError::FrameStillMapped);
     let mut rw_ok = false;
     if mapped {
         let sentinel: u64 = 0xCAFE_BABE_1234_5678;
@@ -910,7 +913,7 @@ fn mm_vmap_unmap_tlb(suite: &mut Suite) {
     }
 
     // Unmap (with `invlpg`) and prove real CPU `#PF` on subsequent read.
-    let unmapped_phys = mm::unmap_page(vaddr, true).ok();
+    let unmapped_phys = mm::unmap_page(vaddr).ok();
     let translated_none = mm::translate(vaddr).is_none();
     let pf = test_probes::run_pf_read_probe(vaddr);
     let pf_ok = pf.fired_count == 1
@@ -934,6 +937,8 @@ fn mm_vmap_unmap_tlb(suite: &mut Suite) {
         && reject_unaligned
         && mapped
         && reject_dup
+        && reject_rw_rx_alias
+        && reject_still_mapped
         && rw_ok
         && unmapped_phys == Some(frame)
         && translated_none
@@ -996,14 +1001,25 @@ fn mm_fault_wp_and_wx_alias(suite: &mut Suite) {
         && ro_pf.observed_rip == ro_pf.expected_fault_rip
         && after_val == before_val;
 
-    // 2. Dynamic RO mapping + HHDM alias demotion (W^X across aliases).
+    // 2. Dynamic RO mappings + multi-alias HHDM demotion & policy enforcement.
     let vaddr = KERNEL_VMAP_BASE + 0x20000;
+    let vaddr2 = KERNEL_VMAP_BASE + 0x21000;
+    let vaddr_conflict = KERNEL_VMAP_BASE + 0x22000;
     let Ok(frame) = mm::alloc_frame() else {
         suite.fail("wp-frame-alloc-failed");
         return;
     };
     let hhdm_va = mm::phys_to_virt(frame).unwrap_or(0);
     let mapped = mm::map_page(vaddr, frame, PagePerms::KERNEL_RO).is_ok();
+    let mapped2 = mm::map_page(vaddr2, frame, PagePerms::KERNEL_RO).is_ok();
+    let reject_rw_alias =
+        mm::map_page(vaddr_conflict, frame, PagePerms::KERNEL_RW) == Err(MapError::AliasWxConflict);
+    let reject_promote_rw =
+        mm::protect_page(vaddr, PagePerms::KERNEL_RW) == Err(MapError::AliasWxConflict);
+    let reject_hhdm_protect =
+        mm::protect_page(hhdm_va, PagePerms::KERNEL_RW) == Err(MapError::HhdmPolicyViolation);
+    let reject_hhdm_unmap = mm::unmap_page(hhdm_va) == Err(MapError::HhdmPolicyViolation);
+
     let vmap_pf = test_probes::run_pf_write_probe(vaddr, 0xDEAD_BEEF);
     let hhdm_pf = test_probes::run_pf_write_probe(hhdm_va, 0xDEAD_BEEF);
 
@@ -1016,8 +1032,18 @@ fn mm_fault_wp_and_wx_alias(suite: &mut Suite) {
         && hhdm_pf.cr2 == hhdm_va
         && hhdm_pf.error_code == (PF_ERR_PRESENT | PF_ERR_WRITE);
 
-    // Unmapping with `restore_hhdm_rw = true` restores HHDM writability.
-    let unmapped = mm::unmap_page(vaddr, true) == Ok(frame);
+    // Unmapping only the first protected alias MUST NOT restore HHDM writability
+    // or allow freeing the frame while `vaddr2` still maps `frame`.
+    let unmapped1 = mm::unmap_page(vaddr) == Ok(frame);
+    let hhdm_still_ro_pf = test_probes::run_pf_write_probe(hhdm_va, 0x55AA_55AA);
+    let hhdm_still_ro = hhdm_still_ro_pf.fired_count == 1
+        && hhdm_still_ro_pf.vector == VEC_PF as u64
+        && hhdm_still_ro_pf.cr2 == hhdm_va
+        && hhdm_still_ro_pf.error_code == (PF_ERR_PRESENT | PF_ERR_WRITE);
+    let reject_free_mid = mm::free_frame(frame) == Err(FrameError::FrameStillMapped);
+
+    // Unmapping the final protected alias restores HHDM writability and allows free.
+    let unmapped2 = mm::unmap_page(vaddr2) == Ok(frame);
     let hhdm_restored = test_probes::run_pf_write_probe(hhdm_va, 0x55AA_55AA).fired_count == 0;
     let freed = mm::free_frame(frame).is_ok();
 
@@ -1025,10 +1051,25 @@ fn mm_fault_wp_and_wx_alias(suite: &mut Suite) {
     serial::print_hex(ro_pf.error_code);
     serial::kv_hex(" vmap_err", vmap_pf.error_code);
     serial::kv_hex(" hhdm_err", hhdm_pf.error_code);
+    serial::kv_hex(" hhdm_mid_err", hhdm_still_ro_pf.error_code);
     serial::kv(" hhdm_restored", hhdm_restored as u64);
     serial::print("\n");
 
-    let ok = ro_ok && mapped && vmap_ok && hhdm_ok && unmapped && hhdm_restored && freed;
+    let ok = ro_ok
+        && mapped
+        && mapped2
+        && reject_rw_alias
+        && reject_promote_rw
+        && reject_hhdm_protect
+        && reject_hhdm_unmap
+        && vmap_ok
+        && hhdm_ok
+        && unmapped1
+        && hhdm_still_ro
+        && reject_free_mid
+        && unmapped2
+        && hhdm_restored
+        && freed;
     suite.check(
         ok,
         if ok {
@@ -1063,9 +1104,13 @@ fn mm_fault_nx_enforce(suite: &mut Suite) {
         && nx_pf.observed_rip == vaddr
         && nx_pf.error_code == (PF_ERR_PRESENT | PF_ERR_IFETCH);
 
-    // 2. Flip to RX (which also demotes HHDM to RO+NX): execution succeeds AND
-    //    writes through BOTH `vaddr` and `hhdm_va` trap with `#PF(P=1, W=1)`.
+    // 2. Flip to RX (which also demotes HHDM to RO+NX): execution succeeds,
+    //    writes through BOTH `vaddr` and `hhdm_va` trap with `#PF(P=1, W=1)`,
+    //    and conflicting RW alias / premature free are rejected.
     let flipped_rx = mm::protect_page(vaddr, PagePerms::KERNEL_RX).is_ok();
+    let reject_rx_rw_alias = mm::map_page(vaddr + elf::PAGE_SIZE, frame, PagePerms::KERNEL_RW)
+        == Err(MapError::AliasWxConflict);
+    let reject_rx_free = mm::free_frame(frame) == Err(FrameError::FrameStillMapped);
     let rx_exec = test_probes::run_pf_exec_probe(vaddr);
     let rx_exec_ok = rx_exec.fired_count == 0;
     let rx_write_pf = test_probes::run_pf_write_probe(vaddr, 0x90);
@@ -1075,7 +1120,7 @@ fn mm_fault_nx_enforce(suite: &mut Suite) {
         && rx_hhdm_pf.fired_count == 1
         && rx_hhdm_pf.error_code == (PF_ERR_PRESENT | PF_ERR_WRITE);
 
-    let unmapped = mm::unmap_page(vaddr, true) == Ok(frame);
+    let unmapped = mm::unmap_page(vaddr) == Ok(frame);
     let freed = mm::free_frame(frame).is_ok();
 
     serial::print("# pf-probe kind=nx-enforce nx_err=");
@@ -1085,7 +1130,15 @@ fn mm_fault_nx_enforce(suite: &mut Suite) {
     serial::kv_hex(" rx_hhdm_err", rx_hhdm_pf.error_code);
     serial::print("\n");
 
-    let ok = mapped_rw && nx_ok && flipped_rx && rx_exec_ok && wx_locked && unmapped && freed;
+    let ok = mapped_rw
+        && nx_ok
+        && flipped_rx
+        && reject_rx_rw_alias
+        && reject_rx_free
+        && rx_exec_ok
+        && wx_locked
+        && unmapped
+        && freed;
     suite.check(
         ok,
         if ok {
@@ -1098,20 +1151,39 @@ fn mm_fault_nx_enforce(suite: &mut Suite) {
 
 fn mm_kernel_heap(suite: &mut Suite, mem: &MemorySummary) {
     suite.begin("mm-kernel-heap");
-    // 1. Exercise Rust `alloc` (`Box` and `Vec`) on the bounded kernel heap.
+    // 1. Exercise multiple simultaneous live Rust `alloc` allocations (`Box`
+    //    and `Vec`) surviving interleaved allocations, integrity checks, and
+    //    deallocations via `RawHeapMemory`.
     let alloc_ok = {
-        let b = Box::new(0x1357_2468_9ACE_BDF0u64);
-        let b_addr = (&*b as *const u64) as u64;
-        let in_heap = b_addr >= mem.heap_base && b_addr < mem.heap_base + mem.heap_size;
-        let mut v: Vec<u64> = Vec::with_capacity(256);
+        let mut b1 = Box::new(0x1357_2468_9ACE_BDF0u64);
+        let b1_addr = (&*b1 as *const u64) as u64;
+        let in_heap = b1_addr >= mem.heap_base && b1_addr < mem.heap_base + mem.heap_size;
+        let mut v1: Vec<u64> = Vec::with_capacity(256);
         for i in 0..256u64 {
-            v.push(i.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            v1.push(i.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         }
-        let vec_ok = v.len() == 256
-            && v.iter()
+        // Interleave a second live Vec + Box, mutate b1, verify heap integrity,
+        // drop the middle allocation, and confirm b1 & v1 remain intact.
+        let b2 = Box::new([0x5Au8; 128]);
+        let mut v2: Vec<u32> = Vec::with_capacity(64);
+        for i in 0..64u32 {
+            v2.push(i ^ 0xA5A5_5A5A);
+        }
+        *b1 ^= 0x00FF_00FF_00FF_00FF;
+        let mid_ok = mm::heap_verify_integrity().is_ok()
+            && b2.iter().all(|&x| x == 0x5A)
+            && v2
+                .iter()
+                .enumerate()
+                .all(|(i, &x)| x == (i as u32) ^ 0xA5A5_5A5A);
+        drop(b2);
+        drop(v2);
+        let vec_ok = v1.len() == 256
+            && v1
+                .iter()
                 .enumerate()
                 .all(|(i, &x)| x == (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        in_heap && *b == 0x1357_2468_9ACE_BDF0 && vec_ok
+        in_heap && mid_ok && *b1 == (0x1357_2468_9ACE_BDF0u64 ^ 0x00FF_00FF_00FF_00FF) && vec_ok
     };
 
     // 2. Aligned allocations (64, 256, 4096 B), explicit exhaustion, dealloc,
