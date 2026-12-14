@@ -52,12 +52,14 @@ pub fn cross_check_for(
         ("panic", TestBehavior::PanicProbe) if has_test_exit => Ok(()),
         ("fatalexc", TestBehavior::FatalExceptionProbe) if has_test_exit => Ok(()),
         ("doublefault", TestBehavior::DoubleFaultProbe) if has_test_exit => Ok(()),
+        ("guardfault", TestBehavior::GuardPageProbe) if has_test_exit => Ok(()),
         ("qualify", _)
         | ("fault", _)
         | ("hang", _)
         | ("panic", _)
         | ("fatalexc", _)
         | ("doublefault", _)
+        | ("guardfault", _)
             if !has_test_exit =>
         {
             Err("test-exit-not-compiled")
@@ -67,6 +69,7 @@ pub fn cross_check_for(
         ("panic", _) => Err("behavior-not-panic-probe"),
         ("fatalexc", _) => Err("behavior-not-fatal-exception-probe"),
         ("doublefault", _) => Err("behavior-not-double-fault-probe"),
+        ("guardfault", _) => Err("behavior-not-guard-page-probe"),
         _ => Err("unknown-build-kind"),
     }
 }
@@ -81,6 +84,7 @@ pub fn required_behavior(kind: &str) -> Result<TestBehavior, &'static str> {
         "panic" => Ok(TestBehavior::PanicProbe),
         "fatalexc" => Ok(TestBehavior::FatalExceptionProbe),
         "doublefault" => Ok(TestBehavior::DoubleFaultProbe),
+        "guardfault" => Ok(TestBehavior::GuardPageProbe),
         _ => Err("unknown-build-kind"),
     }
 }
@@ -99,6 +103,7 @@ mod tests {
             "fault",
             "fatalexc",
             "doublefault",
+            "guardfault",
         ] {
             assert!(required_behavior(kind).is_ok(), "{kind}");
         }
@@ -114,6 +119,10 @@ mod tests {
         assert_eq!(
             required_behavior("doublefault"),
             Ok(TestBehavior::DoubleFaultProbe)
+        );
+        assert_eq!(
+            required_behavior("guardfault"),
+            Ok(TestBehavior::GuardPageProbe)
         );
         assert!(required_behavior("").is_err());
     }
@@ -143,6 +152,10 @@ mod tests {
         );
         assert_eq!(
             cross_check_for("normal", false, TestBehavior::DoubleFaultProbe),
+            Err("behavior-not-normal")
+        );
+        assert_eq!(
+            cross_check_for("normal", false, TestBehavior::GuardPageProbe),
             Err("behavior-not-normal")
         );
         // Test-only builds require test-exit and their exact behaviour.
@@ -186,6 +199,18 @@ mod tests {
         assert_eq!(
             cross_check_for("doublefault", true, TestBehavior::FatalExceptionProbe),
             Err("behavior-not-double-fault-probe")
+        );
+        assert_eq!(
+            cross_check_for("guardfault", false, TestBehavior::GuardPageProbe),
+            Err("test-exit-not-compiled")
+        );
+        assert_eq!(
+            cross_check_for("guardfault", true, TestBehavior::GuardPageProbe),
+            Ok(())
+        );
+        assert_eq!(
+            cross_check_for("guardfault", true, TestBehavior::Qualify),
+            Err("behavior-not-guard-page-probe")
         );
     }
 }

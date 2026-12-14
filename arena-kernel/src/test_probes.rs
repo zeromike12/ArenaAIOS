@@ -5,7 +5,7 @@
 //! production binary.
 
 use crate::arch;
-use crate::idt::{TrapFrame, VEC_BP, VEC_GP};
+use crate::idt::{TrapFrame, VEC_BP, VEC_GP, VEC_PF};
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU8, Ordering};
 
@@ -21,6 +21,8 @@ pub const INVALID_GDT_SELECTOR: u16 = 0x28;
 const PROBE_NONE: u8 = 0;
 const PROBE_BP: u8 = 1;
 const PROBE_GP: u8 = 2;
+const PROBE_PF_DATA: u8 = 3;
+const PROBE_PF_EXEC: u8 = 4;
 
 static ARMED_PROBE: AtomicU8 = AtomicU8::new(PROBE_NONE);
 
@@ -32,6 +34,7 @@ struct ProbeState {
     observed_vector: u64,
     observed_error_code: u64,
     observed_rip: u64,
+    observed_cr2: u64,
     observed_cs: u64,
     observed_rflags: u64,
     handler_df_was_clear: bool,
@@ -45,6 +48,7 @@ impl ProbeState {
         observed_vector: 0,
         observed_error_code: 0,
         observed_rip: 0,
+        observed_cr2: 0,
         observed_cs: 0,
         observed_rflags: 0,
         handler_df_was_clear: false,
@@ -53,7 +57,7 @@ impl ProbeState {
 
 struct ProbeCell(UnsafeCell<ProbeState>);
 
-// SAFETY: P01 is single-CPU (`-smp 1`) and probes are armed/read strictly
+// SAFETY: P01/P02 is single-CPU (`-smp 1`) and probes are armed/read strictly
 // around synchronous single-threaded guest test instructions.
 unsafe impl Sync for ProbeCell {}
 
@@ -97,6 +101,23 @@ pub struct GpProbeResult {
     pub expected_fault_rip: u64,
     /// Live `DS` selector after recovery (must remain `KERNEL_DS`).
     pub ds_after: u16,
+}
+
+/// Result of a recoverable hardware `#PF` (vector 14) guest probe.
+#[derive(Clone, Copy)]
+pub struct PfProbeResult {
+    /// Number of times `#PF` fired (`1` when fault expected, `0` when permitted).
+    pub fired_count: u32,
+    /// Captured vector (`14` when fired).
+    pub vector: u64,
+    /// Captured CPU-pushed `#PF` error code (`P`, `W/R`, `U/S`, `RSVD`, `I/D`).
+    pub error_code: u64,
+    /// Captured `CR2` faulting linear address.
+    pub cr2: u64,
+    /// Captured faulting `RIP`.
+    pub observed_rip: u64,
+    /// Expected faulting `RIP` (faulting instruction or NX target address).
+    pub expected_fault_rip: u64,
 }
 
 /// Called from `traps::arena_trap_dispatch` ONLY under `test-exit`.
@@ -146,6 +167,53 @@ pub fn try_handle_recoverable(frame: &mut TrapFrame) -> bool {
                 false
             }
         }
+        (PROBE_PF_DATA, VEC_PF) => {
+            let cr2 = arch::read_cr2();
+            // SAFETY: single-CPU synchronous `#PF` while data probe is armed.
+            let (expected_rip, resume_rip) = unsafe {
+                let s = &mut *PROBE_STATE.0.get();
+                s.fired_count = s.fired_count.saturating_add(1);
+                s.observed_vector = frame.vector;
+                s.observed_error_code = frame.error_code;
+                s.observed_rip = frame.rip;
+                s.observed_cr2 = cr2;
+                s.observed_cs = frame.cs;
+                s.observed_rflags = frame.rflags;
+                (s.expected_fault_rip, s.resume_rip)
+            };
+            ARMED_PROBE.store(PROBE_NONE, Ordering::Release);
+            if frame.rip == expected_rip && resume_rip != 0 {
+                frame.rip = resume_rip;
+                true
+            } else {
+                false
+            }
+        }
+        (PROBE_PF_EXEC, VEC_PF) => {
+            let cr2 = arch::read_cr2();
+            // SAFETY: single-CPU synchronous `#PF` on `call rdi` target while
+            // NX probe is armed; `call` pushed 8-byte return address onto RSP.
+            let (expected_rip, resume_rip) = unsafe {
+                let s = &mut *PROBE_STATE.0.get();
+                s.fired_count = s.fired_count.saturating_add(1);
+                s.observed_vector = frame.vector;
+                s.observed_error_code = frame.error_code;
+                s.observed_rip = frame.rip;
+                s.observed_cr2 = cr2;
+                s.observed_cs = frame.cs;
+                s.observed_rflags = frame.rflags;
+                (s.expected_fault_rip, s.resume_rip)
+            };
+            ARMED_PROBE.store(PROBE_NONE, Ordering::Release);
+            if frame.rip == expected_rip && resume_rip != 0 {
+                // Pop the return address pushed by `call rdi` and resume cleanly.
+                frame.rsp = frame.rsp.wrapping_add(8);
+                frame.rip = resume_rip;
+                true
+            } else {
+                false
+            }
+        }
         _ => false,
     }
 }
@@ -168,11 +236,53 @@ arena_test_gp_fault_rip:
 arena_test_gp_resume_rip:
     ret
     .size arena_test_trigger_gp_asm, . - arena_test_trigger_gp_asm
+
+    .global arena_test_pf_read_fault_rip
+    .hidden arena_test_pf_read_fault_rip
+    .global arena_test_pf_read_resume_rip
+    .hidden arena_test_pf_read_resume_rip
+    .global arena_test_pf_read_asm
+    .hidden arena_test_pf_read_asm
+    .type arena_test_pf_read_asm, @function
+arena_test_pf_read_asm:
+arena_test_pf_read_fault_rip:
+    mov rax, qword ptr [rdi]
+arena_test_pf_read_resume_rip:
+    ret
+    .size arena_test_pf_read_asm, . - arena_test_pf_read_asm
+
+    .global arena_test_pf_write_fault_rip
+    .hidden arena_test_pf_write_fault_rip
+    .global arena_test_pf_write_resume_rip
+    .hidden arena_test_pf_write_resume_rip
+    .global arena_test_pf_write_asm
+    .hidden arena_test_pf_write_asm
+    .type arena_test_pf_write_asm, @function
+arena_test_pf_write_asm:
+arena_test_pf_write_fault_rip:
+    mov qword ptr [rdi], rsi
+arena_test_pf_write_resume_rip:
+    ret
+    .size arena_test_pf_write_asm, . - arena_test_pf_write_asm
+
+    .global arena_test_pf_exec_resume_rip
+    .hidden arena_test_pf_exec_resume_rip
+    .global arena_test_pf_exec_asm
+    .hidden arena_test_pf_exec_asm
+    .type arena_test_pf_exec_asm, @function
+arena_test_pf_exec_asm:
+    call rdi
+arena_test_pf_exec_resume_rip:
+    ret
+    .size arena_test_pf_exec_asm, . - arena_test_pf_exec_asm
     "#
 );
 
 extern "C" {
     fn arena_test_trigger_gp_asm();
+    fn arena_test_pf_read_asm(addr: u64) -> u64;
+    fn arena_test_pf_write_asm(addr: u64, val: u64);
+    fn arena_test_pf_exec_asm(target: u64);
 }
 
 /// Execute a genuine `int3` breakpoint trap, verifying vector, exact RIP,
@@ -331,6 +441,142 @@ pub fn trigger_hardware_double_fault() -> ! {
             "hlt",
             "jmp 2b",
             bad_rsp = in(reg) NON_CANONICAL_TEST_RSP,
+            options(noreturn)
+        );
+    }
+}
+
+/// Probe a 64-bit memory read at `addr`, catching any hardware `#PF`.
+#[no_mangle]
+pub fn run_pf_read_probe(addr: u64) -> PfProbeResult {
+    let fault_rip: u64;
+    let resume_rip: u64;
+    // SAFETY: hidden symbols emitted in `.text.test_probes`.
+    unsafe {
+        core::arch::asm!(
+            "lea {fault_rip}, [rip + arena_test_pf_read_fault_rip]",
+            "lea {resume_rip}, [rip + arena_test_pf_read_resume_rip]",
+            fault_rip = out(reg) fault_rip,
+            resume_rip = out(reg) resume_rip,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    // SAFETY: single-CPU synchronous probe setup.
+    unsafe {
+        let mut init = ProbeState::EMPTY;
+        init.expected_fault_rip = fault_rip;
+        init.resume_rip = resume_rip;
+        core::ptr::write(PROBE_STATE.0.get(), init);
+    }
+    ARMED_PROBE.store(PROBE_PF_DATA, Ordering::Release);
+    // SAFETY: deliberate faulting/non-faulting test read caught by `try_handle_recoverable`.
+    let _ = unsafe { arena_test_pf_read_asm(addr) };
+    ARMED_PROBE.store(PROBE_NONE, Ordering::Release);
+    // SAFETY: probe disarmed.
+    let s = unsafe { core::ptr::read(PROBE_STATE.0.get()) };
+    PfProbeResult {
+        fired_count: s.fired_count,
+        vector: s.observed_vector,
+        error_code: s.observed_error_code,
+        cr2: s.observed_cr2,
+        observed_rip: s.observed_rip,
+        expected_fault_rip: fault_rip,
+    }
+}
+
+/// Probe a 64-bit memory write `*addr = val`, catching any hardware `#PF`.
+#[no_mangle]
+pub fn run_pf_write_probe(addr: u64, val: u64) -> PfProbeResult {
+    let fault_rip: u64;
+    let resume_rip: u64;
+    // SAFETY: hidden symbols emitted in `.text.test_probes`.
+    unsafe {
+        core::arch::asm!(
+            "lea {fault_rip}, [rip + arena_test_pf_write_fault_rip]",
+            "lea {resume_rip}, [rip + arena_test_pf_write_resume_rip]",
+            fault_rip = out(reg) fault_rip,
+            resume_rip = out(reg) resume_rip,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    // SAFETY: single-CPU synchronous probe setup.
+    unsafe {
+        let mut init = ProbeState::EMPTY;
+        init.expected_fault_rip = fault_rip;
+        init.resume_rip = resume_rip;
+        core::ptr::write(PROBE_STATE.0.get(), init);
+    }
+    ARMED_PROBE.store(PROBE_PF_DATA, Ordering::Release);
+    // SAFETY: deliberate faulting/non-faulting test write caught by `try_handle_recoverable`.
+    unsafe { arena_test_pf_write_asm(addr, val) };
+    ARMED_PROBE.store(PROBE_NONE, Ordering::Release);
+    // SAFETY: probe disarmed.
+    let s = unsafe { core::ptr::read(PROBE_STATE.0.get()) };
+    PfProbeResult {
+        fired_count: s.fired_count,
+        vector: s.observed_vector,
+        error_code: s.observed_error_code,
+        cr2: s.observed_cr2,
+        observed_rip: s.observed_rip,
+        expected_fault_rip: fault_rip,
+    }
+}
+
+/// Probe instruction fetch/execution at `target` (which must contain a `ret`
+/// instruction `0xC3` if mapped executable), catching any hardware `#PF`
+/// instruction-fetch fault (`I/D = 1`).
+#[no_mangle]
+pub fn run_pf_exec_probe(target: u64) -> PfProbeResult {
+    let resume_rip: u64;
+    // SAFETY: hidden symbol emitted in `.text.test_probes`.
+    unsafe {
+        core::arch::asm!(
+            "lea {resume_rip}, [rip + arena_test_pf_exec_resume_rip]",
+            resume_rip = out(reg) resume_rip,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    // SAFETY: single-CPU synchronous probe setup.
+    unsafe {
+        let mut init = ProbeState::EMPTY;
+        init.expected_fault_rip = target;
+        init.resume_rip = resume_rip;
+        core::ptr::write(PROBE_STATE.0.get(), init);
+    }
+    ARMED_PROBE.store(PROBE_PF_EXEC, Ordering::Release);
+    // SAFETY: calls `target` which either faults on NX fetch (caught by
+    // `try_handle_recoverable`) or executes `0xC3` (`ret`) when mapped RX.
+    unsafe { arena_test_pf_exec_asm(target) };
+    ARMED_PROBE.store(PROBE_NONE, Ordering::Release);
+    // SAFETY: probe disarmed.
+    let s = unsafe { core::ptr::read(PROBE_STATE.0.get()) };
+    PfProbeResult {
+        fired_count: s.fired_count,
+        vector: s.observed_vector,
+        error_code: s.observed_error_code,
+        cr2: s.observed_cr2,
+        observed_rip: s.observed_rip,
+        expected_fault_rip: target,
+    }
+}
+
+/// Trigger an unrecoverable `#PF` write to the unmapped kernel stack guard page
+/// with NO recovery hook armed.
+///
+/// Used exclusively by the `guardfault` (`x2`) negative-containment image.
+#[no_mangle]
+pub fn trigger_fatal_guard_page(guard_addr: u64) -> ! {
+    ARMED_PROBE.store(PROBE_NONE, Ordering::Release);
+    // SAFETY: deliberate unmapped guard-page write in test-only negative image
+    // after kernel page tables are active; CPU raises fatal `#PF(error=0x2, cr2=guard_addr)`.
+    unsafe {
+        core::arch::asm!(
+            "cli",
+            "mov qword ptr [rdi], 0xdead",
+            "2:",
+            "hlt",
+            "jmp 2b",
+            in("rdi") guard_addr,
             options(noreturn)
         );
     }

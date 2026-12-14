@@ -61,6 +61,25 @@ pub fn ist1_bounds() -> (u64, u64) {
     (bottom, top)
 }
 
+/// Explicit `(start, end)` byte ranges for static GDT, TSS, IDT, and IST1
+/// stack so P02 physical reservations and pre-CR3 validation check them
+/// directly.
+pub fn table_byte_ranges() -> [(u64, u64); 4] {
+    let gdt = KERNEL_GDT.get() as u64;
+    let tss = KERNEL_TSS.get() as u64;
+    let idt = KERNEL_IDT.get() as u64;
+    let (ist_bottom, ist_top) = ist1_bounds();
+    [
+        (gdt, gdt + core::mem::size_of::<[u64; GDT_QWORDS]>() as u64),
+        (tss, tss + core::mem::size_of::<Tss64>() as u64),
+        (
+            idt,
+            idt + core::mem::size_of::<[IdtEntry; IDT_ENTRIES]>() as u64,
+        ),
+        (ist_bottom, ist_top),
+    ]
+}
+
 /// Install the kernel-owned 64-bit GDT, 64-bit TSS, IST1 stack, and reload
 /// `CS`, `DS`/`ES`/`SS`, `FS`/`GS`, and `TR`.
 ///

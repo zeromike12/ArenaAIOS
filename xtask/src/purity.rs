@@ -27,7 +27,7 @@ use crate::sys;
 use std::path::Path;
 
 /// Strings that must never appear in the production kernel image.
-pub const FORBIDDEN_KERNEL_STRINGS: [&str; 11] = [
+pub const FORBIDDEN_KERNEL_STRINGS: [&str; 15] = [
     "ARENAOS-TEST-BEGIN",
     "ARENAOS-TEST-PASS",
     "ARENAOS-TEST-FAIL",
@@ -39,6 +39,10 @@ pub const FORBIDDEN_KERNEL_STRINGS: [&str; 11] = [
     "isa-debug-exit",
     "# bp-probe",
     "# gp-probe",
+    "# pf-probe",
+    "# mm-cr3",
+    "# mm-phys",
+    "# mm-heap",
 ];
 
 /// Strings that must never appear in the production loader image.
@@ -82,18 +86,26 @@ pub const FORBIDDEN_KERNEL_LINES: [&str; 6] = [
 
 /// Symbols that must never exist in the production kernel ELF (test exits,
 /// test boot paths, and test-only exception triggers/recovery hooks).
-pub const FORBIDDEN_KERNEL_SYMBOLS: [&str; 11] = [
+pub const FORBIDDEN_KERNEL_SYMBOLS: [&str; 19] = [
     "test_exit",
     "qualification_boot",
     "hang_boot",
     "fatal_exception_boot",
     "double_fault_boot",
+    "guard_page_boot",
     "try_handle_recoverable",
     "run_bp_probe",
     "run_gp_error_code_probe",
+    "run_pf_read_probe",
+    "run_pf_write_probe",
+    "run_pf_exec_probe",
     "trigger_fatal_invalid_opcode",
     "trigger_hardware_double_fault",
+    "trigger_fatal_guard_page",
     "arena_test_trigger_gp_asm",
+    "arena_test_pf_read_asm",
+    "arena_test_pf_write_asm",
+    "arena_test_pf_exec_asm",
 ];
 
 /// Result of a purity check.

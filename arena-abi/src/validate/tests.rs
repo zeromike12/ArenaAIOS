@@ -287,8 +287,8 @@ fn rejects_bad_flags() {
 #[test]
 fn rejects_bad_variant_and_behavior() {
     expect_err(|i| i.boot_variant = 9, HandoffError::BadVariant);
-    expect_err(|i| i.test_behavior = 6, HandoffError::BadTestBehavior);
     expect_err(|i| i.test_behavior = 7, HandoffError::BadTestBehavior);
+    expect_err(|i| i.test_behavior = 8, HandoffError::BadTestBehavior);
 }
 
 #[test]
@@ -305,7 +305,7 @@ fn rejects_test_behavior_in_normal_image() {
 
 #[test]
 fn rejects_smuggled_behavior_in_normal_image() {
-    for raw_behavior in [2u32, 3, 4, 5] {
+    for raw_behavior in [2u32, 3, 4, 5, 6] {
         let mut arena = Arena::new(ARENA_SIZE);
         let mut info = valid_boot_info(&mut arena);
         info.boot_variant = crate::BOOT_VARIANT_NORMAL;

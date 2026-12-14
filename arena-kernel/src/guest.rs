@@ -21,16 +21,25 @@ use crate::cpu::{
     KERNEL_CS, KERNEL_DS, KERNEL_TSS_SELECTOR, TSS64_TYPE_BUSY,
 };
 use crate::cpu_tables;
+use crate::heap::HeapError;
 use crate::idt::{
     stub_address, GATE_TYPE_INTERRUPT64, IDT_ENTRIES, IDT_LIMIT, TRAP_STUB_STRIDE, VEC_BP, VEC_DF,
-    VEC_GP, VEC_TIMER,
+    VEC_GP, VEC_PF, VEC_TIMER,
 };
+use crate::mm::{self, MemorySummary};
+use crate::paging::{
+    MapError, MemoryType, PagePerms, CR0_WP, EFER_NXE, KERNEL_VMAP_BASE, MSR_IA32_EFER,
+    PF_ERR_IFETCH, PF_ERR_PRESENT, PF_ERR_WRITE, PTE_ADDR_MASK,
+};
+use crate::phys::{FrameError, FrameState};
 use crate::runtime;
 use crate::serial;
 use crate::sha256;
 use crate::test_probes;
 use crate::timer;
 use crate::traps;
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 use arena_abi::elf;
 use arena_abi::handoff::{
     BootInfo, MemoryDescriptor, SegmentRecord, ABI_VERSION, BOOT_INFO_SIZE, FLAG_BOOT_VARIANT_VALID,
@@ -157,13 +166,26 @@ pub fn run_all(suite: &mut Suite, info: &BootInfo) {
     framework_selfcheck(suite);
     malformed_rejection(suite, info);
 
-    // ---- P01 CPU tables, exceptions, and periodic timer --------------------
+    // ---- P01 CPU tables & P02 kernel-owned physical/virtual memory ---------
     runtime::init_cpu_and_interrupts();
+    let mem = mm::init_memory(info);
+
+    // P01 live CPU, exception, and periodic timer assertions run AFTER the
+    // P02 CR3 transition to prove full post-switch functionality.
     cpu_gdt_tss_installed(suite);
     cpu_idt_installed(suite);
     exception_recoverable_bp(suite);
     exception_error_code_gp(suite);
     timer_periodic_ticks(suite);
+
+    // ---- P02 physical allocator, 4-level paging, W^X/NX/guard, heap --------
+    mm_cr3_activated(suite, info, &mem);
+    mm_phys_alloc_zero_reuse(suite, info, &mem);
+    mm_vmap_unmap_tlb(suite);
+    mm_fault_guard_page(suite, &mem);
+    mm_fault_wp_and_wx_alias(suite);
+    mm_fault_nx_enforce(suite);
+    mm_kernel_heap(suite, &mem);
 
     let (passed, failed) = suite.totals();
     serial::print("# suite-totals passed=");
@@ -650,6 +672,519 @@ fn timer_periodic_ticks(suite: &mut Suite) {
             "pit-irq0-monotonic-ticks-verified"
         } else {
             "timer-ticks-failed"
+        },
+    );
+}
+
+fn mm_cr3_activated(suite: &mut Suite, info: &BootInfo, mem: &MemorySummary) {
+    suite.begin("mm-cr3-activated");
+    let live_cr3 = arch::read_cr3() & PTE_ADDR_MASK;
+    let cr0_wp = (arch::read_cr0() & CR0_WP) != 0;
+    // SAFETY: `IA32_EFER` is architectural in long mode.
+    let efer_nxe = (unsafe { arch::rdmsr(MSR_IA32_EFER) } & EFER_NXE) != 0;
+    let cr3_owned = mm::frame_state(mem.new_cr3) == FrameState::Allocated;
+    let old_cr3_reserved = mm::frame_state(mem.old_cr3) == FrameState::Reserved;
+
+    let code_va = mm_cr3_activated as *const () as u64;
+    let ro_va = &mm::RODATA_SENTINEL as *const u64 as u64;
+    let rsp_va = arch::read_rsp();
+
+    let code_ok = mm::translate(code_va)
+        .map(|t| t.phys == code_va && !t.writable && t.executable && !t.user)
+        .unwrap_or(false)
+        && mm::verify_no_writable_hhdm_alias(code_va) == Ok(true);
+    let ro_ok = mm::translate(ro_va)
+        .map(|t| t.phys == ro_va && !t.writable && !t.executable && !t.user)
+        .unwrap_or(false)
+        && mm::verify_no_writable_hhdm_alias(ro_va) == Ok(true);
+    let stack_ok = mm::translate(rsp_va)
+        .map(|t| t.phys == rsp_va && t.writable && !t.executable && !t.user)
+        .unwrap_or(false);
+    let guards_unmapped = mm::translate(0).is_none()
+        && mm::translate(mem.stack_guard_addr).is_none()
+        && mm::translate(mem.heap_guard_low).is_none()
+        && mm::translate(mem.heap_guard_high).is_none();
+    let fb_ok = if info.framebuffer_present == 1 {
+        mm::translate(info.framebuffer.address)
+            .map(|t| {
+                t.phys == info.framebuffer.address
+                    && t.writable
+                    && !t.executable
+                    && !t.user
+                    && t.cache_disable
+            })
+            .unwrap_or(false)
+    } else {
+        true
+    };
+
+    serial::print("# mm-cr3 live=");
+    serial::print_hex(live_cr3);
+    serial::kv_hex(" old", mem.old_cr3);
+    serial::kv(" cr0_wp", cr0_wp as u64);
+    serial::kv(" efer_nxe", efer_nxe as u64);
+    serial::kv(" inherited_pt", mem.inherited_pt_frames);
+    serial::kv(" kernel_pt", mem.kernel_pt_frames);
+    serial::print("\n");
+
+    let ok = live_cr3 == mem.new_cr3
+        && mem.new_cr3 != mem.old_cr3
+        && cr0_wp
+        && efer_nxe
+        && cr3_owned
+        && old_cr3_reserved
+        && mem.inherited_pt_frames >= 1
+        && code_ok
+        && ro_ok
+        && stack_ok
+        && guards_unmapped
+        && fb_ok;
+
+    suite.check(
+        ok,
+        if ok {
+            "kernel-cr3-wx-guards-verified"
+        } else {
+            "kernel-cr3-check-failed"
+        },
+    );
+}
+
+fn mm_phys_alloc_zero_reuse(suite: &mut Suite, info: &BootInfo, mem: &MemorySummary) {
+    suite.begin("mm-phys-alloc-zero-reuse");
+    let before = mm::phys_stats();
+
+    let mut frames = [0u64; 8];
+    let mut alloc_ok = true;
+    let mut zero_on_alloc = true;
+    for slot in &mut frames {
+        match mm::alloc_frame() {
+            Ok(p) => {
+                *slot = p;
+                if let Some(va) = mm::phys_to_virt(p) {
+                    // SAFETY: newly allocated managed frame mapped RW+NX in HHDM.
+                    let bytes = unsafe {
+                        core::slice::from_raw_parts(va as *const u8, elf::PAGE_SIZE as usize)
+                    };
+                    if bytes.iter().any(|&b| b != 0) {
+                        zero_on_alloc = false;
+                    }
+                } else {
+                    alloc_ok = false;
+                }
+            }
+            Err(_) => {
+                alloc_ok = false;
+                break;
+            }
+        }
+    }
+
+    // Verify pairwise distinctness.
+    let mut distinct = true;
+    for i in 0..frames.len() {
+        for j in (i + 1)..frames.len() {
+            if frames[i] == frames[j] {
+                distinct = false;
+            }
+        }
+    }
+
+    // Poison frame[0], free it, verify double-free and reserved-frame rejections,
+    // then reallocate and confirm reuse + zeroing before reassignment.
+    let mut reuse_zeroed = false;
+    let mut invalid_frees_ok = false;
+    if alloc_ok {
+        let f0 = frames[0];
+        if let Some(va0) = mm::phys_to_virt(f0) {
+            // SAFETY: exclusive ownership of `f0` via HHDM.
+            unsafe {
+                core::ptr::write_bytes(va0 as *mut u8, 0xA5, elf::PAGE_SIZE as usize);
+            }
+        }
+        let free0 = mm::free_frame(f0);
+        let dbl = mm::free_frame(f0);
+        let res_zero = mm::free_frame(0);
+        let res_img = mm::free_frame(info.kernel.load_address);
+        let res_old_cr3 = mm::free_frame(mem.old_cr3);
+        let res_meta = mm::free_frame(mem.meta_phys);
+        let res_guard = mm::free_frame(mem.stack_guard_addr);
+        let unaligned = mm::free_frame(f0 + 7);
+        invalid_frees_ok = free0.is_ok()
+            && dbl == Err(FrameError::DoubleFree)
+            && res_zero == Err(FrameError::ReservedFrame)
+            && res_img == Err(FrameError::ReservedFrame)
+            && res_old_cr3 == Err(FrameError::ReservedFrame)
+            && res_meta == Err(FrameError::ReservedFrame)
+            && res_guard == Err(FrameError::ReservedFrame)
+            && unaligned == Err(FrameError::Unaligned);
+
+        if let Ok(reused) = mm::alloc_frame() {
+            frames[0] = reused;
+            if let Some(va) = mm::phys_to_virt(reused) {
+                // SAFETY: freshly reassigned frame mapped RW+NX in HHDM.
+                let bytes = unsafe {
+                    core::slice::from_raw_parts(va as *const u8, elf::PAGE_SIZE as usize)
+                };
+                reuse_zeroed = reused == f0 && bytes.iter().all(|&b| b == 0);
+            }
+        }
+    }
+
+    // Release all temporary frames and confirm exact free-count accounting.
+    let mut cleanup_ok = true;
+    for &p in &frames {
+        if p != 0 && mm::free_frame(p).is_err() {
+            cleanup_ok = false;
+        }
+    }
+    let after = mm::phys_stats();
+    let accounting_ok = after.free_frames == before.free_frames
+        && after.allocated_frames == before.allocated_frames;
+
+    serial::print("# mm-phys free_before=");
+    serial::print_u64(before.free_frames);
+    serial::kv(" free_after", after.free_frames);
+    serial::kv(" regions", before.region_count as u64);
+    serial::kv(" meta_bytes", before.metadata_bytes);
+    serial::print("\n");
+
+    let ok = alloc_ok
+        && distinct
+        && zero_on_alloc
+        && invalid_frees_ok
+        && reuse_zeroed
+        && cleanup_ok
+        && accounting_ok;
+    suite.check(
+        ok,
+        if ok {
+            "phys-alloc-zero-reuse-and-invalid-frees-ok"
+        } else {
+            "phys-alloc-check-failed"
+        },
+    );
+}
+
+fn mm_vmap_unmap_tlb(suite: &mut Suite) {
+    suite.begin("mm-vmap-unmap-tlb");
+    let vaddr = KERNEL_VMAP_BASE + 0x10000;
+    let Ok(frame) = mm::alloc_frame() else {
+        suite.fail("vmap-frame-alloc-failed");
+        return;
+    };
+
+    // Negative mapping validations.
+    let reject_wx = mm::map_page(
+        vaddr,
+        frame,
+        PagePerms {
+            writable: true,
+            executable: true,
+            mem_type: MemoryType::NormalWb,
+        },
+    ) == Err(MapError::WxViolation);
+    let reject_null =
+        mm::map_page(0, frame, PagePerms::KERNEL_RW) == Err(MapError::NullPageForbidden);
+    let reject_noncanon = mm::map_page(0x0000_8000_0000_0000, frame, PagePerms::KERNEL_RW)
+        == Err(MapError::NonCanonical);
+    let reject_unaligned =
+        mm::map_page(vaddr + 8, frame, PagePerms::KERNEL_RW) == Err(MapError::UnalignedVirt);
+
+    // Map RW+NX, reject duplicate, perform real read/write through new mapping.
+    let mapped = mm::map_page(vaddr, frame, PagePerms::KERNEL_RW).is_ok();
+    let reject_dup =
+        mm::map_page(vaddr, frame, PagePerms::KERNEL_RW) == Err(MapError::AlreadyMapped);
+    let mut rw_ok = false;
+    if mapped {
+        let sentinel: u64 = 0xCAFE_BABE_1234_5678;
+        // SAFETY: `vaddr` is freshly mapped `RW + NX` to owned frame `frame`.
+        unsafe {
+            core::ptr::write_volatile(vaddr as *mut u64, sentinel);
+            let got = core::ptr::read_volatile(vaddr as *const u64);
+            let hhdm_got = mm::phys_to_virt(frame)
+                .map(|h| core::ptr::read_volatile(h as *const u64))
+                .unwrap_or(0);
+            rw_ok = got == sentinel && hhdm_got == sentinel;
+        }
+    }
+
+    // Unmap (with `invlpg`) and prove real CPU `#PF` on subsequent read.
+    let unmapped_phys = mm::unmap_page(vaddr, true).ok();
+    let translated_none = mm::translate(vaddr).is_none();
+    let pf = test_probes::run_pf_read_probe(vaddr);
+    let pf_ok = pf.fired_count == 1
+        && pf.vector == VEC_PF as u64
+        && pf.cr2 == vaddr
+        && pf.error_code == 0
+        && pf.observed_rip == pf.expected_fault_rip;
+
+    let freed = mm::free_frame(frame).is_ok();
+
+    serial::print("# pf-probe kind=unmapped-tlb fired=");
+    serial::print_u64(pf.fired_count as u64);
+    serial::kv_hex(" cr2", pf.cr2);
+    serial::kv_hex(" err", pf.error_code);
+    serial::kv_hex(" rip", pf.observed_rip);
+    serial::print("\n");
+
+    let ok = reject_wx
+        && reject_null
+        && reject_noncanon
+        && reject_unaligned
+        && mapped
+        && reject_dup
+        && rw_ok
+        && unmapped_phys == Some(frame)
+        && translated_none
+        && pf_ok
+        && freed;
+    suite.check(
+        ok,
+        if ok {
+            "vmap-rw-unmap-invlpg-pf-verified"
+        } else {
+            "vmap-unmap-tlb-failed"
+        },
+    );
+}
+
+fn mm_fault_guard_page(suite: &mut Suite, mem: &MemorySummary) {
+    suite.begin("mm-fault-guard-page");
+    let stack_pf = test_probes::run_pf_write_probe(mem.stack_guard_addr, 0x1122_3344);
+    let heap_pf = test_probes::run_pf_read_probe(mem.heap_guard_low);
+
+    serial::print("# pf-probe kind=guard-pages stack_cr2=");
+    serial::print_hex(stack_pf.cr2);
+    serial::kv_hex(" stack_err", stack_pf.error_code);
+    serial::kv_hex(" heap_cr2", heap_pf.cr2);
+    serial::kv_hex(" heap_err", heap_pf.error_code);
+    serial::print("\n");
+
+    let stack_ok = stack_pf.fired_count == 1
+        && stack_pf.vector == VEC_PF as u64
+        && stack_pf.cr2 == mem.stack_guard_addr
+        && stack_pf.error_code == PF_ERR_WRITE
+        && stack_pf.observed_rip == stack_pf.expected_fault_rip;
+    let heap_ok = heap_pf.fired_count == 1
+        && heap_pf.vector == VEC_PF as u64
+        && heap_pf.cr2 == mem.heap_guard_low
+        && heap_pf.error_code == 0
+        && heap_pf.observed_rip == heap_pf.expected_fault_rip;
+
+    suite.check(
+        stack_ok && heap_ok,
+        if stack_ok && heap_ok {
+            "stack-and-heap-guard-pf-verified"
+        } else {
+            "guard-page-pf-failed"
+        },
+    );
+}
+
+fn mm_fault_wp_and_wx_alias(suite: &mut Suite) {
+    suite.begin("mm-fault-wp-and-wx-alias");
+    // 1. Supervisor write-protection fault (`CR0.WP = 1`) on kernel `.rodata`.
+    let ro_addr = &mm::RODATA_SENTINEL as *const u64 as u64;
+    let before_val = mm::RODATA_SENTINEL;
+    let ro_pf = test_probes::run_pf_write_probe(ro_addr, !before_val);
+    let after_val = mm::RODATA_SENTINEL;
+    let ro_ok = ro_pf.fired_count == 1
+        && ro_pf.vector == VEC_PF as u64
+        && ro_pf.cr2 == ro_addr
+        && ro_pf.error_code == (PF_ERR_PRESENT | PF_ERR_WRITE)
+        && ro_pf.observed_rip == ro_pf.expected_fault_rip
+        && after_val == before_val;
+
+    // 2. Dynamic RO mapping + HHDM alias demotion (W^X across aliases).
+    let vaddr = KERNEL_VMAP_BASE + 0x20000;
+    let Ok(frame) = mm::alloc_frame() else {
+        suite.fail("wp-frame-alloc-failed");
+        return;
+    };
+    let hhdm_va = mm::phys_to_virt(frame).unwrap_or(0);
+    let mapped = mm::map_page(vaddr, frame, PagePerms::KERNEL_RO).is_ok();
+    let vmap_pf = test_probes::run_pf_write_probe(vaddr, 0xDEAD_BEEF);
+    let hhdm_pf = test_probes::run_pf_write_probe(hhdm_va, 0xDEAD_BEEF);
+
+    let vmap_ok = vmap_pf.fired_count == 1
+        && vmap_pf.vector == VEC_PF as u64
+        && vmap_pf.cr2 == vaddr
+        && vmap_pf.error_code == (PF_ERR_PRESENT | PF_ERR_WRITE);
+    let hhdm_ok = hhdm_pf.fired_count == 1
+        && hhdm_pf.vector == VEC_PF as u64
+        && hhdm_pf.cr2 == hhdm_va
+        && hhdm_pf.error_code == (PF_ERR_PRESENT | PF_ERR_WRITE);
+
+    // Unmapping with `restore_hhdm_rw = true` restores HHDM writability.
+    let unmapped = mm::unmap_page(vaddr, true) == Ok(frame);
+    let hhdm_restored = test_probes::run_pf_write_probe(hhdm_va, 0x55AA_55AA).fired_count == 0;
+    let freed = mm::free_frame(frame).is_ok();
+
+    serial::print("# pf-probe kind=wp-and-alias ro_err=");
+    serial::print_hex(ro_pf.error_code);
+    serial::kv_hex(" vmap_err", vmap_pf.error_code);
+    serial::kv_hex(" hhdm_err", hhdm_pf.error_code);
+    serial::kv(" hhdm_restored", hhdm_restored as u64);
+    serial::print("\n");
+
+    let ok = ro_ok && mapped && vmap_ok && hhdm_ok && unmapped && hhdm_restored && freed;
+    suite.check(
+        ok,
+        if ok {
+            "cr0-wp-rodata-and-hhdm-alias-pf-verified"
+        } else {
+            "wp-or-alias-check-failed"
+        },
+    );
+}
+
+fn mm_fault_nx_enforce(suite: &mut Suite) {
+    suite.begin("mm-fault-nx-enforce");
+    let vaddr = KERNEL_VMAP_BASE + 0x30000;
+    let Ok(frame) = mm::alloc_frame() else {
+        suite.fail("nx-frame-alloc-failed");
+        return;
+    };
+    let hhdm_va = mm::phys_to_virt(frame).unwrap_or(0);
+
+    // Write a single valid x86-64 `ret` instruction (`0xC3`) while RW+NX.
+    let mapped_rw = mm::map_page(vaddr, frame, PagePerms::KERNEL_RW).is_ok();
+    if mapped_rw {
+        // SAFETY: `vaddr` is mapped `RW + NX` to owned frame `frame`.
+        unsafe { core::ptr::write_volatile(vaddr as *mut u8, 0xC3) };
+    }
+
+    // 1. Attempting to execute the RW+NX page MUST raise `#PF(P=1, I/D=1)`.
+    let nx_pf = test_probes::run_pf_exec_probe(vaddr);
+    let nx_ok = nx_pf.fired_count == 1
+        && nx_pf.vector == VEC_PF as u64
+        && nx_pf.cr2 == vaddr
+        && nx_pf.observed_rip == vaddr
+        && nx_pf.error_code == (PF_ERR_PRESENT | PF_ERR_IFETCH);
+
+    // 2. Flip to RX (which also demotes HHDM to RO+NX): execution succeeds AND
+    //    writes through BOTH `vaddr` and `hhdm_va` trap with `#PF(P=1, W=1)`.
+    let flipped_rx = mm::protect_page(vaddr, PagePerms::KERNEL_RX).is_ok();
+    let rx_exec = test_probes::run_pf_exec_probe(vaddr);
+    let rx_exec_ok = rx_exec.fired_count == 0;
+    let rx_write_pf = test_probes::run_pf_write_probe(vaddr, 0x90);
+    let rx_hhdm_pf = test_probes::run_pf_write_probe(hhdm_va, 0x90);
+    let wx_locked = rx_write_pf.fired_count == 1
+        && rx_write_pf.error_code == (PF_ERR_PRESENT | PF_ERR_WRITE)
+        && rx_hhdm_pf.fired_count == 1
+        && rx_hhdm_pf.error_code == (PF_ERR_PRESENT | PF_ERR_WRITE);
+
+    let unmapped = mm::unmap_page(vaddr, true) == Ok(frame);
+    let freed = mm::free_frame(frame).is_ok();
+
+    serial::print("# pf-probe kind=nx-enforce nx_err=");
+    serial::print_hex(nx_pf.error_code);
+    serial::kv(" rx_fired", rx_exec.fired_count as u64);
+    serial::kv_hex(" rx_w_err", rx_write_pf.error_code);
+    serial::kv_hex(" rx_hhdm_err", rx_hhdm_pf.error_code);
+    serial::print("\n");
+
+    let ok = mapped_rw && nx_ok && flipped_rx && rx_exec_ok && wx_locked && unmapped && freed;
+    suite.check(
+        ok,
+        if ok {
+            "efer-nxe-ifetch-and-rx-wx-verified"
+        } else {
+            "nx-enforce-check-failed"
+        },
+    );
+}
+
+fn mm_kernel_heap(suite: &mut Suite, mem: &MemorySummary) {
+    suite.begin("mm-kernel-heap");
+    // 1. Exercise Rust `alloc` (`Box` and `Vec`) on the bounded kernel heap.
+    let alloc_ok = {
+        let b = Box::new(0x1357_2468_9ACE_BDF0u64);
+        let b_addr = (&*b as *const u64) as u64;
+        let in_heap = b_addr >= mem.heap_base && b_addr < mem.heap_base + mem.heap_size;
+        let mut v: Vec<u64> = Vec::with_capacity(256);
+        for i in 0..256u64 {
+            v.push(i.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        }
+        let vec_ok = v.len() == 256
+            && v.iter()
+                .enumerate()
+                .all(|(i, &x)| x == (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        in_heap && *b == 0x1357_2468_9ACE_BDF0 && vec_ok
+    };
+
+    // 2. Aligned allocations (64, 256, 4096 B), explicit exhaustion, dealloc,
+    //    coalescing, and reuse.
+    let mut aligned_ok = true;
+    let p64 = mm::heap_try_alloc(128, 64);
+    let p256 = mm::heap_try_alloc(512, 256);
+    let p4096 = mm::heap_try_alloc(4096, 4096);
+    let exhaust = mm::heap_try_alloc((mem.heap_size as usize) + 4096, 16);
+
+    if let (Ok(a), Ok(b), Ok(c)) = (p64, p256, p4096) {
+        aligned_ok &= (a as usize).is_multiple_of(64)
+            && (b as usize).is_multiple_of(256)
+            && (c as usize).is_multiple_of(4096);
+        // SAFETY: exclusively allocated, aligned, non-overlapping heap blocks.
+        unsafe {
+            core::ptr::write_bytes(a, 0x11, 128);
+            core::ptr::write_bytes(b, 0x22, 512);
+            core::ptr::write_bytes(c, 0x33, 4096);
+            aligned_ok &= core::slice::from_raw_parts(a, 128)
+                .iter()
+                .all(|&x| x == 0x11);
+            aligned_ok &= core::slice::from_raw_parts(b, 512)
+                .iter()
+                .all(|&x| x == 0x22);
+            aligned_ok &= core::slice::from_raw_parts(c, 4096)
+                .iter()
+                .all(|&x| x == 0x33);
+        }
+        aligned_ok &= mm::heap_try_dealloc(b, 512, 256).is_ok();
+        aligned_ok &= mm::heap_try_dealloc(a, 128, 64).is_ok();
+        aligned_ok &= mm::heap_try_dealloc(c, 4096, 4096).is_ok();
+    } else {
+        aligned_ok = false;
+    }
+
+    // 3. Verify full coalescing and large reuse after freeing everything.
+    let stats_mid = mm::heap_verify_integrity();
+    let big_size = (mem.heap_size as usize) - 4096;
+    let reuse_ok = match mm::heap_try_alloc(big_size, 64) {
+        Ok(ptr) => mm::heap_try_dealloc(ptr, big_size, 64).is_ok(),
+        Err(_) => false,
+    };
+    let stats_end = mm::heap_verify_integrity();
+
+    let coalesced_ok = matches!(
+        stats_mid,
+        Ok(s) if s.live_allocations == 0 && s.used_bytes == 0 && s.block_count == 1
+    ) && matches!(
+        stats_end,
+        Ok(s) if s.live_allocations == 0 && s.used_bytes == 0 && s.block_count == 1
+    );
+
+    serial::print("# mm-heap base=");
+    serial::print_hex(mem.heap_base);
+    serial::kv(" size", mem.heap_size);
+    serial::kv(" alloc_ok", alloc_ok as u64);
+    serial::kv(" aligned_ok", aligned_ok as u64);
+    serial::kv(" reuse_ok", reuse_ok as u64);
+    serial::kv(" coalesced", coalesced_ok as u64);
+    serial::print("\n");
+
+    let ok = alloc_ok
+        && aligned_ok
+        && exhaust == Err(HeapError::OutOfMemory)
+        && reuse_ok
+        && coalesced_ok;
+    suite.check(
+        ok,
+        if ok {
+            "heap-alloc-aligned-exhaustion-coalesce-verified"
+        } else {
+            "kernel-heap-check-failed"
         },
     );
 }

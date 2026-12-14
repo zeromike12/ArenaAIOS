@@ -71,6 +71,10 @@ pub enum TestBehavior {
     /// non-canonical address before a stack push to trigger a real hardware
     /// `#SS` -> `#DF` escalation and prove IST1 stack-switch containment.
     DoubleFaultProbe,
+    /// Qualification image: install CPU tables and kernel-owned page tables,
+    /// then write directly to the unmapped kernel stack guard page with no
+    /// recovery hook to prove fail-closed `#PF` guard-page containment.
+    GuardPageProbe,
 }
 
 impl TestBehavior {
@@ -83,6 +87,7 @@ impl TestBehavior {
             3 => Some(TestBehavior::PanicProbe),
             4 => Some(TestBehavior::FatalExceptionProbe),
             5 => Some(TestBehavior::DoubleFaultProbe),
+            6 => Some(TestBehavior::GuardPageProbe),
             _ => None,
         }
     }
@@ -96,6 +101,7 @@ impl TestBehavior {
             TestBehavior::PanicProbe => "panic-probe",
             TestBehavior::FatalExceptionProbe => "fatal-exception-probe",
             TestBehavior::DoubleFaultProbe => "double-fault-probe",
+            TestBehavior::GuardPageProbe => "guard-page-probe",
         }
     }
 }

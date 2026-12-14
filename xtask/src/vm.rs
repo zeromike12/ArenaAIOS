@@ -40,7 +40,7 @@ pub const RUNNER_TIMEOUT_STATUS: i32 = 124;
 
 /// One image to build and boot.
 pub struct BootPlan {
-    /// Case id (`q`, `n`, `h`, `p`, `f0`..).
+    /// Case id (`q`, `q512`, `n`, `h`, `p`, `x0`, `x1`, `x2`, `f0`..).
     pub case_id: String,
     /// Loader EFI to put in the image.
     pub loader: PathBuf,
@@ -48,6 +48,8 @@ pub struct BootPlan {
     pub image_name: String,
     /// Deadline for the boot, seconds.
     pub timeout_s: u64,
+    /// Guest VM RAM size in MiB (default 256; also tested at 512 in P02).
+    pub mem_mb: u32,
 }
 
 /// Result of a bounded boot.
@@ -145,7 +147,8 @@ pub fn boot(plan: &BootPlan, art_dir: &Path) -> Result<BootOutcome, String> {
         let _ = std::fs::remove_file(p);
     }
 
-    let machine = "pc,accel=tcg,cpu=max,smp=1,mem=256M";
+    let mem_arg = format!("{}M", plan.mem_mb);
+    let machine = format!("pc,accel=tcg,cpu=max,smp=1,mem={mem_arg}");
     let args: Vec<String> = vec![
         "-machine".into(),
         "pc,accel=tcg".into(),
@@ -154,7 +157,7 @@ pub fn boot(plan: &BootPlan, art_dir: &Path) -> Result<BootOutcome, String> {
         "-smp".into(),
         "1".into(),
         "-m".into(),
-        "256M".into(),
+        mem_arg,
         "-display".into(),
         "none".into(),
         "-drive".into(),

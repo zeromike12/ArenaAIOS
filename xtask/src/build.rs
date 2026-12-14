@@ -99,19 +99,20 @@ fn features_for(kind: &str) -> &'static [&'static str] {
     }
 }
 
-/// Every image kind P01 builds and boots.
+/// Every image kind P02 builds and boots.
 ///
 /// Kinds are *build identities*, not runtime switches. Each one produces its
 /// own kernel ELF and its own loader EFI, both recorded by hash, so a receipt
 /// can never confuse two images. `fault*` kinds differ only in the
 /// `ARENA_FAULT` build constant the loader compiles in.
-pub const KINDS: [&str; 11] = [
+pub const KINDS: [&str; 12] = [
     "normal",
     "qualify",
     "hang",
     "panic",
     "fatalexc",
     "doublefault",
+    "guardfault",
     "fault0",
     "fault1",
     "fault2",
@@ -152,6 +153,7 @@ pub fn case_id(loader_kind: &str) -> &str {
         "panic" => "p",
         "fatalexc" => "x0",
         "doublefault" => "x1",
+        "guardfault" => "x2",
         "fault0" => "f0",
         "fault1" => "f1",
         "fault2" => "f2",
@@ -311,6 +313,7 @@ pub fn build_all(repo: &Path) -> Result<(Artifacts, BuildLog), String> {
         "panic",
         "fatalexc",
         "doublefault",
+        "guardfault",
         "fault",
     ] {
         let k = build_kernel(repo, kind, &mut log)?;
