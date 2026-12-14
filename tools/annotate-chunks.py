@@ -40,7 +40,19 @@ def main(argv):
     except OSError as exc:
         annotate("warning", label, f"cannot read {path}: {exc}")
         return 0
-    chunks = [text[i : i + size] for i in range(0, len(text), size)] or [""]
+    # Split on line boundaries: a chunk that ends mid-line reassembles into a
+    # corrupt patch when the transport re-joins the pieces.
+    chunks = []
+    current = ""
+    for line in text.splitlines(keepends=True):
+        if current and len(current) + len(line) > size:
+            chunks.append(current)
+            current = ""
+        current += line
+    if current:
+        chunks.append(current)
+    if not chunks:
+        chunks = [""]
     if first == 1:
         annotate(
             "notice",
