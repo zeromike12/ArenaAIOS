@@ -14,7 +14,9 @@
 //! flag invariant, W^X alias demotion/restoration rule, and 4-level walk runs
 //! identically on the host and inside the freestanding kernel.
 
-use crate::phys::{max_phys_addr_for_bits, FrameMapState, MAX_PROTECTED_ALIASES, PAGE_SHIFT};
+use crate::phys::{
+    max_phys_addr_for_bits, FrameMapState, FrameState, MAX_PROTECTED_ALIASES, PAGE_SHIFT,
+};
 use arena_abi::elf::{PAGE_SIZE, PF_W, PF_X};
 use arena_abi::handoff::SegmentRecord;
 
@@ -433,6 +435,16 @@ pub enum MapError {
     /// Managed physical frame reached [`MAX_PROTECTED_ALIASES`] simultaneous
     /// protected (`RO`/`RX`) non-HHDM mappings.
     AliasLimitReached,
+    /// Target physical frame is currently free (not allocated) and cannot be
+    /// mapped through ordinary dynamic mapping interfaces.
+    FrameNotAllocated,
+    /// Target physical frame is reserved, metadata-owned, or unmanaged
+    /// (firmware/kernel/MMIO) and cannot be mapped through ordinary dynamic
+    /// mapping interfaces.
+    UnownedFrame,
+    /// Target physical frame is owned by active kernel paging infrastructure
+    /// (PML4/PDPT/PD/PT) and cannot be mapped as ordinary thread/kernel memory.
+    InfrastructureFrame,
 }
 
 impl MapError {
@@ -454,6 +466,9 @@ impl MapError {
             MapError::AliasWxConflict => "alias-wx-conflict",
             MapError::HhdmPolicyViolation => "hhdm-policy-violation",
             MapError::AliasLimitReached => "alias-limit-reached",
+            MapError::FrameNotAllocated => "frame-not-allocated",
+            MapError::UnownedFrame => "unowned-frame",
+            MapError::InfrastructureFrame => "infrastructure-frame",
         }
     }
 }
@@ -480,6 +495,8 @@ pub trait PageTableMemory {
     fn write_entry(&mut self, table_phys: u64, index: usize, value: u64);
     /// Allocate a fresh, zero-filled 4 KiB physical frame for a new page table.
     fn alloc_zeroed_table(&mut self) -> Result<u64, MapError>;
+    /// Inspect the physical allocator ownership state of `paddr`.
+    fn frame_state(&self, paddr: u64) -> FrameState;
     /// Read the dynamic non-HHDM mapping ownership state for `paddr`, returning
     /// `None` for unmanaged bootstrap/firmware/device frames.
     fn frame_map_state(&self, paddr: u64) -> Option<FrameMapState>;
@@ -527,30 +544,25 @@ impl PageTableRoot {
         self.tables_allocated
     }
 
-    /// Map one 4 KiB page `vaddr -> paddr` with strict W^X, HHDM, and
-    /// cross-alias ownership enforcement.
+    /// Map one 4 KiB page `vaddr -> paddr` through the **ordinary runtime
+    /// dynamic mapping interface** (e.g., per-thread kernel stacks, dynamic
+    /// kernel mappings) with strict frame ownership, W^X, HHDM, and cross-alias
+    /// enforcement.
     ///
-    /// Rejects noncanonical addresses, unaligned addresses, page 0, out-of-bounds
-    /// physical addresses, `W^X` violations, duplicate mappings, direct HHDM
-    /// policy bypasses, and conflicting writable/protected aliases.
-    ///
-    /// **Atomicity:** All validation checks (duplicate leaf, alias conflict,
-    /// HHDM policy) and child page-table allocations execute *before* any
-    /// existing HHDM leaf PTE or [`FrameMapState`] entry is mutated, so a failed
-    /// `map_page` never leaves existing mappings modified without TLB
-    /// invalidation.
-    ///
-    /// **W^X alias policy (ADR-0008):**
-    /// * Managed frames permit at most one non-HHDM writable (`RW + NX`)
-    ///   mapping ([`FrameMapState::ExclusiveRw`]), OR up to
-    ///   [`MAX_PROTECTED_ALIASES`] simultaneous non-HHDM protected (`RO`/`RX`)
-    ///   mappings ([`FrameMapState::Protected`]).
-    /// * While a managed frame is in [`FrameMapState::Protected`], its HHDM
-    ///   alias MUST be `RO + NX` and no writable mapping is permitted.
-    /// * Direct HHDM mappings (`HHDM_BASE..HHDM_LIMIT`) are accepted only when
-    ///   `vaddr == HHDM_BASE + paddr`, `paddr` is a managed frame, permissions
-    ///   are non-executable normal RAM, and no conflicting protected mapping
-    ///   forbids writability.
+    /// **Frame ownership prerequisite (P03):**
+    /// * Rejects direct HHDM mappings (`HHDM_BASE..HHDM_LIMIT`) with
+    ///   [`MapError::HhdmPolicyViolation`]; HHDM is populated exclusively during
+    ///   bootstrap via [`Self::map_bootstrap_page`].
+    /// * Rejects unallocated (`FrameState::Free`) frames with
+    ///   [`MapError::FrameNotAllocated`].
+    /// * Rejects reserved, allocator-metadata, inherited-PT, or unmanaged
+    ///   firmware/kernel/MMIO frames (`FrameState::Reserved` or
+    ///   `frame_map_state == None`) with [`MapError::UnownedFrame`].
+    /// * Rejects active paging-structure frames (`FrameMapState::Infrastructure`)
+    ///   with [`MapError::InfrastructureFrame`].
+    /// * Enforces P02 W^X cross-alias rules (`Unmapped`, `ExclusiveRw`,
+    ///   `Protected(1..=MAX_PROTECTED_ALIASES)`), HHDM demotion, and atomic
+    ///   failure semantics.
     pub fn map_page<M: PageTableMemory>(
         &mut self,
         mem: &mut M,
@@ -558,15 +570,49 @@ impl PageTableRoot {
         paddr: u64,
         perms: PagePerms,
     ) -> Result<TlbInvalidations, MapError> {
+        self.map_page_inner(mem, vaddr, paddr, perms, false)
+    }
+
+    /// Map one 4 KiB page `vaddr -> paddr` through the **privileged bootstrap
+    /// interface** used solely during pre-`CR3` kernel address-space
+    /// construction (HHDM, kernel ELF `.text`/`.rodata`/`.data`/`.bss`, initial
+    /// boot stack, `BootInfo`, loader arena, ACPI RSDP, GOP framebuffer).
+    ///
+    /// Keeps unmanaged firmware/loader/device and HHDM mappings separate from
+    /// ordinary runtime dynamic mappings ([`Self::map_page`]) while still
+    /// enforcing canonical bounds, alignment, `MAXPHYSADDR`, strict W^X,
+    /// filtered HHDM policy, and atomic failure semantics.
+    pub fn map_bootstrap_page<M: PageTableMemory>(
+        &mut self,
+        mem: &mut M,
+        vaddr: u64,
+        paddr: u64,
+        perms: PagePerms,
+    ) -> Result<TlbInvalidations, MapError> {
+        self.map_page_inner(mem, vaddr, paddr, perms, true)
+    }
+
+    fn map_page_inner<M: PageTableMemory>(
+        &mut self,
+        mem: &mut M,
+        vaddr: u64,
+        paddr: u64,
+        perms: PagePerms,
+        allow_bootstrap: bool,
+    ) -> Result<TlbInvalidations, MapError> {
         validate_page_vaddr(vaddr)?;
         let leaf_pte = encode_leaf_pte(paddr, perms, self.max_phys_addr)?;
+
+        let is_hhdm_vaddr = (HHDM_BASE..HHDM_LIMIT).contains(&vaddr);
+        if is_hhdm_vaddr && !allow_bootstrap {
+            return Err(MapError::HhdmPolicyViolation);
+        }
 
         // Fail fast BEFORE allocating tables or mutating HHDM/map state.
         if self.read_leaf_pte(mem, vaddr)?.is_some() {
             return Err(MapError::AlreadyMapped);
         }
 
-        let is_hhdm_vaddr = (HHDM_BASE..HHDM_LIMIT).contains(&vaddr);
         if is_hhdm_vaddr {
             if phys_to_hhdm(paddr, self.max_phys_addr) != Some(vaddr)
                 || perms.executable
@@ -595,6 +641,16 @@ impl PageTableRoot {
             });
         }
 
+        // Ordinary dynamic mappings MUST target exclusively owned, allocated,
+        // non-infrastructure managed frames.
+        if !allow_bootstrap {
+            match mem.frame_state(paddr) {
+                FrameState::Allocated => {}
+                FrameState::Free => return Err(MapError::FrameNotAllocated),
+                FrameState::Reserved => return Err(MapError::UnownedFrame),
+            }
+        }
+
         // Non-HHDM mapping: validate FrameMapState transition and inspect HHDM
         // read-only BEFORE allocating child tables or modifying any PTE.
         let wants_protected = perms.requires_hhdm_ro_demotion();
@@ -602,6 +658,9 @@ impl PageTableRoot {
         let mut demote_hhdm: Option<(u64, u64)> = None;
 
         match mem.frame_map_state(paddr) {
+            Some(FrameMapState::Infrastructure) => {
+                return Err(MapError::InfrastructureFrame);
+            }
             Some(cur_state) => {
                 let ns = if wants_protected {
                     match cur_state {
@@ -612,12 +671,16 @@ impl PageTableRoot {
                             }
                             FrameMapState::Protected(n + 1)
                         }
-                        FrameMapState::ExclusiveRw => return Err(MapError::AliasWxConflict),
+                        FrameMapState::ExclusiveRw | FrameMapState::Infrastructure => {
+                            return Err(MapError::AliasWxConflict);
+                        }
                     }
                 } else {
                     match cur_state {
                         FrameMapState::Unmapped => FrameMapState::ExclusiveRw,
-                        FrameMapState::ExclusiveRw | FrameMapState::Protected(_) => {
+                        FrameMapState::ExclusiveRw
+                        | FrameMapState::Protected(_)
+                        | FrameMapState::Infrastructure => {
                             return Err(MapError::AliasWxConflict);
                         }
                     }
@@ -640,6 +703,9 @@ impl PageTableRoot {
                 }
             }
             None => {
+                if !allow_bootstrap {
+                    return Err(MapError::UnownedFrame);
+                }
                 // Unmanaged bootstrap/firmware/device frame: fail closed if an
                 // unexpected writable HHDM alias somehow exists for a protected page.
                 if wants_protected {
@@ -685,7 +751,7 @@ impl PageTableRoot {
     }
 
     /// Map a contiguous page-aligned byte range `[vaddr, vaddr + len)` to
-    /// `[paddr, paddr + len)`.
+    /// `[paddr, paddr + len)` through the ordinary runtime dynamic interface.
     pub fn map_range<M: PageTableMemory>(
         &mut self,
         mem: &mut M,
@@ -693,6 +759,31 @@ impl PageTableRoot {
         paddr: u64,
         len: u64,
         perms: PagePerms,
+    ) -> Result<u64, MapError> {
+        self.map_range_inner(mem, vaddr, paddr, len, perms, false)
+    }
+
+    /// Map a contiguous page-aligned byte range `[vaddr, vaddr + len)` to
+    /// `[paddr, paddr + len)` through the privileged bootstrap interface.
+    pub fn map_bootstrap_range<M: PageTableMemory>(
+        &mut self,
+        mem: &mut M,
+        vaddr: u64,
+        paddr: u64,
+        len: u64,
+        perms: PagePerms,
+    ) -> Result<u64, MapError> {
+        self.map_range_inner(mem, vaddr, paddr, len, perms, true)
+    }
+
+    fn map_range_inner<M: PageTableMemory>(
+        &mut self,
+        mem: &mut M,
+        vaddr: u64,
+        paddr: u64,
+        len: u64,
+        perms: PagePerms,
+        allow_bootstrap: bool,
     ) -> Result<u64, MapError> {
         if len == 0 || !len.is_multiple_of(PAGE_SIZE) {
             return Err(MapError::UnalignedVirt);
@@ -713,13 +804,13 @@ impl PageTableRoot {
         let pages = len >> PAGE_SHIFT;
         for i in 0..pages {
             let off = i << PAGE_SHIFT;
-            self.map_page(mem, vaddr + off, paddr + off, perms)?;
+            self.map_page_inner(mem, vaddr + off, paddr + off, perms, allow_bootstrap)?;
         }
         Ok(pages)
     }
 
     /// Map a validated ELF `SegmentRecord` at its identity address with strict
-    /// W^X derived from `seg.flags`.
+    /// W^X derived from `seg.flags` (privileged bootstrap path).
     pub fn map_elf_segment<M: PageTableMemory>(
         &mut self,
         mem: &mut M,
@@ -729,7 +820,7 @@ impl PageTableRoot {
             return Ok(0);
         }
         let perms = PagePerms::from_elf_flags(seg.flags)?;
-        self.map_range(
+        self.map_bootstrap_range(
             mem,
             seg.virtual_start,
             seg.physical_start,
@@ -1032,6 +1123,9 @@ impl PageTableRoot {
         }
         let child_phys = mem.alloc_zeroed_table()?;
         let encoded = encode_table_pte(child_phys, self.max_phys_addr)?;
+        if let Some(FrameMapState::Unmapped) = mem.frame_map_state(child_phys) {
+            mem.set_frame_map_state(child_phys, FrameMapState::Infrastructure);
+        }
         mem.write_entry(parent_phys, index, encoded);
         self.tables_allocated += 1;
         Ok(child_phys)
@@ -1158,6 +1252,8 @@ mod tests {
         tables: BTreeMap<u64, [u64; PT_ENTRIES]>,
         map_states: BTreeMap<u64, FrameMapState>,
         unmanaged: BTreeSet<u64>,
+        free_frames: BTreeSet<u64>,
+        reserved_frames: BTreeSet<u64>,
     }
 
     impl MockTableMem {
@@ -1168,8 +1264,12 @@ mod tests {
                 tables: BTreeMap::new(),
                 map_states: BTreeMap::new(),
                 unmanaged: BTreeSet::new(),
+                free_frames: BTreeSet::new(),
+                reserved_frames: BTreeSet::new(),
             };
             m.tables.insert(0x10_0000, [0u64; PT_ENTRIES]);
+            m.map_states
+                .insert(0x10_0000, FrameMapState::Infrastructure);
             m.next_phys += PAGE_SIZE;
             m
         }
@@ -1191,7 +1291,18 @@ mod tests {
             let p = self.next_phys;
             self.next_phys += PAGE_SIZE;
             self.tables.insert(p, [0u64; PT_ENTRIES]);
+            self.map_states.insert(p, FrameMapState::Infrastructure);
             Ok(p)
+        }
+
+        fn frame_state(&self, paddr: u64) -> FrameState {
+            if self.unmanaged.contains(&paddr) || self.reserved_frames.contains(&paddr) {
+                FrameState::Reserved
+            } else if self.free_frames.contains(&paddr) {
+                FrameState::Free
+            } else {
+                FrameState::Allocated
+            }
         }
 
         fn frame_map_state(&self, paddr: u64) -> Option<FrameMapState> {
@@ -1370,8 +1481,8 @@ mod tests {
         let hhdm_va = phys_to_hhdm(frame, max_phys).unwrap();
         let alias_va = KERNEL_VMAP_BASE + 0x4000;
 
-        // Managed RAM frame starts mapped RW + NX in HHDM.
-        root.map_page(&mut mem, hhdm_va, frame, PagePerms::KERNEL_RW)
+        // Managed RAM frame starts mapped RW + NX in HHDM during bootstrap.
+        root.map_bootstrap_page(&mut mem, hhdm_va, frame, PagePerms::KERNEL_RW)
             .unwrap();
         assert!(root.translate(&mem, hhdm_va).unwrap().writable);
 
@@ -1416,9 +1527,9 @@ mod tests {
         let frame_b = 0x61_0000u64;
         let hhdm_a = phys_to_hhdm(frame_a, max_phys).unwrap();
         let hhdm_b = phys_to_hhdm(frame_b, max_phys).unwrap();
-        root.map_page(&mut mem, hhdm_a, frame_a, PagePerms::KERNEL_RW)
+        root.map_bootstrap_page(&mut mem, hhdm_a, frame_a, PagePerms::KERNEL_RW)
             .unwrap();
-        root.map_page(&mut mem, hhdm_b, frame_b, PagePerms::KERNEL_RW)
+        root.map_bootstrap_page(&mut mem, hhdm_b, frame_b, PagePerms::KERNEL_RW)
             .unwrap();
 
         // 1. RX mapping followed by a conflicting RW alias -> rejected.
@@ -1505,7 +1616,7 @@ mod tests {
         root.unmap_page(&mut mem, va_rw).unwrap();
         assert_eq!(mem.frame_map_state(frame_b), Some(FrameMapState::Unmapped));
 
-        // 6. Protected alias count saturates cleanly at MAX_PROTECTED_ALIASES (254).
+        // 6. Protected alias count saturates cleanly at MAX_PROTECTED_ALIASES.
         let cap_base = KERNEL_VMAP_BASE + 0x10_0000;
         for i in 0..(MAX_PROTECTED_ALIASES as u64) {
             root.map_page(
@@ -1545,13 +1656,19 @@ mod tests {
         let hhdm_managed = phys_to_hhdm(managed, max_phys).unwrap();
         let hhdm_unmanaged = phys_to_hhdm(unmanaged, max_phys).unwrap();
 
-        // Direct HHDM map of unmanaged frame, mismatched VA, executable, or DeviceUc rejected.
+        // Ordinary dynamic map_page unconditionally rejects HHDM vaddrs.
         assert_eq!(
-            root.map_page(&mut mem, hhdm_unmanaged, unmanaged, PagePerms::KERNEL_RW),
+            root.map_page(&mut mem, hhdm_managed, managed, PagePerms::KERNEL_RW),
+            Err(MapError::HhdmPolicyViolation)
+        );
+
+        // Bootstrap HHDM map of unmanaged frame, mismatched VA, executable, or DeviceUc rejected.
+        assert_eq!(
+            root.map_bootstrap_page(&mut mem, hhdm_unmanaged, unmanaged, PagePerms::KERNEL_RW),
             Err(MapError::HhdmPolicyViolation)
         );
         assert_eq!(
-            root.map_page(
+            root.map_bootstrap_page(
                 &mut mem,
                 hhdm_managed + PAGE_SIZE,
                 managed,
@@ -1560,24 +1677,24 @@ mod tests {
             Err(MapError::HhdmPolicyViolation)
         );
         assert_eq!(
-            root.map_page(&mut mem, hhdm_managed, managed, PagePerms::KERNEL_RX),
+            root.map_bootstrap_page(&mut mem, hhdm_managed, managed, PagePerms::KERNEL_RX),
             Err(MapError::HhdmPolicyViolation)
         );
         assert_eq!(
-            root.map_page(&mut mem, hhdm_managed, managed, PagePerms::DEVICE_RW),
+            root.map_bootstrap_page(&mut mem, hhdm_managed, managed, PagePerms::DEVICE_RW),
             Err(MapError::HhdmPolicyViolation)
         );
 
-        // If a managed frame already has a protected mapping, direct writable HHDM map is rejected.
+        // If a managed frame already has a protected mapping, writable bootstrap HHDM map is rejected.
         let prot_va = KERNEL_VMAP_BASE + 0x6000;
         root.map_page(&mut mem, prot_va, managed, PagePerms::KERNEL_RX)
             .unwrap();
         assert_eq!(
-            root.map_page(&mut mem, hhdm_managed, managed, PagePerms::KERNEL_RW),
+            root.map_bootstrap_page(&mut mem, hhdm_managed, managed, PagePerms::KERNEL_RW),
             Err(MapError::AliasWxConflict)
         );
-        // RO HHDM map is permitted while protected, then direct protect/unmap on HHDM is blocked.
-        root.map_page(&mut mem, hhdm_managed, managed, PagePerms::KERNEL_RO)
+        // RO bootstrap HHDM map is permitted while protected, then direct protect/unmap on HHDM is blocked.
+        root.map_bootstrap_page(&mut mem, hhdm_managed, managed, PagePerms::KERNEL_RO)
             .unwrap();
         assert_eq!(
             root.protect_page(&mut mem, hhdm_managed, PagePerms::KERNEL_RW),
@@ -1602,7 +1719,7 @@ mod tests {
         let frame_existing = 0x80_0000u64;
         let frame_target = 0x81_0000u64;
         let hhdm_target = phys_to_hhdm(frame_target, max_phys).unwrap();
-        root.map_page(&mut mem, hhdm_target, frame_target, PagePerms::KERNEL_RW)
+        root.map_bootstrap_page(&mut mem, hhdm_target, frame_target, PagePerms::KERNEL_RW)
             .unwrap();
 
         // Occupy KERNEL_VMAP_BASE with frame_existing.
@@ -1651,7 +1768,7 @@ mod tests {
     }
 
     #[test]
-    fn frame_release_blocked_while_live_dynamic_mapping_references_frame() {
+    fn dynamic_map_rejects_unallocated_reserved_unmanaged_and_infrastructure_frames() {
         struct TrackerBackedMem {
             tracker: FrameTracker,
             bitmap: Vec<u64>,
@@ -1672,8 +1789,15 @@ mod tests {
                     .tracker
                     .alloc_frame(&mut self.bitmap)
                     .map_err(|_| MapError::OutOfMemory)?;
+                self.tracker
+                    .mark_infrastructure_frame(&mut self.bitmap, p)
+                    .map_err(|_| MapError::InfrastructureFrame)?;
                 self.tables.insert(p, [0u64; PT_ENTRIES]);
                 Ok(p)
+            }
+
+            fn frame_state(&self, paddr: u64) -> FrameState {
+                self.tracker.frame_state(&self.bitmap, paddr)
             }
 
             fn frame_map_state(&self, paddr: u64) -> Option<FrameMapState> {
@@ -1697,6 +1821,129 @@ mod tests {
         let mut tracker = FrameTracker::from_memory_map(&map, &[], 40).unwrap();
         let mut bitmap = vec![0u64; tracker.required_bitmap_words()];
         let pml4 = tracker.alloc_frame(&mut bitmap).unwrap();
+        tracker
+            .mark_infrastructure_frame(&mut bitmap, pml4)
+            .unwrap();
+        let meta_frame = 0x10_2000u64;
+        tracker.reserve_frame(&mut bitmap, meta_frame).unwrap();
+        let owned_frame = tracker.alloc_frame(&mut bitmap).unwrap();
+        let free_frame = tracker.alloc_frame(&mut bitmap).unwrap();
+        tracker.free_frame(&mut bitmap, free_frame).unwrap();
+        let unmanaged_frame = 0x80_0000u64; // outside usable regions (e.g. kernel/firmware)
+
+        let mut tables = BTreeMap::new();
+        tables.insert(pml4, [0u64; PT_ENTRIES]);
+        let mut mem = TrackerBackedMem {
+            tracker,
+            bitmap,
+            tables,
+        };
+        let mut root = PageTableRoot::new(pml4, 1u64 << 40).unwrap();
+
+        let va = KERNEL_VMAP_BASE + 0x1000;
+        // 1. Free (unallocated) frame rejected.
+        assert_eq!(
+            root.map_page(&mut mem, va, free_frame, PagePerms::KERNEL_RW),
+            Err(MapError::FrameNotAllocated)
+        );
+        // 2. Reserved (allocator metadata / inherited PT) frame rejected.
+        assert_eq!(
+            root.map_page(&mut mem, va, meta_frame, PagePerms::KERNEL_RW),
+            Err(MapError::UnownedFrame)
+        );
+        // 3. Unmanaged (kernel/firmware/MMIO) frame rejected through dynamic map_page,
+        //    while privileged bootstrap map_bootstrap_page accepts it for identity mappings.
+        assert_eq!(
+            root.map_page(&mut mem, va, unmanaged_frame, PagePerms::KERNEL_RO),
+            Err(MapError::UnownedFrame)
+        );
+        root.map_bootstrap_page(
+            &mut mem,
+            unmanaged_frame,
+            unmanaged_frame,
+            PagePerms::KERNEL_RO,
+        )
+        .unwrap();
+        // 4. Active root PML4 frame (Infrastructure) rejected.
+        assert_eq!(
+            root.map_page(&mut mem, va, pml4, PagePerms::KERNEL_RW),
+            Err(MapError::InfrastructureFrame)
+        );
+        // 5. Valid allocated frame succeeds, AND any child page-table frame allocated
+        //    to map it is also tagged Infrastructure and rejected as ordinary thread memory.
+        root.map_page(&mut mem, va, owned_frame, PagePerms::KERNEL_RW)
+            .unwrap();
+        let child_pt_frames: Vec<u64> = mem.tables.keys().copied().filter(|&p| p != pml4).collect();
+        assert!(!child_pt_frames.is_empty());
+        for pt_phys in child_pt_frames {
+            assert_eq!(
+                root.map_page(&mut mem, va + PAGE_SIZE, pt_phys, PagePerms::KERNEL_RW),
+                Err(MapError::InfrastructureFrame)
+            );
+            assert_eq!(
+                mem.tracker.free_frame(&mut mem.bitmap, pt_phys),
+                Err(FrameError::FrameStillMapped)
+            );
+        }
+    }
+
+    #[test]
+    fn frame_release_blocked_while_live_dynamic_mapping_references_frame() {
+        struct TrackerBackedMem {
+            tracker: FrameTracker,
+            bitmap: Vec<u64>,
+            tables: BTreeMap<u64, [u64; PT_ENTRIES]>,
+        }
+
+        impl PageTableMemory for TrackerBackedMem {
+            fn read_entry(&self, table_phys: u64, index: usize) -> u64 {
+                self.tables[&table_phys][index]
+            }
+
+            fn write_entry(&mut self, table_phys: u64, index: usize, value: u64) {
+                self.tables.get_mut(&table_phys).unwrap()[index] = value;
+            }
+
+            fn alloc_zeroed_table(&mut self) -> Result<u64, MapError> {
+                let p = self
+                    .tracker
+                    .alloc_frame(&mut self.bitmap)
+                    .map_err(|_| MapError::OutOfMemory)?;
+                self.tracker
+                    .mark_infrastructure_frame(&mut self.bitmap, p)
+                    .map_err(|_| MapError::InfrastructureFrame)?;
+                self.tables.insert(p, [0u64; PT_ENTRIES]);
+                Ok(p)
+            }
+
+            fn frame_state(&self, paddr: u64) -> FrameState {
+                self.tracker.frame_state(&self.bitmap, paddr)
+            }
+
+            fn frame_map_state(&self, paddr: u64) -> Option<FrameMapState> {
+                self.tracker.frame_map_state(&self.bitmap, paddr)
+            }
+
+            fn set_frame_map_state(&mut self, paddr: u64, state: FrameMapState) {
+                self.tracker
+                    .set_frame_map_state(&mut self.bitmap, paddr, state)
+                    .unwrap();
+            }
+        }
+
+        let map = [MemoryDescriptor {
+            type_id: MEMORY_TYPE_CONVENTIONAL,
+            physical_start: 0x10_0000,
+            virtual_start: 0x10_0000,
+            number_of_pages: 64,
+            attribute: 0,
+        }];
+        let mut tracker = FrameTracker::from_memory_map(&map, &[], 40).unwrap();
+        let mut bitmap = vec![0u64; tracker.required_bitmap_words()];
+        let pml4 = tracker.alloc_frame(&mut bitmap).unwrap();
+        tracker
+            .mark_infrastructure_frame(&mut bitmap, pml4)
+            .unwrap();
         let frame = tracker.alloc_frame(&mut bitmap).unwrap();
         let mut tables = BTreeMap::new();
         tables.insert(pml4, [0u64; PT_ENTRIES]);
@@ -1708,7 +1955,7 @@ mod tests {
         };
         let mut root = PageTableRoot::new(pml4, 1u64 << 40).unwrap();
         let hhdm_va = phys_to_hhdm(frame, 1u64 << 40).unwrap();
-        root.map_page(&mut mem, hhdm_va, frame, PagePerms::KERNEL_RW)
+        root.map_bootstrap_page(&mut mem, hhdm_va, frame, PagePerms::KERNEL_RW)
             .unwrap();
 
         let va1 = KERNEL_VMAP_BASE + 0x1000;

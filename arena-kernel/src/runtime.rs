@@ -20,20 +20,22 @@
 use crate::arch;
 use crate::cpu_tables;
 use crate::mm;
+use crate::sched;
 use crate::serial;
 use crate::timer;
 use crate::traps;
 use arena_abi::handoff::BootInfo;
 use arena_abi::marker;
 
-/// Initial ticks awaited via `hlt` before announcing `ARENAOS-KERNEL-IDLE`
-/// (~50 ms at 100 Hz), proving hardware timer interrupts actively wake the CPU.
+/// Initial ticks awaited via scheduler sleep before announcing
+/// `ARENAOS-KERNEL-IDLE` (~50 ms at 100 Hz), proving real timer-driven
+/// sleep/wake and idle-thread scheduling in production.
 const NORMAL_INITIAL_TICKS: u64 = 5;
 
-/// Tick delta from `ARENAOS-KERNEL-IDLE` to the first heartbeat (~200 ms at
-/// 100 Hz), followed by periodic heartbeats every [`NORMAL_HEARTBEAT_PERIOD`].
-const NORMAL_FIRST_HEARTBEAT_DELTA: u64 = 20;
-const NORMAL_HEARTBEAT_PERIOD: u64 = 100;
+/// Initial delay before the first heartbeat (~250 ms), followed by periodic
+/// heartbeats every 1 s (~100 PIT ticks).
+const NORMAL_FIRST_HEARTBEAT_NS: u64 = 250_000_000;
+const NORMAL_HEARTBEAT_PERIOD_NS: u64 = 1_000_000_000;
 
 /// Production initialization of kernel-owned GDT, TSS (with IST1), 256-entry
 /// IDT, remapped 8259A PIC, and 8254 PIT Channel 0 timer.
@@ -47,9 +49,37 @@ pub fn init_cpu_and_interrupts() {
     timer::init_pic_and_pit();
 }
 
+/// Permanent production kernel housekeeping and heartbeat thread.
+///
+/// Executes on its own dynamically allocated guarded stack in `KERNEL_VMAP_BASE`,
+/// sleeps using monotonic PIT deadlines (yielding the CPU to the dedicated idle
+/// thread between heartbeats), reaps any exited threads, and emits structured
+/// serial heartbeats with live monotonic time, thread ID, and context-switch
+/// counts. Never exits.
+fn kernel_heartbeat_thread(_arg: u64) {
+    sched::sleep_ns(NORMAL_FIRST_HEARTBEAT_NS);
+    let tid = sched::current_id().as_u64();
+    loop {
+        let _ = sched::reap_exited_threads();
+        let now_ticks = timer::ticks();
+        let now_ns = timer::now_ns();
+        let st = sched::stats();
+        serial::print(marker::KERNEL_HEARTBEAT);
+        serial::kv("ticks", now_ticks);
+        serial::kv("mono_ns", now_ns);
+        serial::kv("tid", tid);
+        serial::kv("switches", st.context_switches);
+        serial::kv("if", arch::interrupts_enabled() as u64);
+        serial::print("\n");
+        sched::sleep_ns(NORMAL_HEARTBEAT_PERIOD_NS);
+    }
+}
+
 /// Normal product boot: install CPU tables, timer, kernel-owned physical and
-/// virtual memory (safe `CR3` switch + bounded kernel heap), enable interrupts,
-/// and remain resident in an interrupt-driven idle loop. Never returns.
+/// virtual memory (safe `CR3` switch + bounded kernel heap), initialize the
+/// preemptive single-CPU scheduler and dedicated idle thread, spawn the
+/// permanent heartbeat thread, enable interrupts, verify scheduler readiness,
+/// and hand off to resident scheduled execution. Never returns.
 pub fn normal_boot(info: &BootInfo) -> ! {
     init_cpu_and_interrupts();
     let mem = mm::init_memory(info);
@@ -57,17 +87,22 @@ pub fn normal_boot(info: &BootInfo) -> ! {
         fault_fail("heap-integrity-failed");
     }
 
+    let (_boot_id, _idle_id) = sched::init(info);
+    if sched::spawn(kernel_heartbeat_thread, 0).is_err() {
+        fault_fail("heartbeat-thread-spawn-failed");
+    }
+
     // SAFETY: kernel-owned GDT, TSS/IST1, 256-entry IDT, remapped 8259A PIC
-    // (IRQ 0 only unmasked), 8254 PIT Channel 0, and kernel-owned page tables
-    // (`CR3`) are all initialized and validated above.
+    // (IRQ 0 only unmasked), 8254 PIT Channel 0, kernel-owned page tables
+    // (`CR3`), and the preemptive scheduler are all initialized above.
     unsafe { arch::sti() };
 
-    // Wait for real hardware timer interrupts to wake `hlt` before declaring
-    // interrupt-driven idle readiness.
-    while timer::ticks() < NORMAL_INITIAL_TICKS {
-        arch::halt();
-    }
+    // Sleep via the production scheduler so the heartbeat thread starts and
+    // the dedicated idle thread runs on PIT ticks before declaring readiness.
+    sched::sleep_ticks(NORMAL_INITIAL_TICKS);
     let idle_ticks = timer::ticks();
+    let idle_ns = timer::now_ns();
+    let st = sched::stats();
 
     serial::print(marker::KERNEL_IDLE);
     serial::kv("variant", info.boot_variant as u64);
@@ -79,20 +114,15 @@ pub fn normal_boot(info: &BootInfo) -> ! {
     serial::kv("heap_bytes", mem.heap_size);
     serial::kv("if", arch::interrupts_enabled() as u64);
     serial::kv("ticks", idle_ticks);
+    serial::kv("mono_ns", idle_ns);
+    serial::print(" scheduler=rr-preemptive");
+    serial::kv("threads", st.live_threads as u64);
+    serial::kv("switches", st.context_switches);
     serial::print(" controller=pic8259 timer=pit8254 state=interrupt-idle\n");
 
-    let mut next_heartbeat = idle_ticks.saturating_add(NORMAL_FIRST_HEARTBEAT_DELTA);
-    loop {
-        arch::halt();
-        let now = timer::ticks();
-        if now >= next_heartbeat {
-            serial::print(marker::KERNEL_HEARTBEAT);
-            serial::kv("ticks", now);
-            serial::kv("if", arch::interrupts_enabled() as u64);
-            serial::print("\n");
-            next_heartbeat = now.saturating_add(NORMAL_HEARTBEAT_PERIOD);
-        }
-    }
+    // Park the bootstrap thread permanently so the CPU resides cleanly in the
+    // dedicated idle thread between periodic heartbeat wakeups.
+    sched::park_forever();
 }
 
 /// Deliberate-silence boot for timeout qualification.

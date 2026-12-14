@@ -86,8 +86,23 @@ pub fn ticks() -> u64 {
     TIMER_TICKS.load(Ordering::Acquire)
 }
 
+/// Read the current monotonic timestamp ([`crate::clock::MonotonicInstant`]).
+pub fn now_instant() -> crate::clock::MonotonicInstant {
+    crate::clock::MonotonicInstant(ticks())
+}
+
+/// Read monotonic nanoseconds elapsed since timer initialization (quantized to
+/// PIT ticks, ~10 ms resolution; saturates at `u64::MAX`).
+pub fn now_ns() -> u64 {
+    now_instant().as_nanos()
+}
+
 /// Handle a real PIT timer interrupt (IRQ 0, vector 32): advance the monotonic
 /// tick counter and acknowledge the master PIC.
+///
+/// PIC EOI is always sent **before** returning to the dispatcher so any
+/// subsequent preemptive context switch leaves the 8259A ISR cleanly cleared
+/// and never drops future timer ticks.
 pub fn handle_timer_irq() {
     TIMER_TICKS.fetch_add(1, Ordering::AcqRel);
     send_eoi(IRQ_TIMER);

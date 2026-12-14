@@ -157,7 +157,7 @@ fn fixture_records(dir: &Path) -> Vec<CaseRecord> {
                 s
             }
             classify::CaseFamily::Normal => format!(
-                "{}\n{}\n{}\n{} cr3=0x123000 heap_bytes=2097152 if=1 ticks=5 state=interrupt-idle\n{} ticks=25 if=1\n",
+                "{}\n{}\n{}\n{} cr3=0x123000 heap_bytes=2097152 if=1 ticks=5 mono_ns=50000754 scheduler=rr-preemptive threads=3 switches=4 state=interrupt-idle\n{} ticks=25 mono_ns=250003771 tid=2 switches=6 if=1\n",
                 arena_abi::marker::BOOT,
                 arena_abi::marker::BOOT_SUCCESS_MARKER,
                 arena_abi::marker::KERNEL_ENTRY,
@@ -255,7 +255,7 @@ fn fixture_records(dir: &Path) -> Vec<CaseRecord> {
 
 fn base_report(records: Vec<CaseRecord>, commit: String, dir: &Path) -> crate::report::RunReport {
     crate::report::RunReport {
-        phase: "P02".into(),
+        phase: "P03".into(),
         mode: "negative-test".into(),
         commit_sha: commit,
         dirty: false,

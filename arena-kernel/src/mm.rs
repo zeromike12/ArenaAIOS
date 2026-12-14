@@ -47,12 +47,15 @@ use crate::phys::FrameStats;
 use crate::phys::{FrameError, FrameMapState, FrameState, FrameTracker, PhysRange};
 use crate::runtime;
 use crate::serial;
+use crate::stack::{
+    alloc_guarded_stack, free_guarded_stack, GuardedStack, StackBackend, StackError,
+    StackSlotAllocator,
+};
+use crate::sync::IrqLock;
 use crate::traps;
 use arena_abi::elf::{align_down, LOADER_ARENA_SIZE, LOADER_MAX_SEGMENTS, PAGE_SIZE};
 use arena_abi::handoff::{BootInfo, MemoryDescriptor, SegmentRecord};
 use core::alloc::{GlobalAlloc, Layout};
-use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, Ordering};
 
 /// Read-only sentinel placed in `.rodata` so pre-CR3 validation and guest W^X
 /// tests have a known, immutable read-only kernel address.
@@ -177,7 +180,13 @@ struct MmState {
     tracker: Option<FrameTracker>,
     root: Option<PageTableRoot>,
     heap: Option<BoundedHeap>,
+    stack_slots: StackSlotAllocator,
 }
+
+// SAFETY: `MmState` is accessed exclusively through `MM: IrqLock<MmState>` on a
+// single CPU (`-smp 1`) with interrupts masked and IRQ-context entry forbidden;
+// `heap_ptr` points to the permanently mapped higher-half kernel heap.
+unsafe impl Send for MmState {}
 
 impl MmState {
     const UNINIT: Self = Self {
@@ -196,9 +205,9 @@ impl MmState {
         tracker: None,
         root: None,
         heap: None,
+        stack_slots: StackSlotAllocator::new(),
     };
 
-    #[cfg(feature = "test-exit")]
     fn phys_to_access(&self, phys: u64) -> u64 {
         if self.hhdm_active {
             HHDM_BASE + phys
@@ -211,7 +220,7 @@ impl MmState {
     ///
     /// # Safety
     ///
-    /// Caller holds exclusive access via `MM_LOCKED` (single CPU, `IF = 0`),
+    /// Caller holds exclusive access via `MM` (`IrqLock`, single CPU, `IF = 0`),
     /// and `meta_vaddr..meta_vaddr + meta_words * 8` is mapped `RW + NX`.
     unsafe fn bitmap_mut(&self) -> &'static mut [u64] {
         // SAFETY: delegated to exclusive critical-section invariant.
@@ -222,7 +231,7 @@ impl MmState {
     ///
     /// # Safety
     ///
-    /// Caller holds exclusive access via `MM_LOCKED`.
+    /// Caller holds exclusive access via `MM`.
     unsafe fn bitmap(&self) -> &'static [u64] {
         // SAFETY: delegated to exclusive critical-section invariant.
         unsafe { core::slice::from_raw_parts(self.meta_vaddr as *const u64, self.meta_words) }
@@ -232,7 +241,7 @@ impl MmState {
     ///
     /// # Safety
     ///
-    /// Caller holds exclusive access via `MM_LOCKED`, and
+    /// Caller holds exclusive access via `MM`, and
     /// `heap_ptr..heap_ptr + heap_size` is mapped `RW + NX` over owned frames.
     unsafe fn heap_mem(&self) -> RawHeapMemory {
         RawHeapMemory {
@@ -258,32 +267,22 @@ impl MmState {
     }
 }
 
-struct MmCell(UnsafeCell<MmState>);
-
-// SAFETY: P02 is single-CPU (`-smp 1`), and all accesses are serialized by
-// `with_mm` with interrupts masked (`cli`) and an atomic reentrancy latch.
-unsafe impl Sync for MmCell {}
-
-static MM: MmCell = MmCell(UnsafeCell::new(MmState::UNINIT));
-static MM_LOCKED: AtomicBool = AtomicBool::new(false);
+/// Non-reentrant, IRQ-forbidden memory subsystem lock (`MM`).
+///
+/// Interrupt and exception handlers MUST NEVER allocate heap memory, free
+/// stacks, or enter memory-management critical sections (P03 invariant).
+static MM: IrqLock<MmState> = IrqLock::new(
+    MmState::UNINIT,
+    true,
+    "mm-reentrant-access",
+    "mm-in-irq-context",
+);
 
 /// Execute `f` with exclusive access to [`MM`], masking interrupts across the
-/// critical section and failing closed on reentrant entry.
+/// critical section and failing closed on reentrant or IRQ-context entry.
 fn with_mm<R>(f: impl FnOnce(&mut MmState) -> R) -> R {
-    let was_enabled = arch::interrupts_enabled();
-    arch::cli();
-    if MM_LOCKED.swap(true, Ordering::Acquire) {
-        runtime::fault_fail("mm-reentrant-access");
-    }
-    // SAFETY: single-CPU, `IF = 0`, `MM_LOCKED` exclusively acquired.
-    let res = f(unsafe { &mut *MM.0.get() });
-    MM_LOCKED.store(false, Ordering::Release);
-    if was_enabled {
-        // SAFETY: interrupts were already enabled on entry, so CPU tables and
-        // interrupt controller are initialized.
-        unsafe { arch::sti() };
-    }
-    res
+    let mut guard = MM.lock();
+    f(&mut guard)
 }
 
 /// Concrete [`PageTableMemory`] implementation backed by the live kernel
@@ -316,6 +315,14 @@ impl PageTableMemory for KernelTableMem<'_> {
             .tracker
             .alloc_frame(self.bitmap)
             .map_err(|_| MapError::OutOfMemory)?;
+        if self
+            .tracker
+            .mark_infrastructure_frame(self.bitmap, phys)
+            .is_err()
+        {
+            let _ = self.tracker.free_frame(self.bitmap, phys);
+            return Err(MapError::InfrastructureFrame);
+        }
         let dst = (self.phys_offset + phys) as *mut u8;
         // SAFETY: `phys` was exclusively allocated from managed conventional
         // RAM and is mapped writable via `phys_offset`.
@@ -323,6 +330,10 @@ impl PageTableMemory for KernelTableMem<'_> {
             core::ptr::write_bytes(dst, 0, PAGE_SIZE as usize);
         }
         Ok(phys)
+    }
+
+    fn frame_state(&self, paddr: u64) -> FrameState {
+        self.tracker.frame_state(self.bitmap, paddr)
     }
 
     fn frame_map_state(&self, paddr: u64) -> Option<FrameMapState> {
@@ -358,6 +369,10 @@ impl PageTableMemory for ReadOnlyTableMem<'_> {
 
     fn alloc_zeroed_table(&mut self) -> Result<u64, MapError> {
         Err(MapError::OutOfMemory)
+    }
+
+    fn frame_state(&self, paddr: u64) -> FrameState {
+        self.tracker.frame_state(self.bitmap, paddr)
     }
 
     fn frame_map_state(&self, paddr: u64) -> Option<FrameMapState> {
@@ -691,6 +706,9 @@ pub fn init_memory(info: &BootInfo) -> MemorySummary {
         Ok(p) => p,
         Err(e) => runtime::fault_fail(e.as_str()),
     };
+    if let Err(e) = tracker.mark_infrastructure_frame(bitmap, new_cr3) {
+        runtime::fault_fail(e.as_str());
+    }
     // SAFETY: freshly allocated owned conventional frame, identity-mapped.
     unsafe {
         core::ptr::write_bytes(new_cr3 as *mut u8, 0, PAGE_SIZE as usize);
@@ -728,7 +746,7 @@ pub fn init_memory(info: &BootInfo) -> MemorySummary {
                     let hhdm_va = phys_to_hhdm(phys, max_phys_addr)
                         .unwrap_or_else(|| runtime::fault_fail("hhdm-phys-out-of-window"));
                     if let Err(e) =
-                        root.map_page(&mut table_mem, hhdm_va, phys, PagePerms::KERNEL_RW)
+                        root.map_bootstrap_page(&mut table_mem, hhdm_va, phys, PagePerms::KERNEL_RW)
                     {
                         runtime::fault_fail(e.as_str());
                     }
@@ -756,7 +774,7 @@ pub fn init_memory(info: &BootInfo) -> MemorySummary {
         //     explicitly UNMAPPED as the stack guard page.
         let live_stack_start = stack_bottom + PAGE_SIZE;
         let live_stack_len = k.stack_size - PAGE_SIZE;
-        if let Err(e) = root.map_range(
+        if let Err(e) = root.map_bootstrap_range(
             &mut table_mem,
             live_stack_start,
             live_stack_start,
@@ -767,7 +785,7 @@ pub fn init_memory(info: &BootInfo) -> MemorySummary {
         }
 
         // 6d. BootInfo page (`RO + NX`).
-        if let Err(e) = root.map_page(
+        if let Err(e) = root.map_bootstrap_page(
             &mut table_mem,
             handoff_phys,
             handoff_phys,
@@ -810,7 +828,7 @@ pub fn init_memory(info: &BootInfo) -> MemorySummary {
                     .checked_add(info.framebuffer.size)
                     .unwrap_or_else(|| runtime::fault_fail("fb-range-overflow")),
             );
-            if let Err(e) = root.map_range(
+            if let Err(e) = root.map_bootstrap_range(
                 &mut table_mem,
                 fb_start,
                 fb_start,
@@ -922,7 +940,7 @@ fn map_ro_idempotent(root: &mut PageTableRoot, mem: &mut KernelTableMem<'_>, sta
             if (t.phys & !(PAGE_SIZE - 1)) != addr || t.writable || t.executable || t.user {
                 runtime::fault_fail("ro-mapping-conflict");
             }
-        } else if let Err(e) = root.map_page(mem, addr, addr, PagePerms::KERNEL_RO) {
+        } else if let Err(e) = root.map_bootstrap_page(mem, addr, addr, PagePerms::KERNEL_RO) {
             runtime::fault_fail(e.as_str());
         }
         addr += PAGE_SIZE;
@@ -1102,6 +1120,145 @@ fn init_kernel_heap() -> (u64, u64) {
     })
 }
 
+// ---- Guarded kernel-thread stack allocation & reclamation (P03) ------------
+
+struct MmStackBackend<'a> {
+    tracker: &'a mut FrameTracker,
+    root: &'a mut PageTableRoot,
+    bitmap: &'a mut [u64],
+    phys_offset: u64,
+}
+
+impl StackBackend for MmStackBackend<'_> {
+    fn alloc_frame(&mut self) -> Result<u64, FrameError> {
+        let phys = self.tracker.alloc_frame(self.bitmap)?;
+        let dst = (self.phys_offset + phys) as *mut u8;
+        // SAFETY: `phys` was just exclusively allocated from managed
+        // conventional RAM and is mapped `RW + NX` via HHDM.
+        unsafe {
+            core::ptr::write_bytes(dst, 0, PAGE_SIZE as usize);
+        }
+        Ok(phys)
+    }
+
+    fn free_frame(&mut self, phys: u64) -> Result<(), FrameError> {
+        self.tracker.free_frame(self.bitmap, phys)
+    }
+
+    fn map_rw_nx(&mut self, vaddr: u64, paddr: u64) -> Result<(), MapError> {
+        let mut table_mem = KernelTableMem {
+            tracker: self.tracker,
+            bitmap: self.bitmap,
+            phys_offset: self.phys_offset,
+        };
+        let inv = self
+            .root
+            .map_page(&mut table_mem, vaddr, paddr, PagePerms::KERNEL_RW)?;
+        flush_tlb(inv);
+        Ok(())
+    }
+
+    fn unmap_page(&mut self, vaddr: u64) -> Result<u64, MapError> {
+        let mut table_mem = KernelTableMem {
+            tracker: self.tracker,
+            bitmap: self.bitmap,
+            phys_offset: self.phys_offset,
+        };
+        let (phys, inv) = self.root.unmap_page(&mut table_mem, vaddr)?;
+        flush_tlb(inv);
+        Ok(phys)
+    }
+}
+
+/// Allocate an independent, guarded kernel-thread stack in `KERNEL_VMAP_BASE`
+/// (`1` unmapped guard page + `4` mapped `RW + NX` pages backed by exclusively
+/// allocated zeroed physical frames).
+///
+/// Rolls back every acquired frame, mapping, and virtual slot on any failure.
+/// Must NOT be called from an IRQ handler (enforced by `MM`).
+pub fn alloc_kernel_stack() -> Result<GuardedStack, StackError> {
+    with_mm(|mm| {
+        if !mm.initialized {
+            return Err(StackError::Frame(FrameError::OutOfMemory));
+        }
+        let phys_offset = mm.phys_to_access(0);
+        // SAFETY: exclusive `MM` critical section; `bitmap` covers metadata
+        // mapped via HHDM and is disjoint from `mm.tracker`, `mm.root`, and
+        // `mm.stack_slots`.
+        let bitmap = unsafe { mm.bitmap_mut() };
+        let Some(tracker) = mm.tracker.as_mut() else {
+            return Err(StackError::Frame(FrameError::OutOfMemory));
+        };
+        let Some(root) = mm.root.as_mut() else {
+            return Err(StackError::Map(MapError::NotMapped));
+        };
+        let mut backend = MmStackBackend {
+            tracker,
+            root,
+            bitmap,
+            phys_offset,
+        };
+        let stack = alloc_guarded_stack(&mut mm.stack_slots, &mut backend)?;
+        // Defense-in-depth: confirm the lower guard page remains unmapped.
+        let ro_mem = ReadOnlyTableMem {
+            tracker,
+            bitmap,
+            phys_offset,
+        };
+        if root.translate(&ro_mem, stack.guard_addr).is_some() {
+            runtime::fault_fail("thread-stack-guard-mapped");
+        }
+        Ok(stack)
+    })
+}
+
+/// Unmap and release a dynamically allocated guarded kernel-thread stack.
+///
+/// Fails closed if the current CPU stack pointer (`RSP`) lies inside `stack`
+/// (a thread MUST NEVER free its own stack while executing on it). Must NOT be
+/// called from an IRQ handler (enforced by `MM`).
+pub fn free_kernel_stack(stack: GuardedStack) -> Result<(), StackError> {
+    let cur_rsp = arch::read_rsp();
+    if cur_rsp >= stack.guard_addr && cur_rsp <= stack.top {
+        runtime::fault_fail("free-active-thread-stack");
+    }
+    with_mm(|mm| {
+        let phys_offset = mm.phys_to_access(0);
+        // SAFETY: exclusive `MM` critical section.
+        let bitmap = unsafe { mm.bitmap_mut() };
+        let Some(tracker) = mm.tracker.as_mut() else {
+            return Err(StackError::Frame(FrameError::ReservedFrame));
+        };
+        let Some(root) = mm.root.as_mut() else {
+            return Err(StackError::Map(MapError::NotMapped));
+        };
+        let mut backend = MmStackBackend {
+            tracker,
+            root,
+            bitmap,
+            phys_offset,
+        };
+        free_guarded_stack(&mut mm.stack_slots, &mut backend, stack)
+    })
+}
+
+/// Number of currently allocated dynamic kernel-thread stack slots.
+#[cfg(feature = "test-exit")]
+pub fn active_stack_slots() -> usize {
+    with_mm(|mm| mm.stack_slots.active_slots())
+}
+
+/// Total number of kernel page-table frames allocated in the active address space.
+#[cfg(feature = "test-exit")]
+pub fn tables_allocated() -> u64 {
+    with_mm(|mm| {
+        mm.root
+            .as_ref()
+            .map(PageTableRoot::tables_allocated)
+            .unwrap_or(0)
+    })
+}
+
 // ---- Public runtime APIs for kernel & guest qualification ------------------
 
 /// Snapshot physical frame allocator statistics.
@@ -1151,8 +1308,8 @@ pub fn phys_to_virt(phys: u64) -> Option<u64> {
     with_mm(|mm| phys_to_hhdm(phys, mm.max_phys_addr))
 }
 
-/// Map a 4 KiB page in the active kernel address space with strict W^X and
-/// alias enforcement, invalidating affected TLB entries via `invlpg`.
+/// Map a 4 KiB page in the active kernel address space with strict ownership,
+/// W^X, and alias enforcement, invalidating affected TLB entries via `invlpg`.
 #[cfg(feature = "test-exit")]
 pub fn map_page(vaddr: u64, paddr: u64, perms: PagePerms) -> Result<TlbInvalidations, MapError> {
     with_mm(|mm| {

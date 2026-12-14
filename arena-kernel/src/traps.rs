@@ -187,8 +187,19 @@ pub unsafe extern "C" fn arena_trap_dispatch(frame: &mut TrapFrame) {
     let vec = (frame.vector & 0xff) as u8;
 
     // 1. Hardware timer IRQ (8254 PIT Channel 0 -> PIC IRQ 0 -> vector 32).
+    //    Enter IRQ depth (forbidding any MM/heap access), increment ticks and
+    //    acknowledge the master PIC EOI ONCE before any switch, advance
+    //    scheduler deadlines/slices, leave IRQ depth (IF still 0), and
+    //    preempt if required. On return, `arena_common_trap_entry` restores
+    //    ALL 15 GPRs and executes `iretq`.
     if vec == VEC_TIMER {
+        crate::sync::irq_enter();
         timer::handle_timer_irq();
+        let need_preempt = crate::sched::on_timer_tick();
+        crate::sync::irq_exit();
+        if need_preempt {
+            crate::sched::preempt_current();
+        }
         return;
     }
 

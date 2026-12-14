@@ -210,8 +210,12 @@ impl FrameError {
 }
 
 /// Maximum number of simultaneous protected (`RO` or `RX`) non-HHDM virtual
-/// mappings permitted for one managed physical frame (`1..=254`).
-pub const MAX_PROTECTED_ALIASES: u8 = 254;
+/// mappings permitted for one managed physical frame (`1..=253`).
+pub const MAX_PROTECTED_ALIASES: u8 = 253;
+
+/// Wire encoding for [`FrameMapState::Infrastructure`] (active kernel
+/// page-table frames owned by paging infrastructure).
+const FRAME_MAP_STATE_INFRASTRUCTURE: u8 = 0xFE;
 
 /// Dynamic non-HHDM virtual mapping ownership state for one managed 4 KiB
 /// physical frame (packed as 1 byte per managed frame inside [`FrameTracker`]'s
@@ -229,6 +233,10 @@ pub enum FrameMapState {
     /// `RX`) mappings reference this frame; its HHDM slot MUST remain `RO + NX`
     /// and no writable mapping is permitted until `count` reaches 0.
     Protected(u8),
+    /// Active kernel paging-structure frame (PML4, PDPT, PD, or PT) owned by
+    /// the kernel memory subsystem. Cannot be mapped as ordinary dynamic
+    /// thread/kernel memory or freed while active.
+    Infrastructure,
 }
 
 impl FrameMapState {
@@ -237,6 +245,7 @@ impl FrameMapState {
         match self {
             FrameMapState::Unmapped => 0,
             FrameMapState::Protected(n) => n,
+            FrameMapState::Infrastructure => FRAME_MAP_STATE_INFRASTRUCTURE,
             FrameMapState::ExclusiveRw => 0xFF,
         }
     }
@@ -245,12 +254,14 @@ impl FrameMapState {
     pub const fn from_u8(raw: u8) -> Self {
         match raw {
             0 => FrameMapState::Unmapped,
+            FRAME_MAP_STATE_INFRASTRUCTURE => FrameMapState::Infrastructure,
             0xFF => FrameMapState::ExclusiveRw,
             n => FrameMapState::Protected(n),
         }
     }
 
-    /// True when at least one dynamic non-HHDM mapping references the frame.
+    /// True when at least one dynamic non-HHDM mapping or active paging
+    /// infrastructure owns the frame.
     pub const fn is_mapped(self) -> bool {
         !matches!(self, FrameMapState::Unmapped)
     }
@@ -819,6 +830,28 @@ impl FrameTracker {
         Ok(())
     }
 
+    /// Mark an exclusively allocated, unmapped frame as active paging
+    /// infrastructure (`FrameMapState::Infrastructure`).
+    ///
+    /// Prevents the frame from being mapped through ordinary dynamic mapping
+    /// interfaces or freed while active.
+    pub fn mark_infrastructure_frame(
+        &self,
+        bitmap: &mut [u64],
+        phys: u64,
+    ) -> Result<(), FrameError> {
+        if self.frame_state(bitmap, phys) != FrameState::Allocated {
+            return Err(FrameError::ReservedFrame);
+        }
+        match self.frame_map_state(bitmap, phys) {
+            Some(FrameMapState::Unmapped) => {
+                self.set_frame_map_state(bitmap, phys, FrameMapState::Infrastructure)
+            }
+            Some(_) => Err(FrameError::FrameStillMapped),
+            None => Err(FrameError::ReservedFrame),
+        }
+    }
+
     fn read_map_state_at(&self, bitmap: &[u64], bit_idx: u64) -> FrameMapState {
         let word_idx = self.words_per_bitmap * 2 + (bit_idx / 8) as usize;
         let shift = ((bit_idx % 8) * 8) as u32;
@@ -1248,6 +1281,11 @@ mod tests {
             FrameMapState::from_u8(FrameMapState::ExclusiveRw.to_u8()),
             FrameMapState::ExclusiveRw
         );
+        assert_eq!(
+            FrameMapState::from_u8(FrameMapState::Infrastructure.to_u8()),
+            FrameMapState::Infrastructure
+        );
+        assert!(FrameMapState::Infrastructure.is_mapped());
         for n in 1..=MAX_PROTECTED_ALIASES {
             let st = FrameMapState::Protected(n);
             assert_eq!(FrameMapState::from_u8(st.to_u8()), st);
@@ -1313,6 +1351,35 @@ mod tests {
         assert_eq!(
             tracker.set_frame_map_state(&mut bitmap, f0, FrameMapState::Protected(255)),
             Err(FrameError::ReservedFrame)
+        );
+
+        // Infrastructure-owned frames cannot be freed while active, and unallocated
+        // frames cannot be marked as infrastructure.
+        let pt_frame = tracker.alloc_frame(&mut bitmap).unwrap();
+        let free_frame = tracker.alloc_frame(&mut bitmap).unwrap();
+        tracker.free_frame(&mut bitmap, free_frame).unwrap();
+        assert_eq!(
+            tracker.mark_infrastructure_frame(&mut bitmap, free_frame),
+            Err(FrameError::ReservedFrame)
+        );
+        tracker
+            .mark_infrastructure_frame(&mut bitmap, pt_frame)
+            .unwrap();
+        assert_eq!(
+            tracker.frame_map_state(&bitmap, pt_frame),
+            Some(FrameMapState::Infrastructure)
+        );
+        assert_eq!(
+            tracker.free_frame(&mut bitmap, pt_frame),
+            Err(FrameError::FrameStillMapped)
+        );
+        assert_eq!(
+            tracker.mark_infrastructure_frame(&mut bitmap, pt_frame),
+            Err(FrameError::FrameStillMapped)
+        );
+        assert_eq!(
+            tracker.frame_state(&bitmap, pt_frame),
+            FrameState::Allocated
         );
 
         // Once unmapped, frame release and deterministic reuse succeed.

@@ -328,7 +328,7 @@ pub fn test(args: &[String]) -> u8 {
         Some("guest") => lane_guest(&repo),
         Some("phase") => lane_phase(&repo, &mode),
         Some("release") => {
-            eprintln!("test --lane release: not implemented in P02 (no release criteria defined).");
+            eprintln!("test --lane release: not implemented in P03 (no release criteria defined).");
             eprintln!("This is a deliberate failure: a green placeholder would be a false claim.");
             3
         }
@@ -387,7 +387,7 @@ fn lane_quick(repo: &Path) -> u8 {
             "quick lane exceeded {BUDGET_QUICK_MS} ms budget (took {ms} ms)"
         ));
     }
-    finish_lane(&dir, "P02", "quick", &reasons, &timings, ms)
+    finish_lane(&dir, "P03", "quick", &reasons, &timings, ms)
 }
 
 fn lane_guest(repo: &Path) -> u8 {
@@ -457,7 +457,7 @@ fn lane_guest(repo: &Path) -> u8 {
             "guest lane exceeded {BUDGET_GUEST_MS} ms budget (took {ms} ms)"
         ));
     }
-    finish_lane(&dir, "P02", "guest", &reasons, &timings, ms)
+    finish_lane(&dir, "P03", "guest", &reasons, &timings, ms)
 }
 
 fn lane_phase(repo: &Path, mode: &str) -> u8 {
@@ -646,7 +646,7 @@ fn lane_phase(repo: &Path, mode: &str) -> u8 {
     let mut environment_gaps = Vec::new();
     if !Path::new("/dev/kvm").exists() {
         environment_gaps.push(
-            "KVM absent on host: TCG evidence only; not hardware proof (accepted for P02)"
+            "KVM absent on host: TCG evidence only; not hardware proof (accepted for P03)"
                 .to_string(),
         );
     }
@@ -661,7 +661,7 @@ fn lane_phase(repo: &Path, mode: &str) -> u8 {
         .unwrap_or_default();
 
     let report = RunReport {
-        phase: "P02".into(),
+        phase: "P03".into(),
         mode: if full { "full".into() } else { "image".into() },
         commit_sha: commit.clone(),
         dirty,
@@ -850,7 +850,7 @@ fn fail_lane(dir: &Path, lane: &str, reasons: Vec<String>) -> u8 {
     let _ = sys::write(
         &dir.join("summary.json"),
         &Json::obj()
-            .set("phase", "P01")
+            .set("phase", "P03")
             .set("mode", lane)
             .set("overall", "FAIL")
             .set(

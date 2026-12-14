@@ -382,31 +382,80 @@ pub fn classify(spec: &CaseSpec, qemu_status: i32, serial: &str) -> Verdict {
                     )),
                 }
                 let idle_ticks = field_value(idle, "ticks").and_then(|v| v.parse::<u64>().ok());
-                match idle_ticks {
-                    Some(t0) if t0 > 0 => {
+                let idle_mono_ns = field_value(idle, "mono_ns").and_then(|v| v.parse::<u64>().ok());
+                let idle_switches =
+                    field_value(idle, "switches").and_then(|v| v.parse::<u64>().ok());
+                if field_value(idle, "scheduler") != Some("rr-preemptive") {
+                    reasons.push("normal idle marker missing scheduler=rr-preemptive".into());
+                }
+                match field_value(idle, "threads").and_then(|v| v.parse::<u64>().ok()) {
+                    Some(n) if n >= 2 => {}
+                    other => reasons.push(format!(
+                        "normal idle marker missing threads>=2 (got {other:?})"
+                    )),
+                }
+                if !matches!(idle_mono_ns, Some(ns) if ns > 0) {
+                    reasons.push("normal idle marker missing positive mono_ns=".into());
+                }
+                if !matches!(idle_switches, Some(sw) if sw > 0) {
+                    reasons.push("normal idle marker missing positive switches=".into());
+                }
+                match (idle_ticks, idle_mono_ns, idle_switches) {
+                    (Some(t0), Some(ns0), Some(sw0)) if t0 > 0 && ns0 > 0 && sw0 > 0 => {
                         let hb_lines = marker_lines(&lines, marker::KERNEL_HEARTBEAT);
                         if hb_lines.is_empty() {
                             reasons.push(
                                 "normal image emitted no interrupt-driven heartbeat ticks".into(),
                             );
                         } else {
-                            let mut prev = t0;
+                            let mut prev_ticks = t0;
+                            let mut prev_ns = ns0;
+                            let mut prev_sw = sw0;
                             for hb in hb_lines {
                                 if field_value(hb, "if") != Some("1") {
                                     reasons.push("normal heartbeat missing if=1".into());
                                 }
+                                match field_value(hb, "tid").and_then(|v| v.parse::<u64>().ok()) {
+                                    Some(tid) if tid > 0 => {}
+                                    other => reasons.push(format!(
+                                        "normal heartbeat missing positive tid= (got {other:?})"
+                                    )),
+                                }
                                 match field_value(hb, "ticks").and_then(|v| v.parse::<u64>().ok()) {
-                                    Some(t) if t > prev => prev = t,
+                                    Some(t) if t > prev_ticks => prev_ticks = t,
                                     Some(t) => reasons.push(format!(
-                                        "normal heartbeat tick {t} did not advance past {prev}"
+                                        "normal heartbeat tick {t} did not advance past {prev_ticks}"
                                     )),
                                     None => reasons
                                         .push("normal heartbeat missing numeric ticks=".into()),
                                 }
+                                match field_value(hb, "mono_ns")
+                                    .and_then(|v| v.parse::<u64>().ok())
+                                {
+                                    Some(ns) if ns > prev_ns => prev_ns = ns,
+                                    Some(ns) => reasons.push(format!(
+                                        "normal heartbeat mono_ns {ns} did not advance past {prev_ns}"
+                                    )),
+                                    None => reasons
+                                        .push("normal heartbeat missing numeric mono_ns=".into()),
+                                }
+                                match field_value(hb, "switches")
+                                    .and_then(|v| v.parse::<u64>().ok())
+                                {
+                                    Some(sw) if sw > prev_sw => prev_sw = sw,
+                                    Some(sw) => reasons.push(format!(
+                                        "normal heartbeat switches {sw} did not advance past {prev_sw}"
+                                    )),
+                                    None => reasons
+                                        .push("normal heartbeat missing numeric switches=".into()),
+                                }
                             }
                         }
                     }
-                    _ => reasons.push("normal idle marker missing positive ticks=".into()),
+                    (None, _, _) | (Some(0), _, _) => {
+                        reasons.push("normal idle marker missing positive ticks=".into());
+                    }
+                    _ => {}
                 }
             }
         }
@@ -844,7 +893,7 @@ mod tests {
 
     fn normal_serial() -> String {
         format!(
-            "{}\n{} map_key=7 backend=exitbootservices\n{} handoff=0xc00000\n{} variant=0 fb=1 acpi=1\n{} variant=0 cr3=0x123000 heap_bytes=2097152 if=1 ticks=5 controller=pic8259 timer=pit8254 state=interrupt-idle\n{} ticks=25 if=1\n{} ticks=125 if=1\n",
+            "{}\n{} map_key=7 backend=exitbootservices\n{} handoff=0xc00000\n{} variant=0 fb=1 acpi=1\n{} variant=0 cr3=0x123000 heap_bytes=2097152 if=1 ticks=5 mono_ns=50000754 scheduler=rr-preemptive threads=3 switches=4 controller=pic8259 timer=pit8254 state=interrupt-idle\n{} ticks=25 mono_ns=250003771 tid=2 switches=6 if=1\n{} ticks=125 mono_ns=1250018857 tid=2 switches=8 if=1\n",
             marker::BOOT,
             marker::BOOT_EXITOK,
             marker::KERNEL_ENTRY,
@@ -874,7 +923,7 @@ mod tests {
         assert_eq!(v.classification, Classification::Unexpected);
 
         let no_heartbeat = format!(
-            "{}\n{} map_key=7\n{} handoff=0xc00000\n{} cr3=0x123000 heap_bytes=2097152 if=1 ticks=5 state=interrupt-idle\n",
+            "{}\n{} map_key=7\n{} handoff=0xc00000\n{} cr3=0x123000 heap_bytes=2097152 if=1 ticks=5 mono_ns=50000754 scheduler=rr-preemptive threads=3 switches=4 state=interrupt-idle\n",
             marker::BOOT,
             marker::BOOT_EXITOK,
             marker::KERNEL_ENTRY,
@@ -884,7 +933,7 @@ mod tests {
         assert_eq!(v.classification, Classification::Unexpected);
 
         let stuck_ticks = format!(
-            "{}\n{} map_key=7\n{} handoff=0xc00000\n{} cr3=0x123000 heap_bytes=2097152 if=1 ticks=5 state=interrupt-idle\n{} ticks=5 if=1\n",
+            "{}\n{} map_key=7\n{} handoff=0xc00000\n{} cr3=0x123000 heap_bytes=2097152 if=1 ticks=5 mono_ns=50000754 scheduler=rr-preemptive threads=3 switches=4 state=interrupt-idle\n{} ticks=5 mono_ns=50000754 tid=2 switches=4 if=1\n",
             marker::BOOT,
             marker::BOOT_EXITOK,
             marker::KERNEL_ENTRY,
@@ -896,6 +945,18 @@ mod tests {
 
         let no_cr3 = normal_serial().replace("cr3=0x123000 ", "");
         let v = classify(&case_of("n"), 124, &no_cr3);
+        assert_eq!(v.classification, Classification::Unexpected);
+
+        let no_sched = normal_serial().replace("scheduler=rr-preemptive ", "");
+        let v = classify(&case_of("n"), 124, &no_sched);
+        assert_eq!(v.classification, Classification::Unexpected);
+
+        let stuck_switches = normal_serial().replace("switches=8", "switches=6");
+        let v = classify(&case_of("n"), 124, &stuck_switches);
+        assert_eq!(v.classification, Classification::Unexpected);
+
+        let bad_tid = normal_serial().replace("tid=2", "tid=0");
+        let v = classify(&case_of("n"), 124, &bad_tid);
         assert_eq!(v.classification, Classification::Unexpected);
     }
 

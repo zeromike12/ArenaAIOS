@@ -97,8 +97,11 @@ pub const TEST_EXIT_PREFIX: &str = "ARENAOS-KERNEL-EXIT channel=isa-debug-exit v
 /// state invalidates the pristine loaded-image SHA-256 digest); entries 13..18
 /// are the P01 CPU table, exception, and hardware timer assertions (exercised
 /// after the P02 `CR3` transition); entries 18..25 are the P02 physical
-/// allocator, 4-level paging, W^X/NX/guard-page fault, and kernel heap tests.
-pub const GUEST_TESTS: [&str; 25] = [
+/// allocator, 4-level paging, W^X/NX/guard-page fault, and kernel heap tests;
+/// entries 25..34 are the P03 dynamic frame ownership, monotonic clock,
+/// multitasking, hardware preemption, sleep/block/wake, idle residency,
+/// thread-stack guard/sync, and stress reclamation tests.
+pub const GUEST_TESTS: [&str; 34] = [
     "post-exit-execution",
     "handoff-magic-version-size",
     "handoff-image-identity",
@@ -124,6 +127,15 @@ pub const GUEST_TESTS: [&str; 25] = [
     "mm-fault-wp-and-wx-alias",
     "mm-fault-nx-enforce",
     "mm-kernel-heap",
+    "mm-dynamic-ownership",
+    "clock-monotonic",
+    "sched-threads-and-yield",
+    "sched-preempt-cpu-bound",
+    "sched-sleep-deadline",
+    "sched-block-wake-no-lost",
+    "sched-idle-residency",
+    "sched-stack-guard-and-sync",
+    "sched-stress-reclaim-accounting",
 ];
 
 /// Test-only QEMU exit values (`isa-debug-exit` value << 1 | 1).

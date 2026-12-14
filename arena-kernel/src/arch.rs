@@ -86,7 +86,6 @@ pub fn interrupts_enabled() -> bool {
 }
 
 /// Read the CPU direction flag (`RFLAGS.DF`, bit 10).
-#[cfg(feature = "test-exit")]
 pub fn direction_flag_set() -> bool {
     let flags: u64;
     // SAFETY: `pushfq/pop` only reads flags.
@@ -99,6 +98,29 @@ pub fn direction_flag_set() -> bool {
         );
     }
     flags & (1 << 10) != 0
+}
+
+/// Control register `CR0` bit 3: Task Switched (`TS`).
+///
+/// Setting `CR0.TS = 1` causes any accidental x87/MMX/SSE/AVX instruction to
+/// raise `#NM` (vector 7, Device Not Available) so preemptible kernel code
+/// cannot silently rely on unpreserved FPU/SIMD state before P05.
+pub const CR0_TS: u64 = 1 << 3;
+
+/// Enable hardware `#NM` trapping on any FPU/SIMD instruction (`CR0.TS = 1`).
+pub fn enable_fpu_trap() {
+    let cr0 = read_cr0();
+    if (cr0 & CR0_TS) == 0 {
+        // SAFETY: setting CR0.TS at CPL 0 preserves all paging/protection bits
+        // and enforces the P03 prohibition on FPU/SIMD use until P05.
+        unsafe { write_cr0(cr0 | CR0_TS) };
+    }
+}
+
+/// True when `CR0.TS` is set (hardware FPU/SIMD trap active).
+#[cfg(feature = "test-exit")]
+pub fn fpu_trap_enabled() -> bool {
+    (read_cr0() & CR0_TS) != 0
 }
 
 /// Read `rsp`.
@@ -415,6 +437,25 @@ pub unsafe fn lidt(idtr: &DescriptorTablePointer) {
 pub fn halt() {
     // SAFETY: `hlt` at CPL 0 suspends execution until the next unmasked IRQ/NMI.
     unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)) };
+}
+
+/// Atomically unmask interrupts and halt (`sti; hlt`).
+///
+/// Per Intel SDM Vol. 2B (`STI`), `sti` inhibits maskable interrupts until
+/// after the immediately following instruction executes, eliminating the classic
+/// lost-wakeup window between checking a runnable queue with `IF = 0` and
+/// executing `hlt`.
+///
+/// # Safety
+///
+/// Kernel CPU tables, IDT, and interrupt controller must be initialized, and
+/// no non-sleepable locks may be held.
+pub unsafe fn sti_and_halt() {
+    // SAFETY: delegated to caller; `sti` followed immediately by `hlt` is
+    // architecturally atomic with respect to maskable IRQ delivery.
+    unsafe {
+        core::arch::asm!("sti", "hlt", options(nomem, nostack));
+    }
 }
 
 /// Mask interrupts and halt this CPU permanently. Never returns.
