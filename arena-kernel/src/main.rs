@@ -10,8 +10,9 @@
 //! * identity-mapped physical memory (no kernel page tables yet — see
 //!   `docs/LIMITATIONS.md`).
 //!
-//! The kernel never returns: a normal image idles as a resident kernel, a
-//! qualification image terminates through the test-only exit port.
+//! The kernel never returns: a normal image installs kernel-owned CPU tables,
+//! PIC/PIT timer interrupts, and idles with interrupts enabled; qualification
+//! and negative-probe images terminate through the test-only exit port.
 //!
 //! # Entry order
 //!
@@ -22,9 +23,13 @@
 //! 3. `arena_abi::validate` checks the handoff (rules are host-tested and
 //!    implemented by the same crate the loader used).
 //! 4. `variant::cross_check` refuses behaviour/build mismatches.
-//! 5. The behaviour selects the resident product path or the test-only suite.
+//! 5. The behaviour selects the resident product path or a test-only probe/suite
+//!    (in `qualify`, the pristine loaded-image SHA-256 check runs *before*
+//!    mutable CPU tables modify `.bss`).
 //!
-//! P00 scope: no allocator, no interrupts, no page tables, no scheduler.
+//! P01 scope: GDT/TSS/IST1, 256-entry IDT, exception handling/containment,
+//! remapped 8259A PIC + 8254 PIT periodic timer, interrupt-driven normal idle.
+//! No frame allocator, page tables, scheduler, user mode, or SMP yet.
 //!
 //! # Host testing
 //!
@@ -38,18 +43,24 @@
 #![deny(missing_docs)]
 
 mod arch;
+mod cpu_tables;
 mod serial;
+mod timer;
+mod traps;
 
-// The guest qualification suite is compiled out of the production image.
+// The guest qualification suite and test-only exception triggers/probes are
+// compiled out of the production image.
 #[cfg(feature = "test-exit")]
 mod guest;
+#[cfg(feature = "test-exit")]
+mod test_probes;
 
 mod entry;
 mod runtime;
 
 // Pure modules live in the library target so host tests can reach them
 // without linking a freestanding binary.
-pub use arena_kernel::{sha256, variant};
+pub use arena_kernel::{cpu, idt, pic_pit, sha256, variant};
 
 use arena_abi::handoff::BootInfo;
 use arena_abi::marker;
@@ -141,8 +152,8 @@ pub unsafe extern "C" fn kernel_main(handoff: u64) -> ! {
 
     // Only the product behaviour is compiled into the product kernel. The
     // test-only behaviours are behind the feature so that no test marker
-    // string, and no `test_exit` symbol, exists in `arenaos.img` at all
-    // (`xtask::purity` verifies this on the built ELF).
+    // string, no test exception probes, and no `test_exit` symbol exist in
+    // `arenaos.img` at all (`xtask::purity` verifies this on the built ELF).
     match validated.behavior {
         TestBehavior::Normal => runtime::normal_boot(info),
         #[cfg(feature = "test-exit")]
@@ -154,6 +165,10 @@ pub unsafe extern "C" fn kernel_main(handoff: u64) -> ! {
         // status.
         #[cfg(feature = "test-exit")]
         TestBehavior::PanicProbe => panic!("arenaos panic probe (test-only image)"),
+        #[cfg(feature = "test-exit")]
+        TestBehavior::FatalExceptionProbe => runtime::fatal_exception_boot(info),
+        #[cfg(feature = "test-exit")]
+        TestBehavior::DoubleFaultProbe => runtime::double_fault_boot(info),
         // Unreachable: `variant::cross_check` already refused every
         // behaviour this build was not made for. Refused again so the
         // property survives any future relaxation of that check.

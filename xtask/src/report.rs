@@ -83,18 +83,23 @@ pub fn family_name(family: &CaseFamily) -> String {
         CaseFamily::Normal => "normal".into(),
         CaseFamily::Hang => "hang".into(),
         CaseFamily::Panic => "panic".into(),
+        CaseFamily::Exception { name, .. } => format!("exception:{name}"),
         CaseFamily::Fault(reason) => format!("fault:{reason}"),
     }
 }
 
 /// Classification a passing run must produce for a family.
 ///
-/// Positive families must be `PASS`; negative families (hang, panic, fault)
-/// must be `EXPECTED`. A family is never allowed to be expected-`UNEXPECTED`.
+/// Positive families must be `PASS`; negative families (hang, panic,
+/// exception containment, handoff fault) must be `EXPECTED`. A family is never
+/// allowed to be expected-`UNEXPECTED`.
 pub fn expected_classification(family: &CaseFamily) -> &'static str {
     match family {
         CaseFamily::Qualify | CaseFamily::Normal => "PASS",
-        CaseFamily::Hang | CaseFamily::Panic | CaseFamily::Fault(_) => "EXPECTED",
+        CaseFamily::Hang
+        | CaseFamily::Panic
+        | CaseFamily::Exception { .. }
+        | CaseFamily::Fault(_) => "EXPECTED",
     }
 }
 
@@ -414,13 +419,7 @@ impl RunReport {
         ));
         s.push_str("## Cases\n\n| id | family | expected status | actual | classification | duration ms |\n|---|---|---:|---:|---|---:|\n");
         for c in &self.cases {
-            let family = match &c.spec.family {
-                CaseFamily::Qualify => "qualify".into(),
-                CaseFamily::Normal => "normal".into(),
-                CaseFamily::Hang => "hang".into(),
-                CaseFamily::Panic => "panic".into(),
-                CaseFamily::Fault(r) => format!("fault:{r}"),
-            };
+            let family = family_name(&c.spec.family);
             s.push_str(&format!(
                 "| {} | {} | {} | {} | {} | {} |\n",
                 c.spec.id,

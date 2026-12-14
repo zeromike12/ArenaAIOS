@@ -287,6 +287,7 @@ fn rejects_bad_flags() {
 #[test]
 fn rejects_bad_variant_and_behavior() {
     expect_err(|i| i.boot_variant = 9, HandoffError::BadVariant);
+    expect_err(|i| i.test_behavior = 6, HandoffError::BadTestBehavior);
     expect_err(|i| i.test_behavior = 7, HandoffError::BadTestBehavior);
 }
 
@@ -304,14 +305,17 @@ fn rejects_test_behavior_in_normal_image() {
 
 #[test]
 fn rejects_smuggled_behavior_in_normal_image() {
-    let mut arena = Arena::new(ARENA_SIZE);
-    let mut info = valid_boot_info(&mut arena);
-    info.boot_variant = crate::BOOT_VARIANT_NORMAL;
-    info.test_behavior = 2;
-    assert_eq!(
-        validate_arena(&arena, &info).err(),
-        Some(HandoffError::TestBehaviorInNormalImage)
-    );
+    for raw_behavior in [2u32, 3, 4, 5] {
+        let mut arena = Arena::new(ARENA_SIZE);
+        let mut info = valid_boot_info(&mut arena);
+        info.boot_variant = crate::BOOT_VARIANT_NORMAL;
+        info.test_behavior = raw_behavior;
+        assert_eq!(
+            validate_arena(&arena, &info).err(),
+            Some(HandoffError::TestBehaviorInNormalImage),
+            "behavior {raw_behavior} must be rejected in normal image"
+        );
+    }
 }
 
 #[test]

@@ -16,8 +16,21 @@
 //! markers or exit port (see `docs/TESTING.md`, "product purity").
 
 use crate::arch;
+use crate::cpu::{
+    decode_tss64_base, decode_tss64_limit, tss64_descriptor_type, Tss64, DOUBLE_FAULT_IST_INDEX,
+    KERNEL_CS, KERNEL_DS, KERNEL_TSS_SELECTOR, TSS64_TYPE_BUSY,
+};
+use crate::cpu_tables;
+use crate::idt::{
+    stub_address, GATE_TYPE_INTERRUPT64, IDT_ENTRIES, IDT_LIMIT, TRAP_STUB_STRIDE, VEC_BP, VEC_DF,
+    VEC_GP, VEC_TIMER,
+};
+use crate::runtime;
 use crate::serial;
 use crate::sha256;
+use crate::test_probes;
+use crate::timer;
+use crate::traps;
 use arena_abi::elf;
 use arena_abi::handoff::{
     BootInfo, MemoryDescriptor, SegmentRecord, ABI_VERSION, BOOT_INFO_SIZE, FLAG_BOOT_VARIANT_VALID,
@@ -25,7 +38,7 @@ use arena_abi::handoff::{
 use arena_abi::marker;
 use arena_abi::validate::{validate, HandoffError};
 
-/// Fixed-capacity result accumulator (no allocator in P00).
+/// Fixed-capacity result accumulator (no allocator in P00/P01).
 pub struct Suite {
     passed: usize,
     failed: usize,
@@ -131,9 +144,10 @@ impl Default for Suite {
 
 /// Run the complete suite against the live handoff.
 pub fn run_all(suite: &mut Suite, info: &BootInfo) {
+    // ---- P00 regression suite (runs BEFORE mutable CPU tables modify .bss) -
     post_exit_execution(suite);
-    // `handoff_identity` covers both the magic/version/size record and the
-    // image-hash recomputation; there is no separate image step.
+    // `handoff_identity` recomputes SHA-256 over the pristine loaded image
+    // window before any static mutable kernel state invalidates that digest.
     handoff_identity(suite, info);
     memory_map(suite, info);
     segment_layout(suite, info);
@@ -142,6 +156,15 @@ pub fn run_all(suite: &mut Suite, info: &BootInfo) {
     acpi(suite, info);
     framework_selfcheck(suite);
     malformed_rejection(suite, info);
+
+    // ---- P01 CPU tables, exceptions, and periodic timer --------------------
+    runtime::init_cpu_and_interrupts();
+    cpu_gdt_tss_installed(suite);
+    cpu_idt_installed(suite);
+    exception_recoverable_bp(suite);
+    exception_error_code_gp(suite);
+    timer_periodic_ticks(suite);
+
     let (passed, failed) = suite.totals();
     serial::print("# suite-totals passed=");
     serial::print_u64(passed as u64);
@@ -393,4 +416,240 @@ fn malformed_rejection(suite: &mut Suite, info: &BootInfo) {
     let mut copy = pristine;
     copy.flags = FLAG_BOOT_VARIANT_VALID | (1 << 31);
     suite.check_reject(&copy, HandoffError::BadFlags);
+}
+
+fn cpu_gdt_tss_installed(suite: &mut Suite) {
+    suite.begin("cpu-gdt-tss-installed");
+    let gdtr = arch::sgdt();
+    let expected = cpu_tables::expected_gdtr();
+    let gdtr_base = gdtr.base;
+    let gdtr_limit = gdtr.limit;
+    let exp_base = expected.base;
+    let exp_limit = expected.limit;
+
+    let cs = arch::read_cs();
+    let ds = arch::read_ds();
+    let ss = arch::read_ss();
+    let tr = arch::read_tr();
+    let tss_desc = cpu_tables::live_tss_descriptor();
+    let tss_type = tss64_descriptor_type(tss_desc);
+    let tss_limit = decode_tss64_limit(tss_desc);
+    let tss_base = decode_tss64_base(tss_desc);
+    let tss = cpu_tables::live_tss();
+    let (ist1_bottom, ist1_top) = cpu_tables::ist1_bounds();
+    let ist1 = tss.get_ist(DOUBLE_FAULT_IST_INDEX).unwrap_or(0);
+    let if_masked = !arch::interrupts_enabled();
+
+    serial::print("# cpu-gdt base=");
+    serial::print_hex(gdtr_base);
+    serial::kv_hex(" limit", gdtr_limit as u64);
+    serial::kv_hex(" cs", cs as u64);
+    serial::kv_hex(" ds", ds as u64);
+    serial::kv_hex(" ss", ss as u64);
+    serial::kv_hex(" tr", tr as u64);
+    serial::kv_hex(" tss_base", tss_base);
+    serial::kv_hex(" tss_type", tss_type as u64);
+    serial::kv_hex(" ist1", ist1);
+    serial::print("\n");
+
+    let ok = gdtr_base == exp_base
+        && gdtr_limit == exp_limit
+        && cs == KERNEL_CS
+        && ds == KERNEL_DS
+        && ss == KERNEL_DS
+        && tr == KERNEL_TSS_SELECTOR
+        && tss_type == TSS64_TYPE_BUSY
+        && tss_limit == Tss64::LIMIT
+        && ist1 == ist1_top
+        && ist1 > ist1_bottom
+        && ist1.is_multiple_of(16)
+        && if_masked;
+
+    suite.check(
+        ok,
+        if ok {
+            "gdt-tss-cs-tr-ist1-active"
+        } else {
+            "gdt-tss-state-mismatch"
+        },
+    );
+}
+
+fn cpu_idt_installed(suite: &mut Suite) {
+    suite.begin("cpu-idt-installed");
+    let idtr = arch::sidt();
+    let expected = cpu_tables::expected_idtr();
+    let idtr_base = idtr.base;
+    let idtr_limit = idtr.limit;
+    let exp_base = expected.base;
+    let exp_limit = expected.limit;
+
+    let (stubs_start, stubs_end) = traps::stub_table_bounds();
+    let stubs_span_ok =
+        stubs_end.wrapping_sub(stubs_start) == (IDT_ENTRIES as u64) * TRAP_STUB_STRIDE;
+
+    let check_gate = |vec: u8, want_ist: u8| -> bool {
+        let e = cpu_tables::live_idt_entry(vec);
+        e.is_present()
+            && e.selector() == KERNEL_CS
+            && e.ist() == want_ist
+            && e.gate_type() == GATE_TYPE_INTERRUPT64
+            && e.dpl() == 0
+            && e.offset() == stub_address(stubs_start, vec)
+    };
+
+    let gates_ok = check_gate(VEC_BP, 0)
+        && check_gate(VEC_DF, DOUBLE_FAULT_IST_INDEX)
+        && check_gate(VEC_GP, 0)
+        && check_gate(VEC_TIMER, 0);
+
+    serial::print("# cpu-idt base=");
+    serial::print_hex(idtr_base);
+    serial::kv_hex(" limit", idtr_limit as u64);
+    serial::kv_hex(" stubs_start", stubs_start);
+    serial::kv_hex(" stubs_span", stubs_end.wrapping_sub(stubs_start));
+    serial::print("\n");
+
+    let ok = idtr_base == exp_base
+        && idtr_limit == IDT_LIMIT
+        && exp_limit == IDT_LIMIT
+        && stubs_span_ok
+        && gates_ok;
+
+    suite.check(
+        ok,
+        if ok {
+            "idt-256-gates-and-df-ist1-active"
+        } else {
+            "idt-state-mismatch"
+        },
+    );
+}
+
+fn exception_recoverable_bp(suite: &mut Suite) {
+    suite.begin("exception-recoverable-bp");
+    let r = test_probes::run_bp_probe();
+    let df_clean_after = !arch::direction_flag_set();
+
+    serial::print("# bp-probe fired=");
+    serial::print_u64(r.fired_count as u64);
+    serial::kv(" vec", r.vector);
+    serial::kv_hex(" err", r.error_code);
+    serial::kv_hex(" rip", r.observed_rip);
+    serial::kv_hex(" expected_rip", r.expected_rip);
+    serial::kv_hex(" cs", r.cs);
+    serial::kv(" handler_df_clear", r.handler_df_clear as u64);
+    serial::kv(" iretq_df", r.iretq_restored_df as u64);
+    serial::kv(" gprs_ok", r.gprs_preserved as u64);
+    serial::print("\n");
+
+    let ok = r.fired_count == 1
+        && r.vector == VEC_BP as u64
+        && r.error_code == 0
+        && r.observed_rip == r.expected_rip
+        && r.cs == KERNEL_CS as u64
+        && r.handler_df_clear
+        && r.iretq_restored_df
+        && r.gprs_preserved
+        && df_clean_after;
+
+    suite.check(
+        ok,
+        if ok {
+            "bp-delivered-captured-and-returned"
+        } else {
+            "bp-probe-mismatch"
+        },
+    );
+}
+
+fn exception_error_code_gp(suite: &mut Suite) {
+    suite.begin("exception-error-code-gp");
+    let r = test_probes::run_gp_error_code_probe();
+
+    serial::print("# gp-probe fired=");
+    serial::print_u64(r.fired_count as u64);
+    serial::kv(" vec", r.vector);
+    serial::kv_hex(" err", r.error_code);
+    serial::kv_hex(" rip", r.observed_rip);
+    serial::kv_hex(" expected_rip", r.expected_fault_rip);
+    serial::kv_hex(" ds_after", r.ds_after as u64);
+    serial::print("\n");
+
+    let ok = r.fired_count == 1
+        && r.vector == VEC_GP as u64
+        && r.error_code == test_probes::INVALID_GDT_SELECTOR as u64
+        && r.observed_rip == r.expected_fault_rip
+        && r.ds_after == KERNEL_DS;
+
+    suite.check(
+        ok,
+        if ok {
+            "gp-error-code-0x28-captured-and-returned"
+        } else {
+            "gp-probe-mismatch"
+        },
+    );
+}
+
+fn timer_periodic_ticks(suite: &mut Suite) {
+    suite.begin("timer-periodic-ticks");
+    const TARGET_SAMPLES: u64 = 6;
+    const MAX_HALTS: u64 = 128;
+
+    let if_before = arch::interrupts_enabled();
+    let t0 = timer::ticks();
+
+    // SAFETY: kernel-owned GDT, TSS, IDT, remapped 8259A PIC (IRQ 0 only),
+    // and 8254 PIT Channel 0 were initialized in `init_cpu_and_interrupts`.
+    unsafe { arch::sti() };
+    let if_during = arch::interrupts_enabled();
+
+    let mut prev = t0;
+    let mut samples = 0u64;
+    let mut monotonic = true;
+    for _ in 0..MAX_HALTS {
+        arch::halt();
+        let cur = timer::ticks();
+        if cur < prev {
+            monotonic = false;
+            break;
+        }
+        if cur > prev {
+            samples += 1;
+            prev = cur;
+            if samples >= TARGET_SAMPLES {
+                break;
+            }
+        }
+    }
+
+    arch::cli();
+    let if_after = arch::interrupts_enabled();
+    let t_end = timer::ticks();
+
+    serial::print("# timer-probe t0=");
+    serial::print_u64(t0);
+    serial::kv(" t_end", t_end);
+    serial::kv(" samples", samples);
+    serial::kv(" if_before", if_before as u64);
+    serial::kv(" if_during", if_during as u64);
+    serial::kv(" if_after", if_after as u64);
+    serial::print("\n");
+
+    let ok = !if_before
+        && if_during
+        && !if_after
+        && monotonic
+        && samples >= TARGET_SAMPLES
+        && t_end >= t0 + TARGET_SAMPLES;
+
+    suite.check(
+        ok,
+        if ok {
+            "pit-irq0-monotonic-ticks-verified"
+        } else {
+            "timer-ticks-failed"
+        },
+    );
 }

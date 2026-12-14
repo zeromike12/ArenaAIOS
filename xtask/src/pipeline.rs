@@ -123,7 +123,14 @@ fn do_build(
 
     if full {
         let start = Instant::now();
-        for kind in ["qualify", "hang", "panic", "fault"] {
+        for kind in [
+            "qualify",
+            "hang",
+            "panic",
+            "fatalexc",
+            "doublefault",
+            "fault",
+        ] {
             let k = build::build_kernel(repo, kind, &mut log)?;
             artifacts.kernels.push((kind.into(), k));
         }
@@ -174,7 +181,15 @@ fn do_build(
                 qk.problems
             ));
         }
-        for kind in ["normal", "qualify", "hang", "panic", "fault"] {
+        for kind in [
+            "normal",
+            "qualify",
+            "hang",
+            "panic",
+            "fatalexc",
+            "doublefault",
+            "fault",
+        ] {
             let k = artifacts.kernel(kind).ok_or_else(|| {
                 format!("internal: kernel for kind {kind} missing from the artifact set")
             })?;
@@ -305,7 +320,7 @@ pub fn test(args: &[String]) -> u8 {
         Some("guest") => lane_guest(&repo),
         Some("phase") => lane_phase(&repo, &mode),
         Some("release") => {
-            eprintln!("test --lane release: not implemented in P00 (no release criteria defined).");
+            eprintln!("test --lane release: not implemented in P01 (no release criteria defined).");
             eprintln!("This is a deliberate failure: a green placeholder would be a false claim.");
             3
         }
@@ -364,7 +379,7 @@ fn lane_quick(repo: &Path) -> u8 {
             "quick lane exceeded {BUDGET_QUICK_MS} ms budget (took {ms} ms)"
         ));
     }
-    finish_lane(&dir, "P00", "quick", &reasons, &timings, ms)
+    finish_lane(&dir, "P01", "quick", &reasons, &timings, ms)
 }
 
 fn lane_guest(repo: &Path) -> u8 {
@@ -433,7 +448,7 @@ fn lane_guest(repo: &Path) -> u8 {
             "guest lane exceeded {BUDGET_GUEST_MS} ms budget (took {ms} ms)"
         ));
     }
-    finish_lane(&dir, "P00", "guest", &reasons, &timings, ms)
+    finish_lane(&dir, "P01", "guest", &reasons, &timings, ms)
 }
 
 fn lane_phase(repo: &Path, mode: &str) -> u8 {
@@ -526,14 +541,21 @@ fn lane_phase(repo: &Path, mode: &str) -> u8 {
     let mut records = Vec::new();
     let mut guest_total = 0u128;
     for spec in &specs {
-        // One loader per case. A fault case names the loader that was built
-        // with *that* corruption compiled in, so no case can pass on an image
-        // that was built for a different fault.
+        // One loader per case. A fault or exception case names the loader
+        // that was built with *that* probe/corruption compiled in, so no case
+        // can pass on an image built for a different condition.
         let loader_kind = match &spec.family {
             CaseFamily::Qualify => "qualify",
             CaseFamily::Normal => "normal",
             CaseFamily::Hang => "hang",
             CaseFamily::Panic => "panic",
+            CaseFamily::Exception { require_ist, .. } => {
+                if *require_ist {
+                    "doublefault"
+                } else {
+                    "fatalexc"
+                }
+            }
             CaseFamily::Fault(_) => fault_loader_for(&spec.id),
         };
         let image_name = format!("arenaos-{}.img", case_image_suffix(&spec.id));
@@ -549,6 +571,7 @@ fn lane_phase(repo: &Path, mode: &str) -> u8 {
             CaseFamily::Normal => 12,
             CaseFamily::Hang => 15,
             CaseFamily::Panic => 30,
+            CaseFamily::Exception { .. } => 30,
             CaseFamily::Fault(_) => 30,
         };
         let plan = BootPlan {
@@ -607,7 +630,7 @@ fn lane_phase(repo: &Path, mode: &str) -> u8 {
     let mut environment_gaps = Vec::new();
     if !Path::new("/dev/kvm").exists() {
         environment_gaps.push(
-            "KVM absent on host: TCG evidence only; not hardware proof (accepted for P00)"
+            "KVM absent on host: TCG evidence only; not hardware proof (accepted for P01)"
                 .to_string(),
         );
     }
@@ -622,7 +645,7 @@ fn lane_phase(repo: &Path, mode: &str) -> u8 {
         .unwrap_or_default();
 
     let report = RunReport {
-        phase: "P00".into(),
+        phase: "P01".into(),
         mode: if full { "full".into() } else { "image".into() },
         commit_sha: commit.clone(),
         dirty,
@@ -811,7 +834,7 @@ fn fail_lane(dir: &Path, lane: &str, reasons: Vec<String>) -> u8 {
     let _ = sys::write(
         &dir.join("summary.json"),
         &Json::obj()
-            .set("phase", "P00")
+            .set("phase", "P01")
             .set("mode", lane)
             .set("overall", "FAIL")
             .set(

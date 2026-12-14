@@ -23,5 +23,8 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod cpu;
+pub mod idt;
+pub mod pic_pit;
 pub mod sha256;
 pub mod variant;

@@ -63,6 +63,14 @@ pub enum TestBehavior {
     /// handoff validation. Exists so panic detection is proven on a real
     /// guest panic, not on a fabricated log line.
     PanicProbe,
+    /// Qualification image: install CPU tables and trigger an unrecoverable
+    /// fatal CPU exception (`#UD`) with no recovery hook to prove fail-closed
+    /// exception containment.
+    FatalExceptionProbe,
+    /// Qualification image: install CPU tables and corrupt `RSP` to a
+    /// non-canonical address before a stack push to trigger a real hardware
+    /// `#SS` -> `#DF` escalation and prove IST1 stack-switch containment.
+    DoubleFaultProbe,
 }
 
 impl TestBehavior {
@@ -73,6 +81,8 @@ impl TestBehavior {
             1 => Some(TestBehavior::Qualify),
             2 => Some(TestBehavior::Hang),
             3 => Some(TestBehavior::PanicProbe),
+            4 => Some(TestBehavior::FatalExceptionProbe),
+            5 => Some(TestBehavior::DoubleFaultProbe),
             _ => None,
         }
     }
@@ -84,6 +94,8 @@ impl TestBehavior {
             TestBehavior::Qualify => "qualify",
             TestBehavior::Hang => "hang",
             TestBehavior::PanicProbe => "panic-probe",
+            TestBehavior::FatalExceptionProbe => "fatal-exception-probe",
+            TestBehavior::DoubleFaultProbe => "double-fault-probe",
         }
     }
 }

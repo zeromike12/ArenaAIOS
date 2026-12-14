@@ -98,7 +98,7 @@ asserted at compile time in `arena-abi/src/handoff.rs`.
 | 0x010 | 4 | `boot_variant` | 0 = normal product, 1 = qualification image |
 | 0x014 | 4 | `acpi_rsdp_present` | 0 or 1 |
 | 0x018 | 4 | `framebuffer_present` | 0 or 1 |
-| 0x01c | 4 | `test_behavior` | 0 normal, 1 qualify, 2 hang |
+| 0x01c | 4 | `test_behavior` | 0 normal, 1 qualify, 2 hang, 3 panic-probe, 4 fatal-exception-probe, 5 double-fault-probe |
 | 0x020 | 8 | `memory_map.count` | descriptor count (1..=1024) |
 | 0x028 | 8 | `memory_map.entries` | physical address of the descriptor array |
 | 0x030 | 8 | `memory_map.descriptor_size` | stride (40..=4096, multiple of 8) |
@@ -157,7 +157,7 @@ evidence `ARENAOS-KERNEL-REJECT reason=<token>`):
 | `size == 0x100` | `bad-size` |
 | Undefined flags set or required flag clear | `bad-flags` |
 | `boot_variant` ∈ {0,1} | `bad-variant` |
-| `test_behavior` ∈ {0,1,2} | `bad-test-behavior` |
+| `test_behavior` ∈ {0..=5} | `bad-test-behavior` |
 | Nonzero behaviour in the normal image | `test-behavior-in-normal-image` |
 | Reserved fields, present-booleans | `bad-reserved` |
 | Map count/stride/pointer or no conventional pages | `bad-memory-map` |
@@ -205,9 +205,9 @@ raw port I/O (which do not touch firmware).
 | `BootInfo` page (`EfiLoaderData`) | loader (`AllocateAnyPages`) | kernel | immortal until reused |
 | Descriptor array, segment records (`EfiLoaderData` arena) | loader (`AllocateAnyPages`) | kernel | immortal until reused |
 | `EfiBootServicesData` / `EfiBootServicesCode` | firmware (never freed pre-exit) | kernel (reclaimable in P02 after exit) | intact through `ExitBootServices` |
-| Framebuffer (GOP) | firmware | kernel | rest of the boot; kernel does not write pixels in P00 |
+| Framebuffer (GOP) | firmware | kernel | rest of the boot; kernel does not write pixels in P00/P01 |
 | RSDP / ACPI tables | firmware | kernel (read-only) | rest of the boot |
-| COM1 | loader, then kernel | kernel | diagnostic channel |
+| COM1, 8259A PIC, 8254 PIT | firmware/loader, then kernel | kernel | diagnostic channel and P01 timer/IRQ controller |
 
 Pre-exit invariant (UEFI Spec §7.2): the loader allocates kernel/handoff storage
 solely from `EfiConventionalMemory` via `AllocatePages(AllocateAnyPages,
@@ -215,15 +215,17 @@ EfiLoaderData, …)` and never modifies or frees firmware-owned
 `EfiBootServicesData` or `EfiBootServicesCode` descriptors before
 `ExitBootServices` succeeds.
 
-The kernel must not free or reallocate any of these in P00. P02 introduces the
-frame allocator and will introduce an explicit hand-off of these regions into
-its ownership model (see `docs/P01-HANDOFF.md`).
+The kernel must not free or reallocate any of these in P00/P01. P02 introduces
+the frame allocator and an explicit hand-off of these regions into its
+ownership model (see `docs/P02-HANDOFF.md`).
 
-## 8. What the kernel must not assume
+## 8. What the kernel must not assume at entry
 
 * No page tables of its own; only what firmware set up (identity).
-* No interrupts: `IF = 0`, no IDT, no timer. `hlt` with `IF = 0` is permanent.
-* No allocator, no floating point (P00 does not touch SSE state).
+* At `_start` entry: `IF = 0`, firmware GDT/IDT still active until the kernel
+  installs its own GDT/TSS/IST1, 256-entry IDT, remapped 8259A PIC, and 8254
+  PIT timer (P01).
+* No allocator, no floating point (P00/P01 do not touch SSE state).
 * No firmware services, no filesystem, no block device.
 * Single CPU; APs are not started.
 
@@ -232,8 +234,8 @@ its ownership model (see `docs/P01-HANDOFF.md`).
 Producer and consumer share `arena_abi::marker`. The loader prints
 `ARENAOS-BOOT …`, `ARENAOS-BOOT-EXITOK …` / `-EXITSTALE …` / `-FAIL …`. The
 kernel prints `ARENAOS-KERNEL-ENTRY …`, `-HANDOFF …`, `-REJECT reason=…`,
-`-PANIC`, `-EXIT` (test only), and the qualification image adds
-`ARENAOS-TEST-BEGIN/-PASS/-FAIL` plus `ARENAOS-KERNEL-TESTPASS/-TESTFAIL/-HANG/
--IDLE`. `docs/TESTING.md` §"Evidence grammar" defines how the runner consumes
-each line; `xtask::classify` implements it and is regression-tested against
-fabricated logs.
+`-EXCEPTION vector=…`, `-PANIC`, `-EXIT` (test only), `-IDLE` / `-HEARTBEAT`
+(normal interrupt-driven idle), and the qualification image adds
+`ARENAOS-TEST-BEGIN/-PASS/-FAIL` plus `ARENAOS-KERNEL-TESTPASS/-TESTFAIL/-HANG`.
+`docs/TESTING.md` defines how the runner consumes each line; `xtask::classify`
+implements it and is regression-tested against fabricated logs.

@@ -288,6 +288,8 @@ pub unsafe fn run(
         "normal" => 0u32,
         "hang" => 2,
         "panic" => 3,
+        "fatalexc" => 4,
+        "doublefault" => 5,
         _ => 1,
     };
     let handoff = HandoffParams {

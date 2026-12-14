@@ -54,6 +54,8 @@ pub const TEST_PASS: &str = "ARENAOS-TEST-PASS";
 pub const TEST_FAIL: &str = "ARENAOS-TEST-FAIL";
 /// Explicit kernel panic path.
 pub const KERNEL_PANIC: &str = "ARENAOS-KERNEL-PANIC";
+/// Structured CPU exception diagnostic line (fatal or unexpected vector).
+pub const KERNEL_EXCEPTION: &str = "ARENAOS-KERNEL-EXCEPTION";
 /// Test-only termination through the emulated exit device.
 pub const TEST_EXIT: &str = "ARENAOS-KERNEL-EXIT";
 /// Qualification image terminated successfully.
@@ -62,8 +64,10 @@ pub const KERNEL_TESTPASS: &str = "ARENAOS-KERNEL-TESTPASS";
 pub const KERNEL_TESTFAIL: &str = "ARENAOS-KERNEL-TESTFAIL";
 /// Hang image announces deliberate silence.
 pub const KERNEL_HANG: &str = "ARENAOS-KERNEL-HANG";
-/// Normal image is now resident and idle.
+/// Normal image is now resident and idle (interrupt-driven in P01).
 pub const KERNEL_IDLE: &str = "ARENAOS-KERNEL-IDLE";
+/// Normal image periodic heartbeat proving live hardware timer progress.
+pub const KERNEL_HEARTBEAT: &str = "ARENAOS-KERNEL-HEARTBEAT";
 
 /// Complete line prefixes, each a **single literal**.
 ///
@@ -88,7 +92,11 @@ pub const TEST_EXIT_PREFIX: &str = "ARENAOS-KERNEL-EXIT channel=isa-debug-exit v
 
 /// Guest test names (order matters: the guest runs them in this order and the
 /// parser requires exactly this set, each exactly once).
-pub const GUEST_TESTS: [&str; 13] = [
+///
+/// Entries 0..13 are the P00 regression suite (executed before mutable CPU
+/// tables invalidate the pristine loaded-image SHA-256 digest); entries 13..18
+/// are the P01 CPU table, exception, and hardware timer assertions.
+pub const GUEST_TESTS: [&str; 18] = [
     "post-exit-execution",
     "handoff-magic-version-size",
     "handoff-image-identity",
@@ -102,13 +110,18 @@ pub const GUEST_TESTS: [&str; 13] = [
     "malformed-reject-version",
     "malformed-reject-size",
     "malformed-reject-flags",
+    "cpu-gdt-tss-installed",
+    "cpu-idt-installed",
+    "exception-recoverable-bp",
+    "exception-error-code-gp",
+    "timer-periodic-ticks",
 ];
 
 /// Test-only QEMU exit values (`isa-debug-exit` value << 1 | 1).
 pub const EXIT_TEST_PASS_VALUE: u8 = 0x10; // status 33
 /// Qualification image reported a failed assertion.
 pub const EXIT_TEST_FAIL_VALUE: u8 = 0x11; // status 35
-/// Explicit panic path (matches the P00-E fixture convention).
+/// Explicit panic or fatal exception containment exit (matches P00-E convention).
 pub const EXIT_PANIC_VALUE: u8 = 0x1f; // status 63
 /// Fault-injection image reproduced the expected rejection.
 pub const EXIT_INJECT_OK_VALUE: u8 = 0x12; // status 37

@@ -1,50 +1,98 @@
 //! Kernel boot behaviours.
 //!
-//! Three paths exist, all reachable only through [`crate::kernel_main`] after
-//! the handoff has been validated:
+//! All paths are reachable only through [`crate::kernel_main`] after the boot
+//! handoff has been validated:
 //!
-//! * [`normal_boot`] — the product image. Establishes the resident kernel,
-//!   prints its state, and idles. **It never uses the test-only exit.**
-//! * [`qualification_boot`] — built for the `qualify` behaviour only. Runs the
-//!   guest suite (production code paths plus assertions), then exits through
-//!   `isa-debug-exit` so QEMU status and the serial log jointly form evidence.
-//! * [`hang_boot`] — built for the `hang` behaviour only. Prints a begin
-//!   marker, then idles. The runner must classify a timeout; producing no
-//!   ending is the test.
-//!
-//! [`fault_fail`] is the shared failure sink for a rejected handoff: it exits
-//! through the test-only port in qualification builds and halts otherwise.
+//! * [`normal_boot`] — the product image. Installs kernel-owned GDT/TSS/IDT,
+//!   remapped 8259A PIC, and 8254 PIT timer, enables interrupts (`IF = 1`),
+//!   waits for real hardware timer ticks, emits `ARENAOS-KERNEL-IDLE`, and
+//!   remains resident in an interrupt-driven idle loop. **It never uses the
+//!   test-only exit.**
+//! * [`qualification_boot`] — built for `qualify` only. Runs P00 pristine-image
+//!   assertions, installs CPU tables/interrupts via [`init_cpu_and_interrupts`],
+//!   runs P01 CPU/exception/timer assertions, then exits via `isa-debug-exit`.
+//! * [`hang_boot`] — built for `hang` only. Keeps `IF = 0` and idles silently
+//!   so the runner detects a timeout.
+//! * [`fatal_exception_boot`] / [`double_fault_boot`] — test-only negative
+//!   probes proving fail-closed fatal exception containment and genuine
+//!   hardware `#DF` IST1 stack switching.
 
 use crate::arch;
+use crate::cpu_tables;
 use crate::serial;
+use crate::timer;
+use crate::traps;
 use arena_abi::handoff::BootInfo;
 use arena_abi::marker;
 
-/// Normal product boot: stay resident. Never returns.
+/// Initial ticks awaited via `hlt` before announcing `ARENAOS-KERNEL-IDLE`
+/// (~50 ms at 100 Hz), proving hardware timer interrupts actively wake the CPU.
+const NORMAL_INITIAL_TICKS: u64 = 5;
+
+/// Tick delta from `ARENAOS-KERNEL-IDLE` to the first heartbeat (~200 ms at
+/// 100 Hz), followed by periodic heartbeats every [`NORMAL_HEARTBEAT_PERIOD`].
+const NORMAL_FIRST_HEARTBEAT_DELTA: u64 = 20;
+const NORMAL_HEARTBEAT_PERIOD: u64 = 100;
+
+/// Production initialization of kernel-owned GDT, TSS (with IST1), 256-entry
+/// IDT, remapped 8259A PIC, and 8254 PIT Channel 0 timer.
+///
+/// Interrupts remain masked (`IF = 0`) throughout and upon return; callers
+/// unmask interrupts (`sti`) only when ready to enter interrupt-driven work.
+pub fn init_cpu_and_interrupts() {
+    arch::cli();
+    cpu_tables::init_gdt_and_tss();
+    traps::init_idt();
+    timer::init_pic_and_pit();
+}
+
+/// Normal product boot: install CPU tables and timer, enable interrupts, and
+/// remain resident in an interrupt-driven idle loop. Never returns.
 pub fn normal_boot(info: &BootInfo) -> ! {
+    init_cpu_and_interrupts();
+
+    // SAFETY: kernel-owned GDT, TSS/IST1, 256-entry IDT, remapped 8259A PIC
+    // (IRQ 0 only unmasked), and 8254 PIT Channel 0 are all initialized above.
+    unsafe { arch::sti() };
+
+    // Wait for real hardware timer interrupts to wake `hlt` before declaring
+    // interrupt-driven idle readiness.
+    while timer::ticks() < NORMAL_INITIAL_TICKS {
+        arch::halt();
+    }
+    let idle_ticks = timer::ticks();
+
     serial::print(marker::KERNEL_IDLE);
-    serial::kv(" variant", info.boot_variant as u64);
-    serial::kv(" fb", info.framebuffer_present as u64);
-    serial::kv(" acpi", info.acpi_rsdp_present as u64);
-    serial::kv_hex(" image_base", info.kernel.load_address);
-    serial::kv_hex(" image_size", info.kernel.image_size);
-    serial::print(" state=resident\n");
-    // P00 has no scheduler, no timer and no interrupts: the kernel parks the
-    // CPU. P01 replaces this with the trap/idle loop.
+    serial::kv("variant", info.boot_variant as u64);
+    serial::kv("fb", info.framebuffer_present as u64);
+    serial::kv("acpi", info.acpi_rsdp_present as u64);
+    serial::kv_hex("image_base", info.kernel.load_address);
+    serial::kv_hex("image_size", info.kernel.image_size);
+    serial::kv("if", arch::interrupts_enabled() as u64);
+    serial::kv("ticks", idle_ticks);
+    serial::print(" controller=pic8259 timer=pit8254 state=interrupt-idle\n");
+
+    let mut next_heartbeat = idle_ticks.saturating_add(NORMAL_FIRST_HEARTBEAT_DELTA);
     loop {
         arch::halt();
+        let now = timer::ticks();
+        if now >= next_heartbeat {
+            serial::print(marker::KERNEL_HEARTBEAT);
+            serial::kv("ticks", now);
+            serial::kv("if", arch::interrupts_enabled() as u64);
+            serial::print("\n");
+            next_heartbeat = now.saturating_add(NORMAL_HEARTBEAT_PERIOD);
+        }
     }
 }
 
 /// Deliberate-silence boot for timeout qualification.
 #[cfg(feature = "test-exit")]
 pub fn hang_boot(info: &BootInfo) -> ! {
+    arch::cli();
     serial::print(marker::KERNEL_HANG);
     serial::kv(" variant", info.boot_variant as u64);
     serial::print(" action=idle-forever\n");
-    // The hang behaviour is a test-only image; if a build ever supported it
-    // without the test-exit feature it would still idle (safe), but the
-    // qualification image is expected to be killed by the outer timeout.
     loop {
         arch::halt();
     }
@@ -73,11 +121,41 @@ pub fn qualification_boot(info: &BootInfo) -> ! {
     test_exit(marker::EXIT_TEST_FAIL_VALUE);
 }
 
+/// Negative qualification boot: install production CPU tables, then execute an
+/// unrecoverable `#UD` with no recovery hook to prove fatal exception
+/// containment.
+#[cfg(feature = "test-exit")]
+pub fn fatal_exception_boot(_info: &BootInfo) -> ! {
+    init_cpu_and_interrupts();
+    crate::test_probes::trigger_fatal_invalid_opcode()
+}
+
+/// Negative qualification boot: install production CPU tables (including TSS
+/// IST1), then corrupt `RSP` to a non-canonical address and execute `push rax`
+/// to trigger a genuine hardware `#SS` -> `#DF` escalation onto IST1.
+#[cfg(feature = "test-exit")]
+pub fn double_fault_boot(_info: &BootInfo) -> ! {
+    init_cpu_and_interrupts();
+    crate::test_probes::trigger_hardware_double_fault()
+}
+
 /// Shared fatal path for a rejected or impossible handoff.
 pub fn fault_fail(reason: &str) -> ! {
+    arch::cli();
     serial::print(marker::KERNEL_PANIC);
     serial::print(" source=handoff-reject reason=");
     serial::print(reason);
+    fatal_action()
+}
+
+/// Shared fatal path for an unexpected or unrecoverable CPU exception.
+pub fn exception_fatal(vector: u8, name: &str) -> ! {
+    arch::cli();
+    serial::print(marker::KERNEL_PANIC);
+    serial::print(" source=exception");
+    serial::kv("vector", vector as u64);
+    serial::print(" name=");
+    serial::print(name);
     fatal_action()
 }
 
@@ -87,6 +165,7 @@ pub fn fault_fail(reason: &str) -> ! {
 /// evidence, then terminates like every other fatal path (test-exit in
 /// qualification builds, halt in the product image).
 pub fn panic_boot(reason: &str, location: Option<&core::panic::Location<'_>>) -> ! {
+    arch::cli();
     serial::print(marker::KERNEL_PANIC);
     serial::print(" source=kernel reason=");
     serial::print(reason);
@@ -100,10 +179,11 @@ pub fn panic_boot(reason: &str, location: Option<&core::panic::Location<'_>>) ->
 
 /// The single place that decides how a fatal path ends.
 ///
-/// Product builds halt (there is no test device, and none may be used); test
-/// builds report through the test-only exit so the runner gets a status. The
-/// split lives here so every fatal path behaves identically.
+/// Product builds mask interrupts and halt permanently (there is no test
+/// device, and none may be used); test builds report through the test-only
+/// exit so the runner gets a status.
 fn fatal_action() -> ! {
+    arch::cli();
     #[cfg(feature = "test-exit")]
     {
         serial::print(" action=test-exit\n");
@@ -112,20 +192,17 @@ fn fatal_action() -> ! {
     #[cfg(not(feature = "test-exit"))]
     {
         serial::print(" action=halt\n");
-        // SAFETY: terminal action; interrupts are disabled so `hlt` is
-        // permanent. The product image must not use any test device.
-        unsafe { arch::halt_forever() }
+        arch::halt_forever()
     }
 }
 
 /// Test-only termination through QEMU `isa-debug-exit`.
 ///
-/// # Safety
-///
 /// Compiled only with the `test-exit` feature (qualification and fault images).
 /// The product image contains no reference to the exit port.
 #[cfg(feature = "test-exit")]
 pub fn test_exit(value: u8) -> ! {
+    arch::cli();
     // One literal prefix, so the line survives in the artifact as written.
     serial::print(marker::TEST_EXIT_PREFIX);
     serial::print_u64(value as u64);
@@ -133,11 +210,9 @@ pub fn test_exit(value: u8) -> ! {
     // SAFETY: port 0xf4 is the isa-debug-exit device in the fixed VM spec; the
     // VM exits before the following instructions run.
     unsafe { arch::outb(arena_abi::ports::TEST_EXIT_PORT, value) };
-    loop {
-        arch::halt();
-    }
+    arch::halt_forever()
 }
 
 // There is deliberately **no** `test_exit` shim for the product build: the
 // symbol must not exist at all in `arenaos.img` (`xtask::purity` asserts it).
-// Fatal paths in the product image halt instead.
+// Fatal paths in the product image halt permanently instead.
