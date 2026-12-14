@@ -81,7 +81,7 @@ impl Arena {
             0,
             "fixture write must be aligned"
         );
-        assert!(off + values.len() * core::mem::size_of::<T>() <= self.words.len() * 8);
+        assert!(off + core::mem::size_of_val(values) <= self.words.len() * 8);
         for (i, v) in values.iter().enumerate() {
             // SAFETY: bounds and alignment asserted above.
             unsafe {
@@ -99,9 +99,13 @@ impl Arena {
 const ARENA_SIZE: usize = 64 * 1024;
 const MAP_OFFSET: u64 = 0;
 const SEG_OFFSET: u64 = 32 * 1024;
+const TEST_KERNEL_BASE: u64 = 0x0200_0000;
+const TEST_STACK_BASE: u64 = 0x0180_0000;
+const TEST_STACK_TOP: u64 = TEST_STACK_BASE + elf::KERNEL_STACK_SIZE;
 
-/// Conventional-RAM layout mirroring the qualification VM (256 MiB RAM,
-/// OVMF-style reservations). Covers the stack, handoff and arena ranges.
+/// Memory layout mirroring an OVMF VM (256 MiB RAM) with firmware
+/// `EfiBootServicesData` at `0x0090_0000..0x0178_0000` and legitimate
+/// `EfiLoaderData` allocations for stack and kernel above `0x0178_0000`.
 fn vm_map() -> Vec<MemoryDescriptor> {
     vec![
         MemoryDescriptor {
@@ -118,12 +122,33 @@ fn vm_map() -> Vec<MemoryDescriptor> {
             number_of_pages: 0x61,
             attribute: 0xf,
         },
-        // Main conventional region: 1 MiB .. 190 MiB.
+        MemoryDescriptor {
+            type_id: 4, // OVMF DXEFV BootServicesData — never reclaimable before exit
+            physical_start: 0x0090_0000,
+            virtual_start: 0x0090_0000,
+            number_of_pages: 0x0e80,
+            attribute: 0xf,
+        },
+        MemoryDescriptor {
+            type_id: MEMORY_TYPE_LOADER_DATA, // Stack allocation
+            physical_start: TEST_STACK_BASE,
+            virtual_start: TEST_STACK_BASE,
+            number_of_pages: elf::KERNEL_STACK_SIZE / elf::PAGE_SIZE,
+            attribute: 0xf,
+        },
+        MemoryDescriptor {
+            type_id: MEMORY_TYPE_LOADER_DATA, // Kernel window allocation
+            physical_start: TEST_KERNEL_BASE,
+            virtual_start: TEST_KERNEL_BASE,
+            number_of_pages: 0x100,
+            attribute: 0xf,
+        },
+        // Free conventional RAM.
         MemoryDescriptor {
             type_id: 7,
-            physical_start: 0x0010_0000,
-            virtual_start: 0x0010_0000,
-            number_of_pages: 0xbd00,
+            physical_start: 0x0210_0000,
+            virtual_start: 0x0210_0000,
+            number_of_pages: 0x9d00,
             attribute: 0xf,
         },
         MemoryDescriptor {
@@ -137,13 +162,13 @@ fn vm_map() -> Vec<MemoryDescriptor> {
 }
 
 /// Build a handoff identical in shape to the loader's output for the real
-/// kernel (one RX PT_LOAD at `KERNEL_LOAD_BASE`) inside `arena`.
+/// kernel inside `arena`.
 fn valid_boot_info(arena: &mut Arena) -> BootInfo {
     let map = vm_map();
     arena.write_slice(MAP_OFFSET, &map);
     let seg = SegmentRecord {
-        physical_start: elf::KERNEL_LOAD_BASE,
-        virtual_start: elf::KERNEL_LOAD_BASE,
+        physical_start: TEST_KERNEL_BASE,
+        virtual_start: TEST_KERNEL_BASE,
         mem_size: 2 * elf::PAGE_SIZE,
         flags: 5,
         reserved: 0,
@@ -164,12 +189,12 @@ fn valid_boot_info(arena: &mut Arena) -> BootInfo {
     info.memory_map.descriptor_size = core::mem::size_of::<MemoryDescriptor>() as u64;
     info.memory_map.descriptor_version = 1;
     info.memory_map.key = 42;
-    info.kernel.load_address = elf::KERNEL_LOAD_BASE;
+    info.kernel.load_address = TEST_KERNEL_BASE;
     info.kernel.image_size = image_size;
     info.kernel.image_sha256 = [0xAB; SHA256_SIZE];
-    info.kernel.entry = elf::KERNEL_LOAD_BASE + 0x1000;
+    info.kernel.entry = TEST_KERNEL_BASE + 0x1000;
     info.kernel.entry_phys = info.kernel.entry;
-    info.kernel.stack_top = elf::KERNEL_STACK_TOP;
+    info.kernel.stack_top = TEST_STACK_TOP;
     info.kernel.stack_size = elf::KERNEL_STACK_SIZE;
     info.kernel.mapped_pages = (image_size / elf::PAGE_SIZE + stack_pages) as u16;
     info.kernel.segments = arena.base + SEG_OFFSET;
@@ -191,7 +216,7 @@ fn accepts_loader_shaped_handoff() {
     let v = validate_arena(&arena, &info).expect("valid handoff");
     assert_eq!(v.behavior, TestBehavior::Qualify);
     assert_eq!(v.boot_variant, crate::BOOT_VARIANT_TEST);
-    assert!(v.usable_pages > 0xbd00);
+    assert!(v.usable_pages >= 0x9d00);
     assert!(!v.framebuffer);
     assert!(!v.acpi_rsdp_present);
 }
@@ -314,7 +339,7 @@ fn rejects_bad_memory_map() {
         HandoffError::BadMemoryMap,
     );
     expect_err(
-        |i| i.memory_map.descriptor_size = MAX_DESCRIPTOR_STRIDE,
+        |i| i.memory_map.descriptor_size = MAX_DESCRIPTOR_STRIDE + 8,
         HandoffError::BadMemoryMap,
     );
     expect_err(
@@ -324,33 +349,153 @@ fn rejects_bad_memory_map() {
 }
 
 #[test]
-fn accepts_loader_reserved_regions_typed_as_loader_data() {
-    // The loader reserves its regions with AllocatePages, so a real firmware
-    // map reports them as EfiLoaderData (type 2, per the specification's
-    // ordering), not type 7. The ownership rule must accept both, otherwise
-    // every real boot would be rejected.
-    let mut arena = Arena::new(ARENA_SIZE);
-    let mut info = valid_boot_info(&mut arena);
-    let map = vec![
+fn rejects_kernel_and_stack_in_firmware_or_conventional_memory() {
+    // Kernel or stack must sit strictly in EfiLoaderData (type 2), never
+    // EfiBootServicesData (4), EfiBootServicesCode (3), or unreserved
+    // EfiConventionalMemory (7).
+    for bad_type in [3u32, 4, 7] {
+        let mut arena = Arena::new(ARENA_SIZE);
+        let mut info = valid_boot_info(&mut arena);
+        let mut map = vm_map();
+        map[4].type_id = bad_type; // Kernel descriptor replaced with bad type
+        arena.write_slice(MAP_OFFSET, &map);
+        info.memory_map.count = map.len() as u64;
+        assert_eq!(
+            validate_arena(&arena, &info).err(),
+            Some(HandoffError::BadKernelImage),
+            "kernel in memory type {bad_type} must be rejected"
+        );
+    }
+
+    for bad_type in [3u32, 4, 7] {
+        let mut arena = Arena::new(ARENA_SIZE);
+        let mut info = valid_boot_info(&mut arena);
+        let mut map = vm_map();
+        map[3].type_id = bad_type; // Stack descriptor replaced with bad type
+        arena.write_slice(MAP_OFFSET, &map);
+        info.memory_map.count = map.len() as u64;
+        assert_eq!(
+            validate_arena(&arena, &info).err(),
+            Some(HandoffError::BadStack),
+            "stack in memory type {bad_type} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn production_validate_checks_handoff_arena_and_non_overlap() {
+    #[repr(align(4096))]
+    struct AlignedPage {
+        bytes: [u8; 4096],
+    }
+    #[repr(align(4096))]
+    struct AlignedArena {
+        words: [u64; ARENA_SIZE / 8],
+    }
+
+    let mut handoff_page = Box::new(AlignedPage { bytes: [0; 4096] });
+    let mut arena_mem = Box::new(AlignedArena {
+        words: [0; ARENA_SIZE / 8],
+    });
+    let handoff_addr = handoff_page.bytes.as_mut_ptr() as u64;
+    let arena_addr = arena_mem.words.as_mut_ptr() as u64;
+    let seg_addr = arena_addr + SEG_OFFSET;
+
+    let map = [
         MemoryDescriptor {
-            type_id: 2,
-            physical_start: 0x0010_0000,
-            virtual_start: 0x0010_0000,
-            number_of_pages: 0xbd00,
+            type_id: MEMORY_TYPE_LOADER_DATA,
+            physical_start: handoff_addr,
+            virtual_start: handoff_addr,
+            number_of_pages: 1,
+            attribute: 0xf,
+        },
+        MemoryDescriptor {
+            type_id: MEMORY_TYPE_LOADER_DATA,
+            physical_start: arena_addr,
+            virtual_start: arena_addr,
+            number_of_pages: (ARENA_SIZE as u64) / elf::PAGE_SIZE,
+            attribute: 0xf,
+        },
+        MemoryDescriptor {
+            type_id: MEMORY_TYPE_LOADER_DATA,
+            physical_start: TEST_STACK_BASE,
+            virtual_start: TEST_STACK_BASE,
+            number_of_pages: elf::KERNEL_STACK_SIZE / elf::PAGE_SIZE,
+            attribute: 0xf,
+        },
+        MemoryDescriptor {
+            type_id: MEMORY_TYPE_LOADER_DATA,
+            physical_start: TEST_KERNEL_BASE,
+            virtual_start: TEST_KERNEL_BASE,
+            number_of_pages: 0x100,
             attribute: 0xf,
         },
         MemoryDescriptor {
             type_id: 7,
-            physical_start: 0,
-            virtual_start: 0,
-            number_of_pages: 0x9f,
+            physical_start: 0x0210_0000,
+            virtual_start: 0x0210_0000,
+            number_of_pages: 0x9d00,
             attribute: 0xf,
         },
     ];
-    arena.write_slice(MAP_OFFSET, &map);
+    let seg = SegmentRecord {
+        physical_start: TEST_KERNEL_BASE,
+        virtual_start: TEST_KERNEL_BASE,
+        mem_size: 2 * elf::PAGE_SIZE,
+        flags: 5,
+        reserved: 0,
+    };
+    // SAFETY: `arena_mem` is page-aligned and sized ARENA_SIZE.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            map.as_ptr(),
+            arena_addr as *mut MemoryDescriptor,
+            map.len(),
+        );
+        core::ptr::write(seg_addr as *mut SegmentRecord, seg);
+    }
+
+    let mut info = BootInfo::ZERO;
+    info.magic = BOOT_INFO_MAGIC;
+    info.abi_version = ABI_VERSION;
+    info.size = BOOT_INFO_SIZE as u32;
+    info.flags = FLAG_BOOT_VARIANT_VALID;
+    info.boot_variant = crate::BOOT_VARIANT_NORMAL;
+    info.test_behavior = 0;
     info.memory_map.count = map.len() as u64;
-    let v = validate_arena(&arena, &info).expect("loader-data regions are kernel-owned");
-    assert_eq!(v.usable_pages, 0x9f);
+    info.memory_map.entries = arena_addr;
+    info.memory_map.descriptor_size = core::mem::size_of::<MemoryDescriptor>() as u64;
+    info.memory_map.descriptor_version = 1;
+    info.kernel.load_address = TEST_KERNEL_BASE;
+    info.kernel.image_size = 2 * elf::PAGE_SIZE;
+    info.kernel.image_sha256 = [0xAB; SHA256_SIZE];
+    info.kernel.entry = TEST_KERNEL_BASE + 0x1000;
+    info.kernel.entry_phys = info.kernel.entry;
+    info.kernel.stack_top = TEST_STACK_TOP;
+    info.kernel.stack_size = elf::KERNEL_STACK_SIZE;
+    info.kernel.mapped_pages = (2 + elf::KERNEL_STACK_SIZE / elf::PAGE_SIZE) as u16;
+    info.kernel.segments = seg_addr;
+
+    // SAFETY: `handoff_page` is page-aligned and exclusive.
+    let info_ref = unsafe {
+        let p = handoff_addr as *mut BootInfo;
+        core::ptr::write(p, info);
+        &mut *p
+    };
+    assert!(validate(info_ref).is_ok());
+
+    // Overlapping segment array with memory_map descriptor array must fail.
+    info_ref.kernel.segments = arena_addr;
+    assert_eq!(validate(info_ref).err(), Some(HandoffError::BadSegments));
+    info_ref.kernel.segments = seg_addr;
+
+    // A stack-allocated BootInfo outside EfiLoaderData must be rejected by
+    // production `validate`.
+    let stack_info = *info_ref;
+    assert_eq!(
+        validate(&stack_info).err(),
+        Some(HandoffError::BadMemoryMap)
+    );
 }
 
 #[test]
@@ -358,9 +503,9 @@ fn rejects_missing_conventional_memory() {
     let mut arena = Arena::new(ARENA_SIZE);
     let info = valid_boot_info(&mut arena);
     let map = vec![MemoryDescriptor {
-        type_id: 1,
-        physical_start: 0,
-        virtual_start: 0,
+        type_id: MEMORY_TYPE_LOADER_DATA,
+        physical_start: 0x1000,
+        virtual_start: 0x1000,
         number_of_pages: 0xffff,
         attribute: 0,
     }];
@@ -518,10 +663,16 @@ fn rejects_bad_hash() {
 
 #[test]
 fn rejects_entry_outside_image() {
-    expect_err(|i| i.kernel.entry = 0, HandoffError::BadEntry);
     expect_err(
         |i| {
-            i.kernel.entry = elf::KERNEL_LOAD_BASE + elf::PAGE_SIZE * 3;
+            i.kernel.entry = 0;
+            i.kernel.entry_phys = 0;
+        },
+        HandoffError::BadEntry,
+    );
+    expect_err(
+        |i| {
+            i.kernel.entry = TEST_KERNEL_BASE + elf::PAGE_SIZE * 3;
             i.kernel.entry_phys = i.kernel.entry;
         },
         HandoffError::BadEntry,
@@ -531,11 +682,18 @@ fn rejects_entry_outside_image() {
 #[test]
 fn rejects_bad_stack() {
     expect_err(
-        |i| i.kernel.stack_top = elf::KERNEL_STACK_TOP + 16,
+        |i| i.kernel.stack_top = TEST_STACK_TOP + 16,
         HandoffError::BadStack,
     );
     expect_err(|i| i.kernel.stack_size = 4096, HandoffError::BadStack);
     expect_err(|i| i.kernel.stack_top += 8, HandoffError::BadStack);
+    // Overlapping stack and kernel image must be rejected.
+    expect_err(
+        |i| {
+            i.kernel.stack_top = TEST_KERNEL_BASE + elf::KERNEL_STACK_SIZE;
+        },
+        HandoffError::BadStack,
+    );
 }
 
 #[test]
@@ -582,8 +740,8 @@ fn rejects_overlapping_segment_records() {
     // SAFETY: test-owned array; only this test aliases it.
     unsafe {
         *seg.add(1) = SegmentRecord {
-            physical_start: elf::KERNEL_LOAD_BASE + elf::PAGE_SIZE,
-            virtual_start: elf::KERNEL_LOAD_BASE + elf::PAGE_SIZE,
+            physical_start: TEST_KERNEL_BASE + elf::PAGE_SIZE,
+            virtual_start: TEST_KERNEL_BASE + elf::PAGE_SIZE,
             mem_size: elf::PAGE_SIZE,
             flags: 5,
             reserved: 0,
@@ -609,18 +767,20 @@ fn range_lookup_is_strict_about_containment() {
     };
     // SAFETY: descriptors are live (leaked) and bounds are valid.
     unsafe {
-        // Entire low region and the start of main RAM.
-        assert!(range_is_owned(&mm, 0, 4096));
-        assert!(range_is_owned(&mm, 0x00b0_0000, 96 * 1024));
-        assert!(range_is_owned(&mm, 0x0010_0000, 0x0100_0000));
-        // One byte past the 640 KiB region end.
-        assert!(!range_is_owned(&mm, 0, 0x000a_0001));
-        // Straddles the main region's end.
-        assert!(!range_is_owned(&mm, 0x0bdf_f000, 0x2000));
+        // Loader-allocated stack and kernel regions are owned.
+        assert!(range_is_owned(&mm, TEST_STACK_BASE, elf::KERNEL_STACK_SIZE));
+        assert!(range_is_owned(&mm, TEST_KERNEL_BASE, 0x10_0000));
+        // Conventional RAM (type 7) and BootServicesData (type 4) are NOT
+        // loader-allocated kernel memory.
+        assert!(!range_is_owned(&mm, 0, 4096));
+        assert!(!range_is_owned(&mm, 0x0090_0000, 4096));
+        assert!(!range_is_owned(&mm, 0x0210_0000, 4096));
+        // Straddles the kernel region's end into conventional RAM.
+        assert!(!range_is_owned(&mm, TEST_KERNEL_BASE + 0x000f_f000, 0x2000));
         // Overflowing range is rejected, never panics.
         assert!(!range_is_owned(&mm, u64::MAX - 10, 100));
         // Zero length is not an owned range.
-        assert!(!range_is_owned(&mm, 0x1000, 0));
+        assert!(!range_is_owned(&mm, TEST_KERNEL_BASE, 0));
     }
 }
 

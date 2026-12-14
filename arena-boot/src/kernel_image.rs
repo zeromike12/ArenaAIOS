@@ -1,11 +1,10 @@
-//! Parsing and validation of the embedded kernel ELF.
+//! Parsing and validation of the embedded relocatable PIE kernel ELF.
 //!
-//! Parsing happens here; *policy* (window bounds, overlap, entry executability)
-//! is delegated to [`arena_abi::elf`], the same code the kernel and host tests
-//! use. The loader only adds the UEFI-specific step of copying bytes into the
-//! reserved image window.
+//! Parsing happens here; *policy* (window bounds, overlap, entry
+//! executability, `R_X86_64_RELATIVE` relocation validation) is delegated to
+//! [`arena_abi::elf`], the same code host tests exercise.
 
-use arena_abi::elf::{self, ElfHeader, LoadError, ProgramSegment};
+use arena_abi::elf::{self, ElfHeader, LoadError, ProgramSegment, RelocTable};
 
 /// Decode every program header without applying the placement policy.
 ///
@@ -17,12 +16,12 @@ pub fn raw_program_headers(
     bytes: &[u8],
 ) -> Option<(usize, [ProgramSegment; elf::LOADER_MAX_SEGMENTS])> {
     let hdr = read_header(bytes).ok()?;
-    if hdr.phnum as usize > elf::LOADER_MAX_SEGMENTS {
-        return None;
-    }
     let mut all = [ProgramSegment::ZERO; elf::LOADER_MAX_SEGMENTS];
     let mut n = 0usize;
-    for i in 0..hdr.phnum as usize {
+    for i in 0..(hdr.phnum as usize).min(elf::ELF64_MAX_PHDRS) {
+        if n >= elf::LOADER_MAX_SEGMENTS {
+            break;
+        }
         let off = hdr.phoff as usize + i * hdr.phentsize as usize;
         all[n] = ProgramSegment {
             p_type: read_u32(bytes, off).ok()?,
@@ -38,7 +37,8 @@ pub fn raw_program_headers(
     Some((n, all))
 }
 
-/// Parsed view of a kernel ELF: header, loadable segments, entry.
+/// Parsed view of a relocatable kernel ELF: header, loadable segments,
+/// entry offset, and validated `R_X86_64_RELATIVE` relocations.
 pub struct ParsedKernel<'a> {
     /// Raw ELF bytes.
     pub bytes: &'a [u8],
@@ -46,10 +46,12 @@ pub struct ParsedKernel<'a> {
     pub segments: [ProgramSegment; elf::LOADER_MAX_SEGMENTS],
     /// Number of entries in `segments`.
     pub segment_count: usize,
-    /// Entry point (virtual == physical after validation).
+    /// Link-time entry point (relative to link base).
     pub entry: u64,
     /// Validated placement policy.
     pub policy: elf::LoaderPolicy,
+    /// Validated `R_X86_64_RELATIVE` relocation slice inside `bytes`.
+    pub relocs: RelocTable,
 }
 
 fn read_u16(bytes: &[u8], off: usize) -> Result<u16, LoadError> {
@@ -91,19 +93,19 @@ fn read_header(bytes: &[u8]) -> Result<ElfHeader, LoadError> {
     })
 }
 
-/// Parse and fully validate a kernel ELF.
+/// Parse and fully validate a relocatable PIE kernel ELF.
 ///
-/// The rules are [`elf::validate_header`] and [`elf::validate_segments`], which
-/// are host-tested against the same corpus the kernel trusts.
+/// The rules are [`elf::validate_header`], [`elf::validate_segments`], and
+/// [`elf::validate_dynamic_relocations`], which are host-tested against the
+/// same corpus the kernel trusts.
 pub fn parse(bytes: &[u8]) -> Result<ParsedKernel<'_>, LoadError> {
     let hdr = read_header(bytes)?;
     elf::validate_header(&hdr, bytes.len())?;
-    if hdr.phnum as usize > elf::LOADER_MAX_SEGMENTS {
-        return Err(LoadError::TooManySegments);
-    }
 
     let mut all = [ProgramSegment::ZERO; elf::LOADER_MAX_SEGMENTS];
     let mut n = 0usize;
+    let mut dynamic_seg: Option<ProgramSegment> = None;
+
     for i in 0..hdr.phnum as usize {
         let off = hdr.phoff as usize + i * hdr.phentsize as usize;
         let p = ProgramSegment {
@@ -115,18 +117,35 @@ pub fn parse(bytes: &[u8]) -> Result<ParsedKernel<'_>, LoadError> {
             p_filesz: read_u64(bytes, off + 32)?,
             p_memsz: read_u64(bytes, off + 40)?,
         };
-        if p.is_load() {
-            all[n] = p;
-            n += 1;
+        match p.p_type {
+            elf::PT_LOAD => {
+                if n >= elf::LOADER_MAX_SEGMENTS {
+                    return Err(LoadError::TooManySegments);
+                }
+                all[n] = p;
+                n += 1;
+            }
+            elf::PT_DYNAMIC => {
+                if dynamic_seg.is_some() {
+                    return Err(LoadError::UnsupportedProgramHeader);
+                }
+                dynamic_seg = Some(p);
+            }
+            elf::PT_INTERP | elf::PT_TLS => {
+                return Err(LoadError::UnsupportedProgramHeader);
+            }
+            _ => {}
         }
     }
     let policy = elf::validate_segments(&all[..n], hdr.entry, bytes.len())?;
+    let relocs = elf::validate_dynamic_relocations(&all[..n], &policy, dynamic_seg, bytes)?;
     Ok(ParsedKernel {
         bytes,
         segments: all,
         segment_count: n,
         entry: hdr.entry,
         policy,
+        relocs,
     })
 }
 
@@ -134,7 +153,7 @@ pub fn parse(bytes: &[u8]) -> Result<ParsedKernel<'_>, LoadError> {
 mod tests {
     use super::*;
 
-    /// A minimal ELF64 image with one `PT_LOAD` segment.
+    /// A minimal ELF64 static-PIE image (`ET_DYN`) with one `PT_LOAD` segment.
     fn tiny_elf(payload: &[u8]) -> Vec<u8> {
         const EHDR: usize = 64;
         const PHDR: usize = 56;
@@ -144,10 +163,10 @@ mod tests {
         f[4] = 2; // ELFCLASS64
         f[5] = 1; // ELFDATA2LSB
         f[6] = 1; // EV_CURRENT
-        f[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        f[16..18].copy_from_slice(&elf::ET_DYN.to_le_bytes()); // ET_DYN
         f[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
         f[20..24].copy_from_slice(&1u32.to_le_bytes()); // version
-        f[24..32].copy_from_slice(&0x0100_0000u64.to_le_bytes()); // entry
+        f[24..32].copy_from_slice(&0u64.to_le_bytes()); // entry
         f[32..40].copy_from_slice(&(EHDR as u64).to_le_bytes()); // phoff
         f[52..54].copy_from_slice(&(EHDR as u16).to_le_bytes()); // ehsize
         f[54..56].copy_from_slice(&(PHDR as u16).to_le_bytes()); // phentsize
@@ -156,8 +175,8 @@ mod tests {
         f[p..p + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
         f[p + 4..p + 8].copy_from_slice(&5u32.to_le_bytes()); // R|X
         f[p + 8..p + 16].copy_from_slice(&(seg_off as u64).to_le_bytes());
-        f[p + 16..p + 24].copy_from_slice(&0x0100_0000u64.to_le_bytes());
-        f[p + 24..p + 32].copy_from_slice(&0x0100_0000u64.to_le_bytes());
+        f[p + 16..p + 24].copy_from_slice(&0u64.to_le_bytes());
+        f[p + 24..p + 32].copy_from_slice(&0u64.to_le_bytes());
         f[p + 32..p + 40].copy_from_slice(&(payload.len() as u64).to_le_bytes());
         f[p + 40..p + 48].copy_from_slice(&(payload.len() as u64).to_le_bytes());
         f[seg_off..].copy_from_slice(payload);
@@ -172,6 +191,20 @@ mod tests {
         assert_eq!(count, parsed.segment_count);
         assert_eq!(headers[0].p_vaddr, parsed.segments[0].p_vaddr);
         assert_eq!(headers[0].p_filesz, parsed.segments[0].p_filesz);
+    }
+
+    #[test]
+    fn rejects_non_pie_et_exec_and_pt_interp() {
+        let mut exec = tiny_elf(b"HELLO-WORLD");
+        exec[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        assert_eq!(parse(&exec).err(), Some(LoadError::NotExecutable));
+
+        let mut interp = tiny_elf(b"HELLO-WORLD");
+        interp[64..68].copy_from_slice(&elf::PT_INTERP.to_le_bytes());
+        assert_eq!(
+            parse(&interp).err(),
+            Some(LoadError::UnsupportedProgramHeader)
+        );
     }
 
     #[test]

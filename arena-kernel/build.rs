@@ -4,9 +4,10 @@
 //! compatible with the ArenaOS loader contract (see `kernel.ld` and
 //! `docs/BOOT-ABI.md`):
 //!
-//! * `-T kernel.ld` — fixed layout at `KERNEL_LOAD_BASE`;
-//! * `-no-pie` — the loader requires `ET_EXEC` (no relocation in ABI 1);
-//! * `-z noseparate-code` — one RX and one RW `PT_LOAD`;
+//! * `-T kernel.ld` — clean 3-segment PIE layout from base 0x0;
+//! * `-pie` + `--no-dynamic-linker` — relocatable static PIE (`ET_DYN`), so
+//!   the loader can place the kernel in UEFI `AllocateAnyPages` memory;
+//! * `-z noseparate-code` — clean page separation per `PHDRS`;
 //! * `--build-id=none` — no nondeterministic build-id section;
 //! * `--gc-sections` — drop unused sections before layout.
 //!
@@ -48,7 +49,8 @@ fn main() {
     }
 
     println!("cargo:rustc-link-arg=-T{}", script.display());
-    println!("cargo:rustc-link-arg=-no-pie");
+    println!("cargo:rustc-link-arg=-pie");
+    println!("cargo:rustc-link-arg=--no-dynamic-linker");
     println!("cargo:rustc-link-arg=-z");
     println!("cargo:rustc-link-arg=noseparate-code");
     println!("cargo:rustc-link-arg=--build-id=none");

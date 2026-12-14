@@ -2,11 +2,12 @@
 //!
 //! # Contract
 //!
-//! The loader fills a [`BootInfo`] in *loader-owned memory*, places it at
-//! [`crate::elf::HANDOFF_PHYS`], and passes that physical address to the kernel
-//! through `rdi` (see `docs/BOOT-ABI.md`). It then calls `ExitBootServices`;
-//! from that moment the structure and every region it describes are owned by
-//! the kernel. The loader touches nothing after the successful call.
+//! The loader fills a [`BootInfo`] in a page allocated via UEFI
+//! `AllocatePages(AllocateAnyPages, EfiLoaderData, ...)`, and passes that
+//! physical address to the kernel through `rdi` (see `docs/BOOT-ABI.md`). It
+//! then calls `ExitBootServices`; from that moment the structure and every
+//! region it describes are owned by the kernel. The loader touches nothing
+//! after the successful call.
 //!
 //! # Layout
 //!

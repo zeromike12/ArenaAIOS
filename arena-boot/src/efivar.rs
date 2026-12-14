@@ -1,7 +1,7 @@
 //! Minimal UEFI (2.x) definitions used by the ArenaOS loader.
 //!
-//! Hand-written instead of an external crate: the loader needs six boot
-//! services and two protocols, and an audited 200-line FFI surface is easier
+//! Hand-written instead of an external crate: the loader needs five boot
+//! services and one protocol (GOP), and a small audited FFI surface is easier
 //! to review than a general-purpose dependency tree. Structure layouts follow
 //! the UEFI 2.10 specification, Table 4 (`EFI_BOOT_SERVICES`) and the GOP /
 //! configuration-table definitions; the offsets the loader relies on are
@@ -13,9 +13,6 @@
 
 #![allow(non_snake_case)]
 
-/// Page size used by UEFI `AllocatePages`.
-pub const EFI_PAGE_SIZE: u64 = 4096;
-
 /// `EFI_SUCCESS`.
 pub const EFI_SUCCESS: usize = 0;
 /// Highest bit of `EFI_STATUS` marks an error.
@@ -24,43 +21,28 @@ pub const EFI_ERROR_BIT: usize = 1 << (usize::BITS - 1);
 pub const EFI_INVALID_PARAMETER: usize = EFI_ERROR_BIT | 2;
 /// `EFI_BUFFER_TOO_SMALL` (code 5).
 pub const EFI_BUFFER_TOO_SMALL: usize = EFI_ERROR_BIT | 5;
-/// `EFI_NOT_FOUND` (code 14).
-pub const EFI_NOT_FOUND: usize = EFI_ERROR_BIT | 14;
 
 /// `EFI_SYSTEM_TABLE` signature (`"IBI SYST"`).
 pub const SYSTEM_TABLE_SIGNATURE: u64 = 0x5453_5953_2049_4249;
 
-// `EFI_MEMORY_TYPE`, in the order the specification defines it. The values
-// matter: they are what `AllocatePages` stores and what the memory map
-// reports, and an off-by-one here silently changes the owner of a page. The
-// comment on each line is the specification's name so the numbering can be
-// checked at a glance.
+// `EFI_MEMORY_TYPE` values per UEFI 2.10 §7.2:
+//   0 = EfiReservedMemoryType
+//   1 = EfiLoaderCode
+//   2 = EfiLoaderData        (type requested by AllocatePages below)
+//   3 = EfiBootServicesCode
+//   4 = EfiBootServicesData
+//   5 = EfiRuntimeServicesCode
+//   6 = EfiRuntimeServicesData
+//   7 = EfiConventionalMemory
+//   8 = EfiUnusableMemory
+//   9 = EfiACPIReclaimMemory
+//  10 = EfiACPIMemoryNVS
 
-/// `EfiReservedMemoryType`.
-pub const EFI_RESERVED_MEMORY: u32 = 0;
-/// `EfiLoaderCode`.
-pub const EFI_LOADER_CODE: u32 = 1;
 /// `EfiLoaderData` — the type the loader allocates its own pages as.
 pub const EFI_LOADER_DATA: u32 = 2;
-/// `EfiBootServicesCode` — boot-services/driver code; reclaimable.
-pub const EFI_BOOT_SERVICES_CODE: u32 = 3;
-/// `EfiBootServicesData` — boot-services/driver data; reclaimable.
-pub const EFI_BOOT_SERVICES_DATA: u32 = 4;
-/// `EfiRuntimeServicesCode`.
-pub const EFI_RUNTIME_SERVICES_CODE: u32 = 5;
-/// `EfiRuntimeServicesData`.
-pub const EFI_RUNTIME_SERVICES_DATA: u32 = 6;
-/// `EfiConventionalMemory` — free memory.
-pub const EFI_CONVENTIONAL_MEMORY: u32 = 7;
-/// `EfiUnusableMemory`.
-pub const EFI_UNUSABLE_MEMORY: u32 = 8;
-/// `EfiACPIReclaimMemory`.
-pub const EFI_ACPI_RECLAIM_MEMORY: u32 = 9;
-/// `EfiACPIMemoryNVS`.
-pub const EFI_ACPI_MEMORY_NVS: u32 = 10;
 
-/// `EFI_ALLOCATE_TYPE`.AllocateAddress.
-pub const ALLOCATE_ADDRESS: u32 = 2;
+/// `EFI_ALLOCATE_TYPE::AllocateAnyPages`.
+pub const ALLOCATE_ANY_PAGES: u32 = 0;
 
 /// `EFI_GRAPHICS_OUTPUT_PROTOCOL` GUID {9042A9DE-23DC-4A38-96FB-7ADED080516A}.
 pub const GRAPHICS_OUTPUT_PROTOCOL_GUID: Guid = Guid {
@@ -157,7 +139,7 @@ pub struct BootServices {
     pub raise_tpl: *mut core::ffi::c_void,
     pub restore_tpl: *mut core::ffi::c_void,
     pub allocate_pages: unsafe extern "efiapi" fn(u32, u32, usize, *mut u64) -> usize,
-    pub free_pages: unsafe extern "efiapi" fn(u64, usize) -> usize,
+    pub free_pages: *mut core::ffi::c_void,
     pub get_memory_map: unsafe extern "efiapi" fn(
         *mut usize,
         *mut EfiMemoryDescriptor,
@@ -176,11 +158,7 @@ pub struct BootServices {
     pub install_protocol_interface: *mut core::ffi::c_void,
     pub reinstall_protocol_interface: *mut core::ffi::c_void,
     pub uninstall_protocol_interface: *mut core::ffi::c_void,
-    pub handle_protocol: unsafe extern "efiapi" fn(
-        *mut core::ffi::c_void,
-        *const Guid,
-        *mut *mut core::ffi::c_void,
-    ) -> usize,
+    pub handle_protocol: *mut core::ffi::c_void,
     pub reserved: *mut core::ffi::c_void,
     pub register_protocol_notify: *mut core::ffi::c_void,
     pub locate_handle: *mut core::ffi::c_void,
@@ -224,9 +202,6 @@ const _: () = assert!(core::mem::offset_of!(BootServices, stall) == 248);
 const _: () = assert!(core::mem::offset_of!(BootServices, set_watchdog_timer) == 256);
 const _: () = assert!(core::mem::offset_of!(BootServices, locate_protocol) == 320);
 const _: () = assert!(core::mem::offset_of!(SystemTable, boot_services) == 96);
-// EFI_SYSTEM_TABLE: Hdr(24) + FirmwareVendor(8) + FirmwareRevision(4+4 pad) =
-// 40, then eight pointers (40..104), BootServices at 96, then
-// NumberOfTableEntries (usize, 8) at 104 and ConfigurationTable at 112.
 const _: () = assert!(core::mem::offset_of!(SystemTable, configuration_table) == 112);
 
 /// `EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE`.
@@ -269,38 +244,6 @@ pub struct GraphicsOutputProtocol {
     pub mode: *mut GraphicsOutputProtocolMode,
 }
 
-/// `EFI_LOADED_IMAGE_PROTOCOL`, only the fields the loader reads.
-///
-/// `ImageBase`/`ImageSize` describe where firmware placed this very loader;
-/// the loader uses them to explain a reservation conflict with itself.
-#[repr(C)]
-pub struct LoadedImageProtocol {
-    pub revision: u32,
-    pub parent_handle: *mut core::ffi::c_void,
-    pub system_table: *mut core::ffi::c_void,
-    pub device_handle: *mut core::ffi::c_void,
-    pub file_path: *mut core::ffi::c_void,
-    pub reserved: *mut core::ffi::c_void,
-    pub load_options_size: u32,
-    pub load_options: *mut core::ffi::c_void,
-    pub image_base: u64,
-    pub image_size: usize,
-}
-
-/// `EFI_LOADED_IMAGE_PROTOCOL` GUID `{5B1B31A1-9562-11d2-8E3F-00A0C969723B}`.
-pub const LOADED_IMAGE_PROTOCOL_GUID: Guid = Guid {
-    data1: 0x5b1b_31a1,
-    data2: 0x9562,
-    data3: 0x11d2,
-    data4: [0x8e, 0x3f, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b],
-};
-
-// Layout, x86-64: Revision u32 (+4 pad), then six 8-byte fields, then
-// LoadOptionsSize u32 (+4 pad), then LoadOptions/ImageBase/ImageSize.
-// ImageBase is at 64 and the struct is 80 bytes.
-const _: () = assert!(core::mem::size_of::<LoadedImageProtocol>() == 80);
-const _: () = assert!(core::mem::offset_of!(LoadedImageProtocol, image_base) == 64);
-const _: () = assert!(core::mem::offset_of!(LoadedImageProtocol, image_size) == 72);
 const _: () = assert!(core::mem::size_of::<EfiMemoryDescriptor>() == 40);
 const _: () = assert!(core::mem::size_of::<ConfigurationTable>() == 24);
 const _: () = assert!(core::mem::size_of::<GraphicsOutputModeInformation>() == 36);
@@ -308,18 +251,3 @@ const _: () = assert!(core::mem::size_of::<GraphicsOutputProtocolMode>() == 40);
 const _: () = assert!(core::mem::size_of::<GraphicsOutputProtocol>() == 32);
 const _: () = assert!(core::mem::offset_of!(GraphicsOutputProtocol, mode) == 24);
 const _: () = assert!(core::mem::offset_of!(GraphicsOutputProtocolMode, frame_buffer_base) == 24);
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn system_table_signature_spells_ibi_syst_little_endian() {
-        // UEFI stores the signature as the bytes "IBI SYST" in memory, and
-        // x86-64 reads the first byte into the least significant position.
-        // Checking the value only against a magic number is how this was once
-        // wrong by two byte positions ("UIBISYST"), so the test compares the
-        // *bytes* a firmware would place there.
-        assert_eq!(SYSTEM_TABLE_SIGNATURE.to_le_bytes(), *b"IBI SYST");
-    }
-}

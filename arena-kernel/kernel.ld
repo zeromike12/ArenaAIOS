@@ -1,54 +1,55 @@
-/* ArenaOS kernel link layout (ABI version 1).
+/* ArenaOS kernel link layout (ABI version 1, static PIE).
  *
- * The loader maps the PT_LOAD segments at their link addresses
- * (identity mapping) inside the 16 MiB window at 0x01000000. Keep this file in
- * sync with `arena_abi::elf::{KERNEL_LOAD_BASE, KERNEL_WINDOW_SIZE}`; the
- * loader rejects an image that does not fit.
+ * The kernel is linked as a freestanding position-independent executable
+ * (`ET_DYN`) based at 0x0 and relocated by `arena-boot` into memory allocated
+ * legitimately via UEFI `AllocatePages(AllocateAnyPages, EfiLoaderData, ...)`.
  *
- * Invariants checked by the loader for every PT_LOAD segment:
- *   - within [0x01000000, 0x02000000)
- *   - p_vaddr == p_paddr (no relocation)
- *   - non-overlapping after 4 KiB alignment
- *   - entry point inside an executable segment
+ * Every output section is assigned explicitly and grouped into three
+ * page-disjoint PT_LOAD segments (RX text, R rodata+relocations, RW data+bss)
+ * plus PT_DYNAMIC so the loader can validate and apply `R_X86_64_RELATIVE`
+ * relocations before `ExitBootServices`.
  */
 
 ENTRY(_start)
 
+PHDRS
+{
+    text PT_LOAD FLAGS(5);   /* R | X */
+    rodata PT_LOAD FLAGS(4); /* R */
+    data PT_LOAD FLAGS(6);   /* R | W */
+    dynamic PT_DYNAMIC FLAGS(6);
+}
+
 SECTIONS
 {
-    . = 0x01000000;
+    . = 0x0;
 
     .text : ALIGN(4K) {
         KEEP(*(.text._start))
         *(.text .text.*)
-    }
+    } :text
 
     .rodata : ALIGN(4K) {
         *(.rodata .rodata.*)
-    }
+    } :rodata
+    .rela.dyn : { *(.rela.dyn .rela.*) } :rodata
+    .dynsym : { *(.dynsym) } :rodata
+    .gnu.hash : { *(.gnu.hash) } :rodata
+    .hash : { *(.hash) } :rodata
+    .dynstr : { *(.dynstr) } :rodata
 
-    /* Every output section is assigned explicitly and page-aligned.
-     *
-     * An output section the script does not name becomes an *orphan*, and lld
-     * places orphans by its own rules, with no page alignment. That is exactly
-     * what went wrong here: `.got` was not named, so it landed at 0x010044e0 —
-     * inside the 4 KiB page that begins at 0x01004000 and already holds
-     * `.rodata`. The bytes did not overlap, but the *pages* did, and the loader
-     * maps whole pages (a second mapping of a page would zero-fill the first
-     * segment's bytes), so it rejected the image as `segment-overlap`. The
-     * rejection was correct; the layout was not.
-     *
-     * `.got` is emitted even with `-no-pie` because LLVM still uses it for
-     * relocations against static data. It is writable at load time until the
-     * dynamic loader would fix it up, and this kernel does no relocations, so
-     * it belongs with `.data` (RW) rather than with `.rodata` (R).
-     */
-    .data : ALIGN(4K) {
+    .data.rel.ro : ALIGN(4K) {
+        *(.data.rel.ro .data.rel.ro.*)
+    } :data
+    .dynamic : { *(.dynamic) } :data :dynamic
+    .got : {
         *(.got .got.*)
         *(.got.plt .got.plt.*)
+    } :data
+    .data : {
         *(.data .data.*)
         *(.sdata .sdata.*)
-    }
+    } :data
 
     /* Zero-initialised data must stay in `.bss`: putting it in `.data` would
      * enlarge the file with zeros. */
@@ -56,7 +57,7 @@ SECTIONS
         *(.bss .bss.*)
         *(.sbss .sbss.*)
         *(COMMON)
-    }
+    } :data
 
     /DISCARD/ : {
         *(.eh_frame .eh_frame_hdr)

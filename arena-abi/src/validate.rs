@@ -179,7 +179,7 @@ impl HandoffError {
 }
 
 /// True when `[start, start+len)` lies fully inside one descriptor of memory
-/// the kernel owns ([`is_kernel_owned_type`]).
+/// allocated for the kernel by the loader ([`is_kernel_owned_type`]).
 ///
 /// Both `validate` and the loader's pre-flight check use this; it is kept
 /// separate so the ordering of checks in `validate` stays readable.
@@ -220,51 +220,53 @@ pub const MEMORY_TYPE_CONVENTIONAL: u32 = 7;
 ///
 /// The specification numbers the memory types as
 /// `Reserved=0, LoaderCode=1, LoaderData=2, BootServicesCode=3,
-/// BootServicesData=4, ...`, so `EfiLoaderData` is **2**, not 4. An earlier
-/// value of 4 named `EfiBootServicesData` and made the kernel reject every
-/// real map with `bad-memory-map`, because no reserved region was ever of the
-/// type it was looking for.
+/// BootServicesData=4, ...`, so `EfiLoaderData` is **2**, not 4.
 pub const MEMORY_TYPE_LOADER_DATA: u32 = 2;
 
-/// True when a descriptor type is memory the loader reserved and handed to the
-/// kernel (type 4) or free conventional RAM (type 7).
+/// True when a descriptor type is loader-allocated kernel memory (`EfiLoaderData`).
 ///
-/// The loader always reserves its four regions with `AllocatePages`, so in a
-/// real firmware map they appear as `EfiLoaderData`. Type 7 is accepted because
-/// P00 makes no claim that firmware must keep them typed as loader data; the
-/// invariant that matters is "owned, not firmware-reserved, not MMIO".
+/// The loader must allocate the kernel window, stack, handoff page, and arena
+/// via `AllocatePages(..., EfiLoaderData, ...)`. Requiring type 2 proves the
+/// firmware actually granted ownership rather than leaving the kernel in
+/// firmware-owned `EfiBootServicesData` (4) or unreserved free RAM (7).
 pub fn is_kernel_owned_type(type_id: u32) -> bool {
-    type_id == MEMORY_TYPE_LOADER_DATA || type_id == MEMORY_TYPE_CONVENTIONAL
+    type_id == MEMORY_TYPE_LOADER_DATA
 }
 
 /// Minimum acceptable initial stack size (16 KiB).
 pub const MIN_STACK_SIZE: u64 = 16 * 1024;
 
+fn ranges_overlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
+    a_start < b_end && b_start < a_end
+}
+
 /// Validate a boot handoff against the ABI version 1 contract.
 ///
 /// Reads only the structure itself and the memory-map/segment arrays it
-/// points at, all of which ABI version 1 guarantees are identity-mapped
-/// inside the loader arena.
+/// points at, all of which ABI version 1 guarantees are identity-mapped in
+/// loader-allocated `EfiLoaderData` memory and pairwise non-overlapping.
 pub fn validate(info: &BootInfo) -> Result<ValidatedHandoff, HandoffError> {
-    validate_in_region(
-        info,
-        elf::LOADER_ARENA_BASE,
-        elf::LOADER_ARENA_BASE + elf::LOADER_ARENA_SIZE,
-    )
+    validate_core(info, None)
 }
 
-/// [`validate`] with an explicit "structural arena" region.
+/// [`validate`] with an explicit "structural arena" region for host tests.
 ///
-/// Production calls [`validate`], which pins the region to the fixed loader
-/// arena from `arena_abi::elf`. Host unit tests call this with the region
-/// holding their synthetic arrays, so the *same* checks run there; the region
-/// substitution is the only difference and it is asserted by the tests
-/// themselves (a descriptor array outside the region is rejected, which is
-/// exactly the production rule).
+/// Production calls [`validate`], which verifies every pointer against
+/// `EfiLoaderData` descriptors in the memory map. Host unit tests pass the
+/// heap region holding their synthetic descriptor/segment arrays so the exact
+/// validation logic executes on host memory without faking physical addresses
+/// inside `BootInfo`.
 pub fn validate_in_region(
     info: &BootInfo,
     arena_start: u64,
     arena_end: u64,
+) -> Result<ValidatedHandoff, HandoffError> {
+    validate_core(info, Some((arena_start, arena_end)))
+}
+
+fn validate_core(
+    info: &BootInfo,
+    test_region: Option<(u64, u64)>,
 ) -> Result<ValidatedHandoff, HandoffError> {
     if info.magic != BOOT_INFO_MAGIC {
         return Err(HandoffError::BadMagic);
@@ -296,7 +298,7 @@ pub fn validate_in_region(
     let mm = &info.memory_map;
     if mm.count == 0
         || mm.count > MAX_MEMORY_MAP_ENTRIES
-        || mm.entries == 0
+        || mm.entries < elf::PAGE_SIZE
         || !mm.entries.is_multiple_of(8)
         || mm.descriptor_size < core::mem::size_of::<MemoryDescriptor>() as u64
         || mm.descriptor_size > MAX_DESCRIPTOR_STRIDE
@@ -312,18 +314,20 @@ pub fn validate_in_region(
         .checked_mul(mm.descriptor_size)
         .and_then(|bytes| mm.entries.checked_add(bytes))
         .ok_or(HandoffError::BadMemoryMap)?;
-    if mm.entries < arena_start || desc_end > arena_end {
-        return Err(HandoffError::BadMemoryMap);
+    if let Some((arena_start, arena_end)) = test_region {
+        if mm.entries < arena_start || desc_end > arena_end {
+            return Err(HandoffError::BadMemoryMap);
+        }
     }
 
     let mut usable_pages = 0u64;
     let mut usable_top = 0u64;
     let mut cursor = mm.entries as usize;
     for _ in 0..mm.count {
-        // SAFETY: the descriptor range was bounds-checked against the loader
-        // arena just above; ABI 1 identity-maps that arena and hands it to the
-        // kernel, and the kernel has not created aliases or freed it. The
-        // stride is at least the descriptor size, so each read is in bounds.
+        // SAFETY: the descriptor range was bounds-checked above (either within
+        // the caller-supplied host test arena or validated below before any
+        // non-descriptor field is trusted); the stride is at least the
+        // descriptor size and 8-byte aligned.
         let d = unsafe { core::ptr::read(cursor as *const MemoryDescriptor) };
         if d.number_of_pages == 0 || !d.physical_start.is_multiple_of(elf::PAGE_SIZE) {
             return Err(HandoffError::BadDescriptor);
@@ -345,16 +349,24 @@ pub fn validate_in_region(
     if usable_pages == 0 {
         return Err(HandoffError::BadMemoryMap);
     }
-    // The kernel image, its stack, the handoff and the arena must all sit in
-    // memory the kernel owns according to the map the loader captured
-    // (loader-reserved pages, or still-conventional RAM).
-    for &(start, len) in &[
-        (elf::KERNEL_STACK_BASE, elf::KERNEL_STACK_SIZE),
-        (elf::HANDOFF_PHYS, BOOT_INFO_SIZE as u64),
-        (elf::LOADER_ARENA_BASE, elf::LOADER_ARENA_SIZE),
-    ] {
-        // SAFETY: descriptor bounds were validated above.
-        if !unsafe { range_is_owned(mm, start, len) } {
+
+    let handoff_addr = info as *const BootInfo as u64;
+    let handoff_end = handoff_addr.saturating_add(elf::PAGE_SIZE);
+    if test_region.is_none() {
+        // Production check: BootInfo itself and the descriptor array must lie
+        // in loader-allocated `EfiLoaderData` pages and must not overlap.
+        if handoff_addr < elf::PAGE_SIZE || !handoff_addr.is_multiple_of(elf::PAGE_SIZE) {
+            return Err(HandoffError::BadMemoryMap);
+        }
+        // SAFETY: descriptor array bounds/alignment validated above.
+        if !unsafe { range_is_owned(mm, handoff_addr, elf::PAGE_SIZE) } {
+            return Err(HandoffError::BadMemoryMap);
+        }
+        // SAFETY: descriptor array bounds/alignment validated above.
+        if !unsafe { range_is_owned(mm, mm.entries, desc_end - mm.entries) } {
+            return Err(HandoffError::BadMemoryMap);
+        }
+        if ranges_overlap(handoff_addr, handoff_end, mm.entries, desc_end) {
             return Err(HandoffError::BadMemoryMap);
         }
     }
@@ -392,18 +404,24 @@ pub fn validate_in_region(
         .ok_or(HandoffError::BadKernelImage)?;
     if k.image_size == 0
         || k.image_size > elf::KERNEL_WINDOW_SIZE
+        || k.load_address < elf::PAGE_SIZE
         || !k.load_address.is_multiple_of(elf::PAGE_SIZE)
         || !k.image_size.is_multiple_of(elf::PAGE_SIZE)
         || k.entry != k.entry_phys
         || k.reserved0 != 0
         || k.reserved1 != 0
         || k.reserved2 != 0
-        || image_end > elf::KERNEL_LOAD_BASE + elf::KERNEL_WINDOW_SIZE
     {
         return Err(HandoffError::BadKernelImage);
     }
     // SAFETY: descriptor bounds were validated above.
     if !unsafe { range_is_owned(mm, k.load_address, k.image_size) } {
+        return Err(HandoffError::BadKernelImage);
+    }
+    if ranges_overlap(k.load_address, image_end, mm.entries, desc_end)
+        || (test_region.is_none()
+            && ranges_overlap(k.load_address, image_end, handoff_addr, handoff_end))
+    {
         return Err(HandoffError::BadKernelImage);
     }
     if k.entry < k.load_address || k.entry >= image_end {
@@ -419,12 +437,19 @@ pub fn validate_in_region(
         .checked_sub(k.stack_size)
         .ok_or(HandoffError::BadStack)?;
     if k.stack_size < MIN_STACK_SIZE
+        || k.stack_size > elf::KERNEL_STACK_SIZE
+        || stack_bottom < elf::PAGE_SIZE
         || !k.stack_top.is_multiple_of(16)
         || !stack_bottom.is_multiple_of(elf::PAGE_SIZE)
-        || stack_bottom < elf::KERNEL_STACK_BASE
-        || k.stack_top > elf::KERNEL_STACK_BASE + elf::KERNEL_STACK_SIZE
         // SAFETY: descriptor bounds were validated above.
         || !unsafe { range_is_owned(mm, stack_bottom, k.stack_size) }
+    {
+        return Err(HandoffError::BadStack);
+    }
+    if ranges_overlap(stack_bottom, k.stack_top, k.load_address, image_end)
+        || ranges_overlap(stack_bottom, k.stack_top, mm.entries, desc_end)
+        || (test_region.is_none()
+            && ranges_overlap(stack_bottom, k.stack_top, handoff_addr, handoff_end))
     {
         return Err(HandoffError::BadStack);
     }
@@ -436,10 +461,26 @@ pub fn validate_in_region(
         .checked_add(seg_bytes)
         .ok_or(HandoffError::BadSegments)?;
     if !k.segments.is_multiple_of(8)
-        || k.segments < arena_start
-        || seg_end > arena_end
+        || k.segments < elf::PAGE_SIZE
         || k.mapped_pages == 0
         || k.mapped_pages > MAX_MAPPED_PAGES
+    {
+        return Err(HandoffError::BadSegments);
+    }
+    if let Some((arena_start, arena_end)) = test_region {
+        if k.segments < arena_start || seg_end > arena_end {
+            return Err(HandoffError::BadSegments);
+        }
+    } else {
+        // SAFETY: descriptor bounds were validated above.
+        if !unsafe { range_is_owned(mm, k.segments, seg_bytes) } {
+            return Err(HandoffError::BadSegments);
+        }
+    }
+    if ranges_overlap(k.segments, seg_end, mm.entries, desc_end)
+        || ranges_overlap(k.segments, seg_end, k.load_address, image_end)
+        || ranges_overlap(k.segments, seg_end, stack_bottom, k.stack_top)
+        || (test_region.is_none() && ranges_overlap(k.segments, seg_end, handoff_addr, handoff_end))
     {
         return Err(HandoffError::BadSegments);
     }
@@ -449,8 +490,8 @@ pub fn validate_in_region(
     let mut ranges_n = 0usize;
     let mut cursor = k.segments as usize;
     for _ in 0..elf::LOADER_MAX_SEGMENTS {
-        // SAFETY: the record array lies inside the identity-mapped loader
-        // arena bounds-checked above; the kernel owns that memory.
+        // SAFETY: the record array lies inside the validated arena / loader
+        // region bounds-checked above; the kernel owns that memory.
         let s = unsafe { core::ptr::read(cursor as *const SegmentRecord) };
         cursor += core::mem::size_of::<SegmentRecord>();
         if s.mem_size == 0 {

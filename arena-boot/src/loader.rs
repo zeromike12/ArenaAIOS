@@ -1,37 +1,42 @@
 //! The loader's boot sequence.
 //!
-//! Order matters and is documented in `docs/BOOT-ABI.md` §"Loader sequence":
-//! parse+validate → reserve → load → capture metadata → capture map → fill
-//! handoff → pre-flight validate → `ExitBootServices` (with stale-map retry)
-//! → jump. Nothing after the successful exit touches a boot service.
+//! Order matters and is documented in `docs/BOOT-ABI.md`:
+//! parse+validate → allocate (`AllocateAnyPages`, `EfiLoaderData`) →
+//! load + relocate (`R_X86_64_RELATIVE`) → capture metadata → capture map →
+//! fill handoff → pre-flight validate → `ExitBootServices` (with stale-map
+//! retry) → jump. Nothing after the successful exit touches a boot service,
+//! and firmware-owned `EfiBootServices*` memory is never modified or freed
+//! while boot services are active.
 //!
 //! # Ownership and lifetimes
 //!
-//! | Region | Reserved via | Lifetime |
-//! | --- | --- | --- |
-//! | Kernel image window (`KERNEL_LOAD_BASE`, 16 MiB) | `AllocatePages(AllocateAddress)` | handed to kernel |
-//! | Initial stack (`KERNEL_STACK_BASE`, 96 KiB) | `AllocatePages(AllocateAddress)` | handed to kernel |
-//! | Handoff (`HANDOFF_PHYS`, 4 KiB) | `AllocatePages(AllocateAddress)` | handed to kernel |
-//! | Loader arena (`LOADER_ARENA_BASE`, 1 MiB) | `AllocatePages(AllocateAddress)` | handed to kernel |
-//! | Memory map descriptors | first 256 KiB of the arena | handed to kernel |
-//! | Segment records | arena offset 512 KiB | handed to kernel |
+//! | Region | Allocated via | Lifetime |
+//! |---|---|---|
+//! | Kernel image window (`image_size`) | `AllocatePages(AllocateAnyPages, EfiLoaderData)` | handed to kernel |
+//! | Initial stack (`KERNEL_STACK_SIZE`, 96 KiB) | `AllocatePages(AllocateAnyPages, EfiLoaderData)` | handed to kernel |
+//! | Handoff (`BootInfo`, 4 KiB) | `AllocatePages(AllocateAnyPages, EfiLoaderData)` | handed to kernel |
+//! | Loader arena (`LOADER_ARENA_SIZE`, 1 MiB) | `AllocatePages(AllocateAnyPages, EfiLoaderData)` | handed to kernel |
+//! | Memory map descriptors | offset 0 of the arena | handed to kernel |
+//! | Segment records | offset 512 KiB of the arena | handed to kernel |
 //!
 //! Everything the loader needs after `ExitBootServices` lives in those
-//! regions. After the successful call the only operations are `cli` and the
+//! `EfiLoaderData` allocations or the loader's own `EfiLoaderCode`/`EfiLoaderData`
+//! image. After `ExitBootServices` succeeds, the only operations are port-I/O
+//! diagnostics, optional fault injection on the handoff page, `cli`, and the
 //! register-level jump in `arch::jump_to_kernel`.
 
 use crate::arch;
 use crate::efivar::{
     self, BootServices, ConfigurationTable, EfiMemoryDescriptor, GraphicsOutputProtocol, Guid,
-    SystemTable, ACPI_10_TABLE_GUID, ACPI_20_TABLE_GUID, ALLOCATE_ADDRESS,
+    SystemTable, ACPI_10_TABLE_GUID, ACPI_20_TABLE_GUID, ALLOCATE_ANY_PAGES, EFI_LOADER_DATA,
     GRAPHICS_OUTPUT_PROTOCOL_GUID,
 };
 use crate::serial;
 // Both live in this crate's library target (see `main.rs`).
 use crate::{kernel_image, sha256};
 use arena_abi::elf::{
-    align_down, align_up, LoadError, KERNEL_LOAD_BASE, KERNEL_STACK_SIZE, KERNEL_STACK_TOP,
-    LOADER_MAX_SEGMENTS, PAGE_SIZE,
+    align_down, align_up, decode_rela, LoadError, KERNEL_STACK_SIZE, LOADER_ARENA_SIZE,
+    LOADER_MAX_SEGMENTS, PAGE_SIZE, R_X86_64_RELATIVE,
 };
 use arena_abi::handoff::{
     BootInfo, FramebufferInfo, KernelImageInfo, MemoryMapInfo, SegmentRecord, ABI_VERSION,
@@ -40,10 +45,8 @@ use arena_abi::handoff::{
 use arena_abi::{marker, BOOT_VARIANT_NORMAL, BOOT_VARIANT_TEST};
 use arena_boot::kernel_image::ParsedKernel;
 
-/// Result of a boot attempt.
+/// Result of a failed boot attempt (a successful jump never returns).
 pub enum Outcome {
-    /// Control was transferred to the kernel (never returns in practice).
-    KernelStarted,
     /// A documented failure; the string is the stable evidence token.
     Failed(&'static str),
 }
@@ -53,36 +56,16 @@ const EXIT_ATTEMPTS: u32 = 5;
 
 /// Capacity of one memory-map buffer, in bytes.
 ///
-/// OVMF reports about 126 descriptors of 48 bytes (~6 KiB) at boot, so this is
-/// a large margin. The map is always re-queried for its size and a larger map
-/// is rejected as `memory-map-invalid` rather than overrunning the buffer.
+/// OVMF reports about 130 descriptors of 48 bytes (~6.2 KiB) at boot, so this
+/// gives a large margin. The map is always bounds-checked and a larger map is
+/// rejected as `memory-map-invalid` rather than overrunning the buffer.
 const MAP_BUFFER_BYTES: usize = 32 * 1024;
 
-/// Scratch for `GetMemoryMap` calls that happen *before* the loader has
-/// reserved its own arena window.
-///
-/// The arena cannot be used for this: it is one of the ranges whose ownership
-/// is in question, so writing there before `AllocateAddress` succeeds would
-/// scribble on memory that may still belong to firmware. This buffer lives in
-/// the loader image's own data, which firmware has already allocated to us.
-#[repr(align(8))]
-struct EarlyMapScratch([u8; MAP_BUFFER_BYTES]);
-
-static mut EARLY_MAP_SCRATCH: EarlyMapScratch = EarlyMapScratch([0; MAP_BUFFER_BYTES]);
-
-/// Pointer to the loader-owned early map scratch.
-///
-/// A raw pointer is taken straight from the static's address, so no `&mut`
-/// reference to the `static mut` is ever created; only the firmware, through a
-/// documented call, writes through it.
-fn early_map_scratch() -> *mut EfiMemoryDescriptor {
-    // SAFETY: no reference is created and no aliasing `&mut` exists; the
-    // address is only ever handed to firmware on a failure path.
-    unsafe { core::ptr::addr_of_mut!(EARLY_MAP_SCRATCH.0) as *mut EfiMemoryDescriptor }
-}
+/// Byte offset inside the loader arena where `SegmentRecord[8]` is stored.
 const SEGMENTS_ARENA_OFFSET: u64 = 512 * 1024;
 
-/// Run the loader.
+/// Run the loader. Returns only on failure; a successful boot jumps into the
+/// kernel and never returns.
 ///
 /// # Safety
 ///
@@ -119,7 +102,7 @@ pub unsafe fn run(
     serial::print(ascii(&arch::cpu_vendor()));
     serial::print("\n");
 
-    // ---- parse + validate the kernel image ------------------------------
+    // ---- parse + validate the relocatable PIE kernel image ---------------
     let parsed: ParsedKernel = match kernel_image::parse(blob) {
         Ok(p) => p,
         Err(e) => {
@@ -127,10 +110,6 @@ pub unsafe fn run(
             serial::print(" stage=reject reason=");
             serial::print(e.as_str());
             serial::print("\n");
-            // The layout is not otherwise visible from outside the VM, so dump
-            // the program headers that failed validation. Printing lives here
-            // because `kernel_image` is also built for the host, where there is
-            // no serial port.
             if let Some((count, headers)) = kernel_image::raw_program_headers(blob) {
                 for seg in headers.iter().take(count) {
                     serial::print(marker::BOOT);
@@ -157,6 +136,8 @@ pub unsafe fn run(
     serial::print(marker::BOOT);
     serial::print(" stage=parsed segments=");
     serial::print_u64(parsed.segment_count as u64);
+    serial::print(" relocs=");
+    serial::print_u64(parsed.relocs.count as u64);
     serial::print(" entry=");
     serial::print_hex(parsed.entry);
     serial::print(" image_start=");
@@ -164,8 +145,6 @@ pub unsafe fn run(
     serial::print(" image_end=");
     serial::print_hex(parsed.policy.image_end);
     serial::print("\n");
-    // One line per segment, so a layout rejection is diagnosable from the
-    // serial log alone (there is no other way to see inside a booting image).
     for seg in parsed.segments.iter().take(parsed.segment_count) {
         serial::print(marker::BOOT);
         serial::print(" segment vaddr=");
@@ -179,42 +158,59 @@ pub unsafe fn run(
         serial::print("\n");
     }
 
-    // ---- reserve memory --------------------------------------------------
+    // ---- allocate memory via UEFI AllocateAnyPages (EfiLoaderData) -------
     let image_size = parsed.policy.image_end - parsed.policy.image_start;
-    for (addr, len) in [
-        (parsed.policy.image_start, image_size),
-        (elf_layout::KERNEL_STACK_BASE, KERNEL_STACK_SIZE),
-        (elf_layout::HANDOFF_PHYS, PAGE_SIZE),
-        (elf_layout::LOADER_ARENA_BASE, elf_layout::LOADER_ARENA_SIZE),
-    ] {
-        if let Err(r) = reserve(bs, image_handle, addr, len) {
-            return r;
-        }
+    let load_base = match allocate_loader_pages(bs, image_size, "image") {
+        Ok(addr) => addr,
+        Err(r) => return r,
+    };
+    let stack_base = match allocate_loader_pages(bs, KERNEL_STACK_SIZE, "stack") {
+        Ok(addr) => addr,
+        Err(r) => return r,
+    };
+    let handoff_phys = match allocate_loader_pages(bs, PAGE_SIZE, "handoff") {
+        Ok(addr) => addr,
+        Err(r) => return r,
+    };
+    let arena_base = match allocate_loader_pages(bs, LOADER_ARENA_SIZE, "arena") {
+        Ok(addr) => addr,
+        Err(r) => return r,
+    };
+
+    let regions = [
+        (load_base, image_size),
+        (stack_base, KERNEL_STACK_SIZE),
+        (handoff_phys, PAGE_SIZE),
+        (arena_base, LOADER_ARENA_SIZE),
+    ];
+    if !all_disjoint(&regions) {
+        return Outcome::Failed("alloc-overlap");
     }
+
+    // Zero the stack, handoff, and arena pages before writing anything into
+    // them so stale conventional RAM contents cannot reach the kernel.
+    // SAFETY: each region was legitimately allocated as `EfiLoaderData` above
+    // and verified non-overlapping.
+    unsafe {
+        core::ptr::write_bytes(stack_base as *mut u8, 0, KERNEL_STACK_SIZE as usize);
+        core::ptr::write_bytes(handoff_phys as *mut u8, 0, PAGE_SIZE as usize);
+        core::ptr::write_bytes(arena_base as *mut u8, 0, LOADER_ARENA_SIZE as usize);
+    }
+    let stack_top = stack_base + KERNEL_STACK_SIZE;
+
     serial::print(marker::BOOT);
     serial::print(" stage=reserved");
-    serial::print_kv_hex(" image", parsed.policy.image_start);
-    serial::print_kv_hex(" stack", elf_layout::KERNEL_STACK_BASE);
-    serial::print_kv_hex(" handoff", elf_layout::HANDOFF_PHYS);
-    serial::print_kv_hex(" arena", elf_layout::LOADER_ARENA_BASE);
+    serial::print_kv_hex(" image", load_base);
+    serial::print_kv_hex(" stack", stack_base);
+    serial::print_kv_hex(" handoff", handoff_phys);
+    serial::print_kv_hex(" arena", arena_base);
     serial::print("\n");
 
-    // ---- load the image --------------------------------------------------
-    load_image(&parsed, image_size);
+    // ---- load and relocate the kernel image ------------------------------
+    load_and_zero_image(&parsed, load_base, image_size);
 
-    // Two independent checks, deliberately different:
-    //
-    // 1. **Copy fidelity** — for each segment, `file[p_offset..][..p_filesz]`
-    //    must equal the bytes now at `p_vaddr`. This compares equal-length
-    //    spans, so it can actually be true. (Hashing the whole ELF file and
-    //    comparing it with the window cannot: the window never contains the
-    //    ELF header or the program headers.)
-    //
-    // 2. **Window digest** — SHA-256 of the entire loaded window, which is what
-    //    the handoff records and the kernel recomputes. It covers the padding
-    //    between segments and the zero-filled `.bss` as well, so a loader that
-    //    forgot to zero the window, or a kernel whose BSS differs from what was
-    //    loaded, is caught.
+    // 1. Copy fidelity before applying relocations: for each segment,
+    //    `file[p_offset..][..p_filesz]` must match the copied bytes byte-for-byte.
     let mut copy_matches = true;
     for seg in &parsed.segments[..parsed.segment_count] {
         if seg.p_filesz == 0 {
@@ -222,24 +218,33 @@ pub unsafe fn run(
         }
         let end = (seg.p_offset + seg.p_filesz) as usize;
         let from_file = &blob[seg.p_offset as usize..end];
-        // SAFETY: the window was reserved above, and the segment bounds were
+        let dst = load_base + (seg.p_vaddr - parsed.policy.image_start);
+        // SAFETY: the window was allocated above and segment bounds were
         // validated by `arena_abi::elf`.
-        let in_memory =
-            unsafe { core::slice::from_raw_parts(seg.p_vaddr as *const u8, from_file.len()) };
+        let in_memory = unsafe { core::slice::from_raw_parts(dst as *const u8, from_file.len()) };
         if from_file != in_memory {
             copy_matches = false;
         }
     }
-    // SAFETY: the window was reserved above and is identity-mapped.
-    let window = unsafe {
-        core::slice::from_raw_parts(parsed.policy.image_start as *const u8, image_size as usize)
-    };
-    let window_digest = sha256::digest(window);
     if !copy_matches {
         serial::print(marker::BOOT);
         serial::print(" stage=loaded copy-mismatch\n");
         return Outcome::Failed("image-memory-mismatch");
     }
+
+    // 2. Apply validated `R_X86_64_RELATIVE` relocations to writable slots.
+    if !apply_relocations(&parsed, load_base) {
+        serial::print(marker::BOOT);
+        serial::print(" stage=loaded reloc-mismatch\n");
+        return Outcome::Failed("relocation-failed");
+    }
+
+    // 3. Compute the window digest *after* relocation so it matches what the
+    //    kernel recomputes over its own relocated window.
+    // SAFETY: the window was allocated above and is identity-mapped.
+    let window =
+        unsafe { core::slice::from_raw_parts(load_base as *const u8, image_size as usize) };
+    let window_digest = sha256::digest(window);
     serial::print(marker::BOOT);
     serial::print(" stage=loaded copy_fidelity=ok window_sha256=");
     print_digest(&window_digest);
@@ -272,42 +277,36 @@ pub unsafe fn run(
     }
 
     // ---- fill the handoff (refreshed by every exit attempt) -------------
-    let segments_addr = elf_layout::LOADER_ARENA_BASE + SEGMENTS_ARENA_OFFSET;
+    let segments_addr = arena_base + SEGMENTS_ARENA_OFFSET;
+    let reloc_entry = load_base + (parsed.entry - parsed.policy.image_start);
     let variant = if kind == "normal" {
         BOOT_VARIANT_NORMAL
     } else {
         BOOT_VARIANT_TEST
     };
-    // Behaviour the loader *asks for*. The kernel cross-checks it against the
-    // behaviour its own build was compiled for, so a mismatch is a rejection
-    // rather than a silently wrong test.
     let behavior = match kind {
         "normal" => 0u32,
         "hang" => 2,
         "panic" => 3,
-        // Qualification and fault images both run the guest suite under the
-        // qualify behaviour; fault images corrupt the handoff afterwards.
         _ => 1,
     };
     let handoff = HandoffParams {
         kind,
         variant,
         behavior,
-        image_start: parsed.policy.image_start,
+        image_start: load_base,
         image_size,
-        entry: parsed.entry,
+        entry: reloc_entry,
+        stack_top,
         image_sha256: window_digest,
         segments_addr,
         framebuffer: fb,
         acpi_rsdp: rsdp,
     };
 
-    // Populate the segment records once. They describe the loaded image and
-    // are identical for every exit attempt, so they are written before the
-    // first handoff and never rewritten.
-    // SAFETY: `segments_addr` points into the reserved arena; the array is
-    // sized `LOADER_MAX_SEGMENTS` and `segment_count <= LOADER_MAX_SEGMENTS`
-    // (enforced by `kernel_image::parse`).
+    // Populate the relocated segment records once inside the arena.
+    // SAFETY: `segments_addr` points into the allocated arena; the array is
+    // sized `LOADER_MAX_SEGMENTS` and `segment_count <= LOADER_MAX_SEGMENTS`.
     unsafe {
         let seg_ptr = segments_addr as *mut SegmentRecord;
         core::ptr::write_bytes(
@@ -316,22 +315,24 @@ pub unsafe fn run(
             LOADER_MAX_SEGMENTS * core::mem::size_of::<SegmentRecord>(),
         );
         for (i, seg) in parsed.segments[..parsed.segment_count].iter().enumerate() {
-            let start = align_down(seg.p_vaddr);
-            let end = align_up(seg.p_vaddr + seg.p_memsz).unwrap_or(seg.p_vaddr + seg.p_memsz);
+            let rel_start = align_down(seg.p_vaddr) - parsed.policy.image_start;
+            let rel_end = align_up(seg.p_vaddr + seg.p_memsz).unwrap_or(seg.p_vaddr + seg.p_memsz)
+                - parsed.policy.image_start;
+            let phys_start = load_base + rel_start;
             *seg_ptr.add(i) = SegmentRecord {
-                physical_start: start,
-                virtual_start: start,
-                mem_size: end - start,
+                physical_start: phys_start,
+                virtual_start: phys_start,
+                mem_size: rel_end - rel_start,
                 flags: seg.p_flags,
                 reserved: 0,
             };
         }
     }
 
-    // SAFETY: handoff and arena were allocated with AllocateAddress, are
-    // identity-mapped by firmware, and are owned by the loader until the jump.
-    let info_ptr = elf_layout::HANDOFF_PHYS as *mut BootInfo;
-    let first_map = match capture_memory_map(bs) {
+    // SAFETY: `handoff_phys` and `arena_base` were allocated via AllocateAnyPages
+    // (`EfiLoaderData`), are identity-mapped, and remain loader-owned until jump.
+    let info_ptr = handoff_phys as *mut BootInfo;
+    let first_map = match capture_memory_map(bs, arena_base) {
         Ok(m) => m,
         Err(r) => return r,
     };
@@ -340,37 +341,31 @@ pub unsafe fn run(
     }
 
     // ---- exit boot services (with stale-map retry) -----------------------
-    // Every attempt re-captures the memory map and rewrites the handoff, so
-    // the handoff the kernel receives always describes the map key that
-    // ExitBootServices actually accepted. A stale key therefore costs a
-    // retry, never a handoff/map mismatch.
-    //
     // SAFETY: all loader allocations are complete; the arena and handoff are
     // in place; the retry loop is documented in `exit_boot_services`.
-    let map_key = match unsafe { exit_boot_services(bs, image_handle, info_ptr, &handoff) } {
-        Ok(key) => key,
-        Err(r) => return r,
-    };
+    let map_key =
+        match unsafe { exit_boot_services(bs, image_handle, info_ptr, &handoff, arena_base) } {
+            Ok(key) => key,
+            Err(r) => return r,
+        };
     serial::print(marker::BOOT_EXITOK);
     serial::print_kv(" map_key", map_key);
     serial::print(" backend=exitbootservices\n");
     serial::print(marker::BOOT);
     serial::print(" stage=jump entry=");
-    serial::print_hex(parsed.entry);
-    serial::print_kv_hex(" handoff", elf_layout::HANDOFF_PHYS);
-    serial::print_kv_hex(" stack_top", KERNEL_STACK_TOP);
+    serial::print_hex(reloc_entry);
+    serial::print_kv_hex(" handoff", handoff_phys);
+    serial::print_kv_hex(" stack_top", stack_top);
     serial::print("\n");
 
     // ---- fault injection (only compiled into fault-build loaders) --------
-    // Applied after ExitBootServices and after pre-flight validation: the
-    // kernel must detect a handoff corrupted between validation and use.
     if crate::fault::active() {
         serial::print(marker::BOOT);
         serial::print(" stage=fault-inject kind=");
         serial::print(crate::fault::label());
         serial::print("\n");
-        // SAFETY: handoff page is reserved and writable; boot services are
-        // gone, nothing here calls firmware.
+        // SAFETY: handoff page is allocated `EfiLoaderData` and writable;
+        // boot services are gone, nothing here calls firmware.
         if let Some(applied) = unsafe { crate::fault::corrupt(info_ptr) } {
             serial::print(marker::BOOT);
             serial::print(" stage=fault-applied kind=");
@@ -379,19 +374,13 @@ pub unsafe fn run(
         }
     }
 
-    // SAFETY: memory reserved, identity-mapped and validated; boot services
-    // have exited; the kernel entry is inside an executable segment.
+    // SAFETY: all regions legitimately allocated as `EfiLoaderData`,
+    // identity-mapped and validated; boot services have exited; `reloc_entry`
+    // lies inside an executable relocated segment.
     unsafe {
         arch::disable_interrupts();
-        arch::jump_to_kernel(parsed.entry, elf_layout::HANDOFF_PHYS, KERNEL_STACK_TOP);
+        arch::jump_to_kernel(reloc_entry, handoff_phys, stack_top);
     }
-}
-
-/// Layout constants re-exported so the sequence reads with one prefix.
-mod elf_layout {
-    pub use arena_abi::elf::{
-        HANDOFF_PHYS, KERNEL_STACK_BASE, LOADER_ARENA_BASE, LOADER_ARENA_SIZE,
-    };
 }
 
 fn ascii(bytes: &[u8]) -> &str {
@@ -419,315 +408,117 @@ fn load_error_token(e: LoadError) -> &'static str {
         LoadError::SegmentMemorySmallerThanFile => "kernel-memsz-lt-filesz",
         LoadError::SegmentNotIdentityMapped => "kernel-not-identity-mapped",
         LoadError::SegmentOverlap => "kernel-segment-overlap",
-        LoadError::SegmentOverlapsHandoffBuffer => "kernel-overlaps-handoff",
         LoadError::EntryNotExecutable => "kernel-entry-not-executable",
         LoadError::TooManySegments => "kernel-too-many-segments",
         LoadError::NoLoadableSegments => "kernel-no-loadable-segments",
+        LoadError::UnsupportedProgramHeader => "kernel-unsupported-phdr",
+        LoadError::BadDynamicTable => "kernel-bad-dynamic-table",
+        LoadError::DynamicLinkageNotAllowed => "kernel-dynamic-linkage-not-allowed",
+        LoadError::UnsupportedRelocation => "kernel-unsupported-relocation",
+        LoadError::RelocationOutOfBounds => "kernel-relocation-out-of-bounds",
     }
 }
 
-/// Claim `[addr, addr+len)` for the loader, at its exact address.
+/// Allocate `len` bytes from firmware-free `EfiConventionalMemory` as
+/// `EfiLoaderData` using `AllocateAnyPages`.
 ///
-/// ABI 1 fixes the kernel window at [`elf_layout::KERNEL_LOAD_BASE`] and the image
-/// is not relocatable, so the window cannot be moved — it has to be obtained.
-/// Firmware frequently owns exactly the low memory the ABI wants: on OVMF the
-/// FAT driver caches the boot medium as a single `EfiBootServicesData` block
-/// covering several megabytes starting below 16 MiB, which is why
-/// `AllocateAddress` returns `EFI_NOT_FOUND` for the kernel window.
-///
-/// `EfiBootServicesData` and `EfiBootServicesCode` are reclaimable *by
-/// definition* (they must be released before `ExitBootServices` anyway), and
-/// `EfiConventionalMemory` is already free, so pages of those types that
-/// intersect the request are released with `FreePages` and the range is then
-/// allocated as `EfiLoaderData`. Any other memory type means something the
-/// loader must not touch — the image itself, runtime services, ACPI NVS — and
-/// the request fails rather than freeing it.
-///
-/// This never weakens validation: the kernel window is unchanged, and an
-/// unrelocatable image still requires its exact link addresses.
-fn reserve(
-    bs: &BootServices,
-    image_handle: *mut core::ffi::c_void,
-    addr: u64,
-    len: u64,
-) -> Result<(), Outcome> {
+/// Firmware-owned `EfiBootServicesCode`/`EfiBootServicesData` regions are never
+/// touched or freed before `ExitBootServices`.
+fn allocate_loader_pages(bs: &BootServices, len: u64, what: &str) -> Result<u64, Outcome> {
+    if len == 0 || !len.is_multiple_of(PAGE_SIZE) {
+        return Err(Outcome::Failed("alloc-bad-size"));
+    }
     let pages = (len / PAGE_SIZE) as usize;
-    let mut target = addr;
-    let status = allocate_exact(bs, addr, pages, &mut target);
-    if status == efivar::EFI_SUCCESS && target == addr {
-        return Ok(());
+    let mut addr: u64 = 0;
+    // SAFETY: `AllocatePages(AllocateAnyPages, EfiLoaderData, ...)` is a
+    // standard UEFI boot service that returns an identity-mapped physical
+    // address from `EfiConventionalMemory` marked as `EfiLoaderData`.
+    let status =
+        unsafe { (bs.allocate_pages)(ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, pages, &mut addr) };
+    if status != efivar::EFI_SUCCESS || addr < PAGE_SIZE || !addr.is_multiple_of(PAGE_SIZE) {
+        serial::print(marker::BOOT);
+        serial::print(" stage=alloc-failed region=");
+        serial::print(what);
+        serial::print(" status=");
+        serial::print_hex(status as u64);
+        serial::print_kv(" pages", pages as u64);
+        serial::print_kv_hex(" addr", addr);
+        serial::print("\n");
+        return Err(Outcome::Failed("alloc-failed"));
     }
-
-    // Not available as-is: try to reclaim what firmware (or a driver) holds.
-    let reclaimed = reclaim(bs, addr, len);
-    if reclaimed > 0 {
-        target = addr;
-        let again = allocate_exact(bs, addr, pages, &mut target);
-        if again == efivar::EFI_SUCCESS && target == addr {
-            serial::print(marker::BOOT);
-            serial::print(" stage=reserve-reclaimed");
-            serial::print_kv(" pages", reclaimed as u64);
-            serial::print_kv_hex(" start", addr);
-            serial::print("\n");
-            return Ok(());
-        }
-    }
-
-    serial::print(marker::BOOT);
-    serial::print(" stage=reserve-failed addr=");
-    serial::print_hex(addr);
-    serial::print(" status=");
-    serial::print_hex(status as u64);
-    serial::print_kv(" pages", pages as u64);
-    serial::print_kv(" reclaimed", reclaimed as u64);
-    serial::print("\n");
-    // A failed AllocateAddress reports only EFI_NOT_FOUND, which says the range
-    // is occupied but not by what. On a boot with no other evidence channel
-    // this dump is the only way to see the conflict.
-    dump_map_overlaps(bs, image_handle, addr, len);
-    Err(Outcome::Failed("reserve-failed"))
+    Ok(addr)
 }
 
-/// One `AllocateAddress` attempt for exactly `addr`.
-fn allocate_exact(bs: &BootServices, addr: u64, pages: usize, target: &mut u64) -> usize {
-    *target = addr;
-    // SAFETY: AllocateAddress is a documented boot service; `target` is the
-    // requested address and firmware validates it before writing back.
-    unsafe { (bs.allocate_pages)(ALLOCATE_ADDRESS, efivar::EFI_LOADER_DATA, pages, target) }
-}
-
-/// Release reclaimable pages intersecting `[addr, addr+len)`.
-///
-/// Returns the number of pages released. Only `EfiBootServicesData`,
-/// `EfiBootServicesCode` and `EfiConventionalMemory` (already free, nothing to
-/// do) are touched; a descriptor of any other type intersecting the request
-/// makes the whole reservation impossible and this returns 0 without freeing
-/// anything, so a partial reclaim can never leave the map half-modified.
-fn reclaim(bs: &BootServices, addr: u64, len: u64) -> usize {
-    let mut size: usize = MAP_BUFFER_BYTES;
-    let buf = early_map_scratch();
-    let mut key = 0usize;
-    let mut descriptor_size = 0usize;
-    let mut descriptor_version = 0u32;
-    // SAFETY: documented boot service; `buf` is loader-owned scratch.
-    let status = unsafe {
-        (bs.get_memory_map)(
-            &mut size,
-            buf,
-            &mut key,
-            &mut descriptor_size,
-            &mut descriptor_version,
-        )
-    };
-    let stride_ok = descriptor_size >= core::mem::size_of::<EfiMemoryDescriptor>();
-    if status != efivar::EFI_SUCCESS || !stride_ok {
-        return 0;
-    }
-
-    let want_end = addr.saturating_add(len);
-    let count = size / descriptor_size;
-    // Two passes: the first only decides (nothing is freed unless the whole
-    // request is reclaimable), the second frees.
-    let mut conflicts = 0usize;
-    for i in 0..count {
-        // SAFETY: `i < count` and each descriptor lies within `size` bytes.
-        let d = unsafe {
-            &*((buf as *const u8).add(i * descriptor_size) as *const EfiMemoryDescriptor)
+fn all_disjoint(regions: &[(u64, u64)]) -> bool {
+    for (i, &(a_start, a_len)) in regions.iter().enumerate() {
+        let Some(a_end) = a_start.checked_add(a_len) else {
+            return false;
         };
-        let start = d.physical_start;
-        let end = start.saturating_add(d.number_of_pages * PAGE_SIZE);
-        if start >= want_end || end <= addr {
-            continue;
-        }
-        match d.type_id {
-            efivar::EFI_BOOT_SERVICES_DATA
-            | efivar::EFI_BOOT_SERVICES_CODE
-            | efivar::EFI_CONVENTIONAL_MEMORY => {}
-            _ => {
-                serial::print(marker::BOOT);
-                serial::print(" reserve-unreclaimable type=");
-                serial::print_u64(d.type_id as u64);
-                serial::print_kv_hex(" start", start);
-                serial::print_kv(" pages", d.number_of_pages);
-                serial::print("\n");
-                return 0;
+        for &(b_start, b_len) in regions.iter().skip(i + 1) {
+            let Some(b_end) = b_start.checked_add(b_len) else {
+                return false;
+            };
+            if a_start < b_end && b_start < a_end {
+                return false;
             }
         }
-        conflicts += 1;
     }
-    if conflicts == 0 {
-        return 0;
-    }
-
-    let mut freed = 0usize;
-    for i in 0..count {
-        // SAFETY: as above.
-        let d = unsafe {
-            &*((buf as *const u8).add(i * descriptor_size) as *const EfiMemoryDescriptor)
-        };
-        let start = d.physical_start;
-        let end = start.saturating_add(d.number_of_pages * PAGE_SIZE);
-        if start >= want_end || end <= addr {
-            continue;
-        }
-        if d.type_id != efivar::EFI_BOOT_SERVICES_DATA
-            && d.type_id != efivar::EFI_BOOT_SERVICES_CODE
-        {
-            // Conventional memory is already free.
-            continue;
-        }
-        // SAFETY: documented boot service; the range is a whole descriptor
-        // that the map just reported as boot-services memory.
-        let s = unsafe { (bs.free_pages)(start, d.number_of_pages as usize) };
-        if s == efivar::EFI_SUCCESS {
-            freed += d.number_of_pages as usize;
-        } else {
-            serial::print(marker::BOOT);
-            serial::print(" reserve-free-failed status=");
-            serial::print_hex(s as u64);
-            serial::print_kv_hex(" start", start);
-            serial::print("\n");
-            return freed;
-        }
-    }
-    freed
+    true
 }
 
-/// Print the firmware memory map, marking descriptors that intersect the
-/// failed request.
-///
-/// A failed `AllocateAddress` reports only `EFI_NOT_FOUND`, which says the
-/// range is occupied but not by what. The whole map is printed (bounded) so
-/// the conflict can be attributed: a `LoaderCode`/`LoaderData` descriptor is
-/// this very image, a `BootServicesData` one is a runtime allocation, and
-/// either way the operator can see which addresses are actually free.
-fn dump_map_overlaps(bs: &BootServices, image_handle: *mut core::ffi::c_void, addr: u64, len: u64) {
-    let mut self_ptr: *mut core::ffi::c_void = core::ptr::null_mut();
-    // Scratch inside the arena window; only descriptors are read, and only on
-    // the failure path.
-    let mut size: usize = MAP_BUFFER_BYTES;
-    let buf = early_map_scratch();
-    let mut key = 0usize;
-    let mut descriptor_size = 0usize;
-    let mut descriptor_version = 0u32;
-    // SAFETY: documented boot service; `buf` is loader-owned scratch.
-    let status = unsafe {
-        (bs.get_memory_map)(
-            &mut size,
-            buf,
-            &mut key,
-            &mut descriptor_size,
-            &mut descriptor_version,
-        )
-    };
-    let stride_ok = descriptor_size >= core::mem::size_of::<EfiMemoryDescriptor>();
-    if status != efivar::EFI_SUCCESS || !stride_ok {
-        serial::print(marker::BOOT);
-        serial::print(" stage=reserve-map-unavailable status=");
-        serial::print_hex(status as u64);
-        serial::print_kv(" stride", descriptor_size as u64);
-        serial::print("\n");
-        return;
-    }
-    // Where this loader's own image lives. If the request lands inside it,
-    // that is the conflict, and it is the loader's own fault (the image must
-    // not reserve a window over itself).
-    let mut self_addr: u64 = 0;
-    let mut self_pages: usize = 0;
-    // SAFETY: documented boot service; the output pointers are local.
-    let s_status = unsafe {
-        (bs.handle_protocol)(
-            image_handle,
-            &efivar::LOADED_IMAGE_PROTOCOL_GUID,
-            &mut self_ptr,
-        )
-    };
-    if s_status == efivar::EFI_SUCCESS && !self_ptr.is_null() {
-        // SAFETY: firmware returned a valid EFI_LOADED_IMAGE_PROTOCOL.
-        let li = unsafe { &*(self_ptr as *const efivar::LoadedImageProtocol) };
-        self_addr = li.image_base;
-        self_pages = li.image_size / PAGE_SIZE as usize;
-    }
-    let want_end = addr.saturating_add(len);
-    let count = size / descriptor_size;
-    serial::print(marker::BOOT);
-    serial::print(" stage=reserve-map");
-    serial::print_kv(" entries", count as u64);
-    serial::print_kv(" stride", descriptor_size as u64);
-    serial::print_kv(" want", addr);
-    serial::print_kv_hex(" loader_image", self_addr);
-    serial::print_kv(" loader_pages", self_pages as u64);
-    serial::print("\n");
-    // Largest free run is what decides whether the ABI's fixed window is
-    // reachable at all, so compute it rather than expecting a reader to scan
-    // 126 descriptors.
-    const EFI_CONVENTIONAL_MEMORY: u32 = 7;
-    let mut best_start = 0u64;
-    let mut best_pages = 0u64;
-    for i in 0..count {
-        // SAFETY: `i < count` and each descriptor lies within `size` bytes.
-        let d = unsafe {
-            &*((buf as *const u8).add(i * descriptor_size) as *const EfiMemoryDescriptor)
-        };
-        if d.type_id == EFI_CONVENTIONAL_MEMORY && d.number_of_pages > best_pages {
-            best_pages = d.number_of_pages;
-            best_start = d.physical_start;
-        }
-    }
-    serial::print(marker::BOOT);
-    serial::print(" reserve-largest-free");
-    serial::print_kv_hex(" start", best_start);
-    serial::print_kv(" pages", best_pages);
-    serial::print_kv(" end", best_start + best_pages * PAGE_SIZE);
-    serial::print("\n");
-
-    let mut shown = 0usize;
-    for i in 0..count {
-        // SAFETY: `i < count` and each descriptor lies within `size` bytes.
-        let d = unsafe {
-            &*((buf as *const u8).add(i * descriptor_size) as *const EfiMemoryDescriptor)
-        };
-        let start = d.physical_start;
-        let end = start.saturating_add(d.number_of_pages * PAGE_SIZE);
-        let hits = start < want_end && end > addr;
-        // Only conflicts, plus the descriptors between 8 MiB and 64 MiB where
-        // the fixed ABI windows live.
-        let interesting = hits || (0x80_0000..0x400_0000).contains(&start);
-        if !interesting || shown >= 32 {
-            continue;
-        }
-        serial::print(marker::BOOT);
-        serial::print(if hits {
-            " reserve-conflict type="
-        } else {
-            " reserve-near type="
-        });
-        serial::print_u64(d.type_id as u64);
-        serial::print_kv_hex(" start", start);
-        serial::print_kv(" pages", d.number_of_pages);
-        serial::print("\n");
-        shown += 1;
-    }
-}
-
-/// Copy segments into the reserved window and zero-fill `p_memsz` tails.
-fn load_image(parsed: &ParsedKernel<'_>, image_size: u64) {
-    // The whole window starts zeroed: uninitialised kernel BSS must never be
-    // reachable with stale firmware data.
-    // SAFETY: the window was reserved above and is identity-mapped.
+/// Zero-fill `[load_base, load_base + image_size)` and copy each `PT_LOAD`
+/// segment relative to `parsed.policy.image_start`.
+fn load_and_zero_image(parsed: &ParsedKernel<'_>, load_base: u64, image_size: u64) {
+    // SAFETY: `load_base..load_base + image_size` was allocated as `EfiLoaderData`
+    // and is identity-mapped.
     unsafe {
-        core::ptr::write_bytes(parsed.policy.image_start as *mut u8, 0, image_size as usize);
+        core::ptr::write_bytes(load_base as *mut u8, 0, image_size as usize);
     }
     for seg in &parsed.segments[..parsed.segment_count] {
         if seg.p_filesz == 0 {
             continue;
         }
         let src = &parsed.bytes[seg.p_offset as usize..(seg.p_offset + seg.p_filesz) as usize];
-        // SAFETY: window reserved; segment bounds validated by `arena_abi::elf`.
+        let dst = load_base + (seg.p_vaddr - parsed.policy.image_start);
+        // SAFETY: window allocated; segment bounds validated by `arena_abi::elf`.
         unsafe {
-            core::ptr::copy_nonoverlapping(src.as_ptr(), seg.p_vaddr as *mut u8, src.len());
+            core::ptr::copy_nonoverlapping(src.as_ptr(), dst as *mut u8, src.len());
         }
     }
+}
+
+/// Apply all pre-validated `R_X86_64_RELATIVE` relocations to the loaded image.
+fn apply_relocations(parsed: &ParsedKernel<'_>, load_base: u64) -> bool {
+    let link_base = parsed.policy.image_start;
+    for idx in 0..parsed.relocs.count {
+        let Some(rela) = decode_rela(parsed.bytes, parsed.relocs, idx) else {
+            return false;
+        };
+        if rela.r_type != R_X86_64_RELATIVE {
+            continue;
+        }
+        let Some(rel_off) = rela.r_offset.checked_sub(link_base) else {
+            return false;
+        };
+        let Some(target) = load_base.checked_add(rel_off) else {
+            return false;
+        };
+        let relocated = (load_base as i128) + (rela.r_addend as i128) - (link_base as i128);
+        if relocated < 0 || relocated > u64::MAX as i128 {
+            return false;
+        }
+        let value = relocated as u64;
+        // SAFETY: `validate_dynamic_relocations` proved `r_offset` is 8-byte
+        // aligned and lies inside a writable `PT_LOAD` segment of this window.
+        unsafe {
+            let ptr = target as *mut u64;
+            core::ptr::write(ptr, value);
+            if core::ptr::read(ptr) != value {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Physical memory map captured into the loader arena.
@@ -739,22 +530,16 @@ struct CapturedMap {
     key: u64,
 }
 
-/// Capture the UEFI memory map into the arena.
-///
-/// The buffer is arena memory (not a boot-service pool), so descriptors stay
-/// valid after `ExitBootServices`. UEFI may need a larger buffer than the
-/// initial guess; the same buffer is retried with the larger size, which is
-/// safe because nothing reads the map while it is being captured.
-fn capture_memory_map(bs: &BootServices) -> Result<CapturedMap, Outcome> {
-    let buf_addr = elf_layout::LOADER_ARENA_BASE;
+/// Capture the UEFI memory map into the allocated arena (`arena_base`).
+fn capture_memory_map(bs: &BootServices, arena_base: u64) -> Result<CapturedMap, Outcome> {
     let mut size;
     let mut key = 0usize;
     let mut descriptor_size = 0usize;
     let mut descriptor_version = 0u32;
     for attempt in 0..4 {
-        let buf = buf_addr as *mut EfiMemoryDescriptor;
+        let buf = arena_base as *mut EfiMemoryDescriptor;
         size = MAP_BUFFER_BYTES;
-        // SAFETY: boot service call with a buffer inside the reserved arena.
+        // SAFETY: boot service call with a buffer inside the allocated arena.
         let status = unsafe {
             (bs.get_memory_map)(
                 &mut size,
@@ -808,7 +593,6 @@ fn capture_memory_map(bs: &BootServices) -> Result<CapturedMap, Outcome> {
 
 /// Locate the ACPI RSDP in the configuration table.
 fn find_acpi_rsdp(st: &SystemTable) -> Option<u64> {
-    // Prefer ACPI 2.0+ (rev 2 RSDP at the head of the XSDT), then ACPI 1.0.
     for want in [ACPI_20_TABLE_GUID, ACPI_10_TABLE_GUID] {
         if let Some(t) = find_table(st, &want) {
             if t != 0 {
@@ -837,8 +621,8 @@ fn find_table(st: &SystemTable, want: &Guid) -> Option<u64> {
 /// Query GOP mode metadata (no pixel writes; the kernel owns the framebuffer).
 fn query_framebuffer(bs: &BootServices) -> Option<FramebufferInfo> {
     let mut iface: *mut core::ffi::c_void = core::ptr::null_mut();
-    // SAFETY: LocateProtocol is a documented boot service; the GUID is the
-    // standard GOP GUID; `iface` receives the protocol pointer.
+    // SAFETY: LocateProtocol is a documented boot service; `iface` receives
+    // the protocol pointer.
     let status = unsafe {
         (bs.locate_protocol)(
             &GRAPHICS_OUTPUT_PROTOCOL_GUID,
@@ -884,15 +668,6 @@ fn query_framebuffer(bs: &BootServices) -> Option<FramebufferInfo> {
 
 /// Call `ExitBootServices` with fresh-map retry.
 ///
-/// UEFI returns `EFI_INVALID_PARAMETER` when the memory map changed after the
-/// last `GetMemoryMap` call (for example because a timer event allocated
-/// memory). Correct firmware requires the retry loop below. Each retry
-/// re-reads the map into the same arena buffer; the descriptor array the
-/// kernel receives is the one from the successful attempt.
-///
-/// The watchdog timer is cleared first so a scheduled timer event cannot
-/// invalidate the map for reasons outside the loader's control.
-///
 /// # Safety
 ///
 /// Caller must have finished all allocations and must not use boot services
@@ -902,9 +677,8 @@ unsafe fn exit_boot_services(
     image_handle: *mut core::ffi::c_void,
     info_ptr: *mut BootInfo,
     handoff: &HandoffParams,
+    arena_base: u64,
 ) -> Result<u64, Outcome> {
-    // Event type 0 cancels the watchdog; a watchdog reset during the jump
-    // would be indistinguishable from a firmware failure in evidence.
     // SAFETY: documented boot service.
     unsafe {
         (bs.set_watchdog_timer)(0, 0, 0, core::ptr::null_mut());
@@ -912,19 +686,13 @@ unsafe fn exit_boot_services(
 
     let mut last_status = 0usize;
     for attempt in 1..=EXIT_ATTEMPTS {
-        let map = match capture_memory_map(bs) {
-            Ok(m) => m,
-            Err(r) => return Err(r),
-        };
-        // Rewrite the handoff for this attempt so its descriptors and key are
-        // the ones the following ExitBootServices call is validated against.
-        // SAFETY: `info_ptr` is the reserved, zeroed handoff page; the arena
-        // arrays it references are already populated by the first write.
+        let map = capture_memory_map(bs, arena_base)?;
+        // SAFETY: `info_ptr` is the allocated handoff page; the arena arrays
+        // it references are populated and identity-mapped.
         if !unsafe { write_handoff(info_ptr, handoff, &map) } {
             return Err(Outcome::Failed("preflight-handoff-invalid"));
         }
-        // SAFETY: documented boot service; `map.key` is from the immediately
-        // preceding GetMemoryMap call, exactly as the specification requires.
+        // SAFETY: `map.key` is from the immediately preceding GetMemoryMap call.
         let status = unsafe { (bs.exit_boot_services)(image_handle, map.key as usize) };
         if status == efivar::EFI_SUCCESS {
             return Ok(map.key);
@@ -957,6 +725,7 @@ struct HandoffParams {
     image_start: u64,
     image_size: u64,
     entry: u64,
+    stack_top: u64,
     image_sha256: [u8; 32],
     segments_addr: u64,
     framebuffer: Option<FramebufferInfo>,
@@ -988,20 +757,16 @@ unsafe fn segment_count_of(info_ptr: *const BootInfo) -> u64 {
 /// Write the complete handoff for `map` and run the kernel's own validation
 /// rules over it (pre-flight).
 ///
-/// Returns `false` when pre-flight validation fails; the caller must then abort
-/// before `ExitBootServices` while firmware diagnostics are still available.
-///
 /// # Safety
 ///
-/// `info_ptr` must be the reserved, writable handoff page; `handoff` addresses
-/// must lie in the reserved arena.
+/// `info_ptr` must be the allocated, writable handoff page; `handoff` addresses
+/// must lie in the allocated `EfiLoaderData` regions.
 unsafe fn write_handoff(
     info_ptr: *mut BootInfo,
     handoff: &HandoffParams,
     map: &CapturedMap,
 ) -> bool {
-    // SAFETY: contract delegated to the caller (reserved, zeroed page and
-    // arena). All writes are within `BOOT_INFO_SIZE` or the segment array.
+    // SAFETY: contract delegated to the caller.
     unsafe {
         core::ptr::write_bytes(info_ptr as *mut u8, 0, BOOT_INFO_SIZE);
         let info = BootInfo {
@@ -1028,7 +793,7 @@ unsafe fn write_handoff(
                 image_sha256: handoff.image_sha256,
                 entry: handoff.entry,
                 entry_phys: handoff.entry,
-                stack_top: KERNEL_STACK_TOP,
+                stack_top: handoff.stack_top,
                 stack_size: KERNEL_STACK_SIZE,
                 mapped_pages: (handoff.image_size / PAGE_SIZE + KERNEL_STACK_SIZE / PAGE_SIZE)
                     as u16,
@@ -1068,7 +833,3 @@ unsafe fn write_handoff(
         }
     }
 }
-
-// `KERNEL_LOAD_BASE` is referenced by the layout module; re-export for
-// documentation links without creating an unused import warning.
-const _: u64 = KERNEL_LOAD_BASE;

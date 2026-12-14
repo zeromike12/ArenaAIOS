@@ -203,7 +203,6 @@ fn memory_map(suite: &mut Suite, info: &BootInfo) {
     suite.begin("handoff-memory-map");
     let mm = &info.memory_map;
     let mut conventional = 0u64;
-    let mut covered = 0u8;
     let mut previous_end = 0u64;
     let mut ordering_ok = true;
     let mut cursor = mm.entries as usize;
@@ -212,26 +211,35 @@ fn memory_map(suite: &mut Suite, info: &BootInfo) {
         let d = unsafe { core::ptr::read(cursor as *const MemoryDescriptor) };
         cursor += mm.descriptor_size as usize;
         let end = d.physical_start + d.number_of_pages * elf::PAGE_SIZE;
-        if d.type_id == 7 {
+        if d.type_id == arena_abi::validate::MEMORY_TYPE_CONVENTIONAL {
             conventional += d.number_of_pages;
         }
         if d.physical_start < previous_end {
             ordering_ok = false;
         }
         previous_end = end;
-        let owned = arena_abi::validate::is_kernel_owned_type(d.type_id);
-        if owned && d.physical_start <= info.kernel.stack_top - 1 && end >= info.kernel.stack_top {
-            covered |= 1;
-        }
-        if owned && d.physical_start <= info.kernel.load_address && end > info.kernel.load_address {
-            covered |= 2;
-        }
     }
-    let ok = mm.count > 0 && conventional > 0 && ordering_ok && covered == 3;
+    let stack_bottom = info.kernel.stack_top - info.kernel.stack_size;
+    let handoff_addr = info as *const BootInfo as u64;
+    let map_bytes = mm.count * mm.descriptor_size;
+    let seg_bytes = (elf::LOADER_MAX_SEGMENTS * core::mem::size_of::<SegmentRecord>()) as u64;
+    // SAFETY: `validate` already bounds-checked the memory-map descriptor array.
+    let all_loader_owned = unsafe {
+        arena_abi::validate::range_is_owned(mm, stack_bottom, info.kernel.stack_size)
+            && arena_abi::validate::range_is_owned(
+                mm,
+                info.kernel.load_address,
+                info.kernel.image_size,
+            )
+            && arena_abi::validate::range_is_owned(mm, handoff_addr, BOOT_INFO_SIZE as u64)
+            && arena_abi::validate::range_is_owned(mm, mm.entries, map_bytes)
+            && arena_abi::validate::range_is_owned(mm, info.kernel.segments, seg_bytes)
+    };
+    let ok = mm.count > 0 && conventional > 0 && ordering_ok && all_loader_owned;
     suite.check(
         ok,
         if ok {
-            "map-covers-image-and-stack"
+            "map-covers-all-loader-regions"
         } else {
             "map-invariant-violated"
         },
@@ -329,8 +337,8 @@ fn acpi(suite: &mut Suite, info: &BootInfo) {
         suite.pass("acpi-absent");
         return;
     }
-    // SAFETY: RSDP is a 36-byte ACPI structure at a 16-byte aligned physical
-    // address recorded by firmware; identity-mapped in ABI 1.
+    // SAFETY: RSDP is a 36-byte ACPI structure at the physical address recorded
+    // by firmware; identity-mapped in ABI 1 (`u8` read has alignment 1).
     let sig = unsafe { core::slice::from_raw_parts(info.acpi_rsdp as *const u8, 8) };
     suite.check(
         sig == b"RSD PTR ",

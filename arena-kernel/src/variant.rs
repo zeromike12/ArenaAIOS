@@ -34,14 +34,23 @@ pub const HAS_TEST_EXIT: bool = cfg!(feature = "test-exit");
 ///   [`TestBehavior::PanicProbe`];
 /// * an unknown build kind accepts nothing.
 pub fn cross_check(behavior: TestBehavior) -> Result<(), &'static str> {
-    match (KIND, behavior) {
+    cross_check_for(KIND, HAS_TEST_EXIT, behavior)
+}
+
+/// Pure variant/feature cross-check so host tests cover the complete matrix.
+pub fn cross_check_for(
+    kind: &str,
+    has_test_exit: bool,
+    behavior: TestBehavior,
+) -> Result<(), &'static str> {
+    match (kind, behavior) {
         ("normal", TestBehavior::Normal) => Ok(()),
         ("normal", _) => Err("behavior-not-normal"),
-        ("qualify", TestBehavior::Qualify) if HAS_TEST_EXIT => Ok(()),
-        ("fault", TestBehavior::Qualify) if HAS_TEST_EXIT => Ok(()),
-        ("hang", TestBehavior::Hang) if HAS_TEST_EXIT => Ok(()),
-        ("panic", TestBehavior::PanicProbe) if HAS_TEST_EXIT => Ok(()),
-        ("qualify", _) | ("fault", _) | ("hang", _) | ("panic", _) if !HAS_TEST_EXIT => {
+        ("qualify", TestBehavior::Qualify) if has_test_exit => Ok(()),
+        ("fault", TestBehavior::Qualify) if has_test_exit => Ok(()),
+        ("hang", TestBehavior::Hang) if has_test_exit => Ok(()),
+        ("panic", TestBehavior::PanicProbe) if has_test_exit => Ok(()),
+        ("qualify", _) | ("fault", _) | ("hang", _) | ("panic", _) if !has_test_exit => {
             Err("test-exit-not-compiled")
         }
         ("qualify", _) | ("fault", _) => Err("behavior-not-qualify"),
@@ -82,13 +91,40 @@ mod tests {
 
     #[test]
     fn cross_check_matrix_is_fail_closed() {
-        // The host build has no `test-exit` feature, so only the production
-        // behaviour may ever be accepted here.
-        if !HAS_TEST_EXIT {
-            assert!(cross_check(TestBehavior::Normal).is_ok());
-            assert!(cross_check(TestBehavior::Qualify).is_err());
-            assert!(cross_check(TestBehavior::Hang).is_err());
-            assert!(cross_check(TestBehavior::PanicProbe).is_err());
-        }
+        // Without ARENA_KERNEL_KIND, the host library target defaults to
+        // KIND = "unknown" and rejects every behaviour.
+        assert_eq!(cross_check(TestBehavior::Normal), Err("unknown-build-kind"));
+        assert_eq!(
+            cross_check(TestBehavior::Qualify),
+            Err("unknown-build-kind")
+        );
+
+        // Normal build accepts only Normal, regardless of test-exit.
+        assert_eq!(
+            cross_check_for("normal", false, TestBehavior::Normal),
+            Ok(())
+        );
+        assert_eq!(
+            cross_check_for("normal", false, TestBehavior::Qualify),
+            Err("behavior-not-normal")
+        );
+        // Test-only builds require test-exit and their exact behaviour.
+        assert_eq!(
+            cross_check_for("qualify", false, TestBehavior::Qualify),
+            Err("test-exit-not-compiled")
+        );
+        assert_eq!(
+            cross_check_for("qualify", true, TestBehavior::Qualify),
+            Ok(())
+        );
+        assert_eq!(
+            cross_check_for("fault", true, TestBehavior::Normal),
+            Err("behavior-not-qualify")
+        );
+        assert_eq!(cross_check_for("hang", true, TestBehavior::Hang), Ok(()));
+        assert_eq!(
+            cross_check_for("panic", true, TestBehavior::PanicProbe),
+            Ok(())
+        );
     }
 }
