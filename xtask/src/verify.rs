@@ -123,7 +123,13 @@ pub fn verify_archive(dir: &Path) -> u8 {
 }
 
 /// Build a small, realistic receipt set for negative testing.
-fn fixture_records() -> Vec<CaseRecord> {
+/// Synthetic per-case records whose serial files are written **inside `dir`**.
+///
+/// Writing them to a shared temporary directory made the manifest negative
+/// test vacuous: only the last case's file existed, so tampering with another
+/// case's file changed nothing `sha256sum -c` could check.
+fn fixture_records(dir: &Path) -> Vec<CaseRecord> {
+    let _ = std::fs::create_dir_all(dir.join("serial"));
     let specs = classify::phase_cases();
     let mut out = Vec::new();
     for spec in specs {
@@ -190,9 +196,7 @@ fn fixture_records() -> Vec<CaseRecord> {
             spec.id,
             verdict.reasons
         );
-        let dir = std::env::temp_dir().join(format!("arena-fixture-{}", spec.id));
-        let _ = std::fs::create_dir_all(&dir);
-        let serial_path = dir.join("serial.log");
+        let serial_path = dir.join("serial").join(format!("{}.log", spec.id));
         let _ = std::fs::write(&serial_path, &serial);
         out.push(CaseRecord {
             verdict,
@@ -257,7 +261,7 @@ pub fn run_transport_fixtures(dir: &Path) -> Vec<String> {
     let _ = sys::write(&ok_dir.join("verify.sh"), crate::pipeline::VERIFY_SH);
     let _ = sys::write(&ok_dir.join("doctor.log"), "doctor_result=OK\n");
     let _ = sys::write(&ok_dir.join("timings.env"), "fixture_ms=1\n");
-    let base = base_report(fixture_records(), commit.clone(), &ok_dir);
+    let base = base_report(fixture_records(&ok_dir), commit.clone(), &ok_dir);
     if let Err(e) = base.write_summary(&expected, &ok_dir) {
         problems.push(format!("transport fixture baseline should pass but failed: {e}"));
         return problems;
@@ -269,7 +273,7 @@ pub fn run_transport_fixtures(dir: &Path) -> Vec<String> {
     let _ = std::fs::write(stale_dir.join("verify.sh"), "fixture");
     let _ = sys::write(&stale_dir.join("doctor.log"), "doctor_result=OK\n");
     let _ = sys::write(&stale_dir.join("timings.env"), "fixture_ms=1\n");
-    let mut records = fixture_records();
+    let mut records = fixture_records(&stale_dir);
     let old_commit = "1".repeat(40);
     // Simulate by writing one receipt then rewriting its commit field.
     let stale = base_report(records.clone(), commit.clone(), &stale_dir);
@@ -303,7 +307,7 @@ pub fn run_transport_fixtures(dir: &Path) -> Vec<String> {
     let _ = std::fs::write(tamper_dir.join("verify.sh"), "fixture");
     let _ = sys::write(&tamper_dir.join("doctor.log"), "doctor_result=OK\n");
     let _ = sys::write(&tamper_dir.join("timings.env"), "fixture_ms=1\n");
-    let tampered = base_report(fixture_records(), commit.clone(), &tamper_dir);
+    let tampered = base_report(fixture_records(&tamper_dir), commit.clone(), &tamper_dir);
     // Take the serial path before the report is consumed by `write_summary`.
     let serial = tampered
         .cases
@@ -336,7 +340,7 @@ pub fn run_transport_fixtures(dir: &Path) -> Vec<String> {
     let _ = std::fs::write(missing_dir.join("verify.sh"), "fixture");
     let _ = sys::write(&missing_dir.join("doctor.log"), "doctor_result=OK\n");
     let _ = sys::write(&missing_dir.join("timings.env"), "fixture_ms=1\n");
-    let mut partial = fixture_records();
+    let mut partial = fixture_records(&missing_dir);
     partial.pop();
     let missing = base_report(partial, commit.clone(), &missing_dir);
     if missing.write_summary(&expected, &missing_dir).is_ok() {
@@ -349,9 +353,9 @@ pub fn run_transport_fixtures(dir: &Path) -> Vec<String> {
     let _ = std::fs::write(dup_dir.join("verify.sh"), "fixture");
     let _ = sys::write(&dup_dir.join("doctor.log"), "doctor_result=OK\n");
     let _ = sys::write(&dup_dir.join("timings.env"), "fixture_ms=1\n");
-    let mut dup = fixture_records();
+    let mut dup = fixture_records(&dup_dir);
     let first = dup[0].spec.clone();
-    let mut extra = fixture_records().remove(0);
+    let mut extra = fixture_records(&dup_dir).remove(0);
     extra.spec = first;
     dup.push(extra);
     let duplicate = base_report(dup, commit.clone(), &dup_dir);
@@ -365,7 +369,7 @@ pub fn run_transport_fixtures(dir: &Path) -> Vec<String> {
     let _ = std::fs::write(commit_dir.join("verify.sh"), "fixture");
     let _ = sys::write(&commit_dir.join("doctor.log"), "doctor_result=OK\n");
     let _ = sys::write(&commit_dir.join("timings.env"), "fixture_ms=1\n");
-    let bad_commit = base_report(fixture_records(), "unknown".into(), &commit_dir);
+    let bad_commit = base_report(fixture_records(&commit_dir), "unknown".into(), &commit_dir);
     if bad_commit.write_summary(&expected, &commit_dir).is_ok() {
         problems.push("bad-commit fixture passed the gate".into());
     }
@@ -407,7 +411,7 @@ pub fn run_receipt_negatives(dir: &Path) -> Vec<String> {
 
     // Baseline must pass, or the negatives below are meaningless.
     let ok = make("ok");
-    if let Err(e) = base_report(fixture_records(), commit.clone(), &ok).write_summary(&expected, &ok) {
+    if let Err(e) = base_report(fixture_records(&ok), commit.clone(), &ok).write_summary(&expected, &ok) {
         problems.push(format!("receipt negative baseline failed: {e}"));
         return problems;
     }
@@ -418,7 +422,7 @@ pub fn run_receipt_negatives(dir: &Path) -> Vec<String> {
 
     // Classification flip: a PASS becomes UNEXPECTED in the written receipt.
     let flip = make("flipped-classification");
-    if let Err(e) = base_report(fixture_records(), commit.clone(), &flip).write_summary(&expected, &flip) {
+    if let Err(e) = base_report(fixture_records(&flip), commit.clone(), &flip).write_summary(&expected, &flip) {
         problems.push(format!("flip baseline failed: {e}"));
     } else {
         let receipt = flip.join("receipts").join("q.json");
@@ -433,7 +437,7 @@ pub fn run_receipt_negatives(dir: &Path) -> Vec<String> {
 
     // Serial hash blanking.
     let blank = make("blanked-hash");
-    if let Err(e) = base_report(fixture_records(), commit.clone(), &blank).write_summary(&expected, &blank) {
+    if let Err(e) = base_report(fixture_records(&blank), commit.clone(), &blank).write_summary(&expected, &blank) {
         problems.push(format!("blank baseline failed: {e}"));
     } else {
         let receipt = blank.join("receipts").join("q.json");
@@ -449,7 +453,7 @@ pub fn run_receipt_negatives(dir: &Path) -> Vec<String> {
 
     // Deleted receipt file.
     let del = make("deleted-receipt");
-    if let Err(e) = base_report(fixture_records(), commit.clone(), &del).write_summary(&expected, &del) {
+    if let Err(e) = base_report(fixture_records(&del), commit.clone(), &del).write_summary(&expected, &del) {
         problems.push(format!("delete baseline failed: {e}"));
     } else {
         let _ = std::fs::remove_file(del.join("receipts").join("f1.json"));
@@ -574,9 +578,24 @@ pub fn run_selftests(dir: &Path) -> Vec<String> {
         ),
         ("forbidden testfail", 33, format!("{good}\n{}\n", arena_abi::marker::KERNEL_TESTFAIL)),
         ("missing kernel entry", 33, good.replace(arena_abi::marker::KERNEL_ENTRY, "#k")),
-        ("boot failure present", 33, format!("{good}\n{} reason=x\n", arena_abi::marker::BOOT_FAIL)),
-        ("no testpass", 33, good.replace(arena_abi::marker::KERNEL_TESTPASS, "#pass")),
-        ("prefix substring", 33, good.replace(arena_abi::marker::KERNEL_TESTPASS, &format!("x{}", arena_abi::marker::KERNEL_TESTPASS))),
+        (
+            "boot failure present",
+            33,
+            format!("{good}\n{} reason=x\n", arena_abi::marker::BOOT_FAIL),
+        ),
+        (
+            "no testpass",
+            33,
+            good.replace(arena_abi::marker::KERNEL_TESTPASS, "#pass"),
+        ),
+        (
+            "prefix substring",
+            33,
+            good.replace(
+                arena_abi::marker::KERNEL_TESTPASS,
+                &format!("x{}", arena_abi::marker::KERNEL_TESTPASS),
+            ),
+        ),
     ];
     for (label, status, serial) in bad_cases {
         let v = classify::classify(qualify, status, &serial);
