@@ -76,7 +76,7 @@ pub fn verify_archive(dir: &Path) -> u8 {
                     let expect = match family {
                         "qualify" | "normal" => "PASS",
                         "hang" | "panic" => "EXPECTED",
-                        f if f.starts_with("fault:") => "EXPECTED",
+                        f if f.starts_with("fault:") || f.starts_with("exception:") => "EXPECTED",
                         _ => "?",
                     };
                     check(
@@ -157,11 +157,12 @@ fn fixture_records(dir: &Path) -> Vec<CaseRecord> {
                 s
             }
             classify::CaseFamily::Normal => format!(
-                "{}\n{}\n{}\n{}\n",
+                "{}\n{}\n{}\n{} if=1 ticks=5 state=interrupt-idle\n{} ticks=25 if=1\n",
                 arena_abi::marker::BOOT,
                 arena_abi::marker::BOOT_SUCCESS_MARKER,
                 arena_abi::marker::KERNEL_ENTRY,
-                arena_abi::marker::KERNEL_IDLE
+                arena_abi::marker::KERNEL_IDLE,
+                arena_abi::marker::KERNEL_HEARTBEAT
             ),
             // Every fixture must carry the boot-services-success marker: the
             // classifier requires it exactly once for every case, because a
@@ -181,6 +182,29 @@ fn fixture_records(dir: &Path) -> Vec<CaseRecord> {
                 arena_abi::marker::KERNEL_ENTRY,
                 arena_abi::marker::KERNEL_PANIC
             ),
+            classify::CaseFamily::Exception {
+                vector,
+                name,
+                require_ist,
+                expect_fault_rsp,
+            } => {
+                let rsp = expect_fault_rsp.as_deref().unwrap_or("0xe4c3f00");
+                let ist = if *require_ist { 1 } else { 0 };
+                format!(
+                    "{}\n{}\n{}\n{} vector={} name={} error=0x0 rip=0xe4e5100 rsp={} rflags=0x2 cs=0x8 ss=0x10 cr2=0x0 handler_rsp=0xe4f5f00 ist_active={}\n{} source=exception vector={} name={} action=test-exit\n",
+                    arena_abi::marker::BOOT,
+                    arena_abi::marker::BOOT_SUCCESS_MARKER,
+                    arena_abi::marker::KERNEL_ENTRY,
+                    arena_abi::marker::KERNEL_EXCEPTION,
+                    vector,
+                    name,
+                    rsp,
+                    ist,
+                    arena_abi::marker::KERNEL_PANIC,
+                    vector,
+                    name
+                )
+            }
             classify::CaseFamily::Fault(reason) => format!(
                 "{}\n{}\n{}\n{} reason={}\n",
                 arena_abi::marker::BOOT,
@@ -221,7 +245,7 @@ fn fixture_records(dir: &Path) -> Vec<CaseRecord> {
 
 fn base_report(records: Vec<CaseRecord>, commit: String, dir: &Path) -> crate::report::RunReport {
     crate::report::RunReport {
-        phase: "P00".into(),
+        phase: "P01".into(),
         mode: "negative-test".into(),
         commit_sha: commit,
         dirty: false,

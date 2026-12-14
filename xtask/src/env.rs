@@ -111,7 +111,7 @@ pub fn rustc_version(repo: &Path) -> Option<String> {
 pub fn inspect(repo: &Path) -> Doctor {
     let mut d = Doctor::default();
     d.fact("doctor_schema", "2");
-    d.fact("phase", "P00");
+    d.fact("phase", "P01");
     d.fact("product", "ArenaOS");
     d.fact("doctor_utc", sys::utc_now());
     let head = sys::run("git", &["rev-parse", "HEAD"], Some(repo), &[]);
@@ -282,7 +282,7 @@ pub fn inspect(repo: &Path) -> Doctor {
     d.fact(
         "kvm",
         if Path::new("/dev/kvm").exists() {
-            "/dev/kvm present (not used in P00; TCG selected)"
+            "/dev/kvm present (not used in P01; TCG selected)"
         } else {
             "absent"
         },

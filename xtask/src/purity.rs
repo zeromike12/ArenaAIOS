@@ -27,7 +27,7 @@ use crate::sys;
 use std::path::Path;
 
 /// Strings that must never appear in the production kernel image.
-pub const FORBIDDEN_KERNEL_STRINGS: [&str; 9] = [
+pub const FORBIDDEN_KERNEL_STRINGS: [&str; 11] = [
     "ARENAOS-TEST-BEGIN",
     "ARENAOS-TEST-PASS",
     "ARENAOS-TEST-FAIL",
@@ -37,6 +37,8 @@ pub const FORBIDDEN_KERNEL_STRINGS: [&str; 9] = [
     "deliberate-false-assertion",
     "false-assertion-caught",
     "isa-debug-exit",
+    "# bp-probe",
+    "# gp-probe",
 ];
 
 /// Strings that must never appear in the production loader image.
@@ -76,6 +78,22 @@ pub const FORBIDDEN_KERNEL_LINES: [&str; 6] = [
     "ARENAOS-KERNEL-TESTPASS",
     "ARENAOS-KERNEL-TESTFAIL",
     "ARENAOS-KERNEL-HANG",
+];
+
+/// Symbols that must never exist in the production kernel ELF (test exits,
+/// test boot paths, and test-only exception triggers/recovery hooks).
+pub const FORBIDDEN_KERNEL_SYMBOLS: [&str; 11] = [
+    "test_exit",
+    "qualification_boot",
+    "hang_boot",
+    "fatal_exception_boot",
+    "double_fault_boot",
+    "try_handle_recoverable",
+    "run_bp_probe",
+    "run_gp_error_code_probe",
+    "trigger_fatal_invalid_opcode",
+    "trigger_hardware_double_fault",
+    "arena_test_trigger_gp_asm",
 ];
 
 /// Result of a purity check.
@@ -140,17 +158,13 @@ pub fn check_production_kernel(repo: &Path) -> PurityReport {
     report.problems.extend(extra.problems);
     report.ok = report.ok && extra.ok;
     let path = kernel_path(repo, "normal");
-    if has_symbol(&path, "test_exit") {
-        report.ok = false;
-        report
-            .problems
-            .push("production kernel carries a `test_exit` symbol".into());
-    }
-    if has_symbol(&path, "qualification_boot") || has_symbol(&path, "hang_boot") {
-        report.ok = false;
-        report
-            .problems
-            .push("production kernel carries a test-only boot path symbol".into());
+    for sym in FORBIDDEN_KERNEL_SYMBOLS {
+        if has_symbol(&path, sym) {
+            report.ok = false;
+            report.problems.push(format!(
+                "production kernel carries forbidden test-only symbol `{sym}`"
+            ));
+        }
     }
     report
 }
