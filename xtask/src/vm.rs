@@ -89,7 +89,11 @@ pub fn build_image(loader: &Path, out: &Path, sha_tag: &str) -> Result<(), Strin
         &[],
     );
     if !r.success() {
-        return Err(format!("mkfs.vfat failed: {}\n{}", r.command_line(), r.stderr));
+        return Err(format!(
+            "mkfs.vfat failed: {}\n{}",
+            r.command_line(),
+            r.stderr
+        ));
     }
     for dir in ["::/EFI", "::/EFI/BOOT"] {
         let r = sys::run("mmd", &["-i", &out.display().to_string(), dir], None, &[]);

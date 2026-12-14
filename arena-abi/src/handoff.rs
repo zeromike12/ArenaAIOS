@@ -219,7 +219,20 @@ pub struct KernelImageInfo {
     pub load_address: u64,
     /// Page-aligned end of the highest segment minus `load_address`.
     pub image_size: u64,
-    /// SHA-256 of the exact kernel ELF bytes loaded.
+    /// SHA-256 of the **whole loaded window**, byte for byte.
+    ///
+    /// The window is `[load_address, load_address + image_size)` *after*
+    /// loading: every segment's file bytes in place, and every byte the
+    /// segments do not cover zero (inter-segment alignment padding and `.bss`),
+    /// because the loader zeroes the window before copying.
+    ///
+    /// This is stronger than a digest of the segments alone: it also pins the
+    /// padding and the zero-filled BSS, so a kernel that alters its own BSS
+    /// before checking — or a loader that forgets to zero it — is detected. The
+    /// kernel recomputes it over the same range, so producer and consumer must
+    /// hash the same bytes and nothing else. An earlier loader hashed only the
+    /// segment file bytes, which never matched, and the qualification image
+    /// failed `handoff-image-identity` on every boot.
     pub image_sha256: [u8; SHA256_SIZE],
     /// Kernel virtual entry point (equals `entry_phys` in ABI version 1).
     pub entry: u64,

@@ -124,16 +124,20 @@ fn case_json(rec: &CaseRecord) -> Json {
     // The loader's own progress/failure lines, verbatim (bounded): without
     // these a "bootloader reported a failure" verdict cannot be diagnosed from
     // annotations, and the job log may be unreachable.
+    // Every evidence line the boot produced, not only the loader's: a case can
+    // fail after a perfect loader hand-off (a guest assertion, a rejected
+    // handoff), and the kernel's own lines are the only record of why.
     let mut boot_lines: Vec<Json> = Vec::new();
     if let Ok(serial) = std::fs::read_to_string(&rec.serial_path) {
         for line in serial.lines() {
-            if line.contains("ARENAOS-BOOT") {
-                boot_lines.push(Json::Str(line.trim_end().to_string()));
+            let t = line.trim_end();
+            if t.starts_with("ARENAOS-BOOT") || t.starts_with("ARENAOS-KERNEL") {
+                boot_lines.push(Json::Str(t.to_string()));
             }
         }
     }
-    if boot_lines.len() > 40 {
-        let keep = boot_lines.len() - 40;
+    if boot_lines.len() > 160 {
+        let keep = boot_lines.len() - 160;
         boot_lines.drain(..keep);
     }
     // QEMU's own diagnostics, when it produced any: an empty serial plus a

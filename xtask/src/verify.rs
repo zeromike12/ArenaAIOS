@@ -581,7 +581,9 @@ pub fn run_selftests(dir: &Path) -> Vec<String> {
     for (label, status, serial) in bad_cases {
         let v = classify::classify(qualify, status, &serial);
         if v.classification != Classification::Unexpected {
-            problems.push(format!("selftest: classifier accepted bad evidence ({label})"));
+            problems.push(format!(
+                "selftest: classifier accepted bad evidence ({label})"
+            ));
         }
     }
     if classify::classify(qualify, 33, &good).classification != Classification::Pass {

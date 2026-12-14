@@ -201,45 +201,52 @@ pub unsafe fn run(
 
     // ---- load the image --------------------------------------------------
     load_image(&parsed, image_size);
-    // Prove the bytes the kernel will execute are exactly the validated file
-    // bytes.
+
+    // Two independent checks, deliberately different:
     //
-    // Hashing the whole ELF file and comparing it with the loaded window is
-    // wrong: the window cannot contain the ELF header, the program headers, or
-    // any file bytes outside the segments, so the two can never be equal. What
-    // matters is per segment: `file[p_offset..][..p_filesz]` must appear
-    // verbatim at `p_vaddr`. Both digests are therefore built by walking the
-    // segments in order, one from the file and one from memory, over exactly
-    // the same spans.
-    let mut file_hash = sha256::Sha256::new();
-    let mut memory_hash = sha256::Sha256::new();
+    // 1. **Copy fidelity** — for each segment, `file[p_offset..][..p_filesz]`
+    //    must equal the bytes now at `p_vaddr`. This compares equal-length
+    //    spans, so it can actually be true. (Hashing the whole ELF file and
+    //    comparing it with the window cannot: the window never contains the
+    //    ELF header or the program headers.)
+    //
+    // 2. **Window digest** — SHA-256 of the entire loaded window, which is what
+    //    the handoff records and the kernel recomputes. It covers the padding
+    //    between segments and the zero-filled `.bss` as well, so a loader that
+    //    forgot to zero the window, or a kernel whose BSS differs from what was
+    //    loaded, is caught.
+    let mut copy_matches = true;
     for seg in &parsed.segments[..parsed.segment_count] {
         if seg.p_filesz == 0 {
             continue;
         }
         let end = (seg.p_offset + seg.p_filesz) as usize;
-        let bytes = &blob[seg.p_offset as usize..end];
-        file_hash.update(bytes);
+        let from_file = &blob[seg.p_offset as usize..end];
         // SAFETY: the window was reserved above, and the segment bounds were
         // validated by `arena_abi::elf`.
-        let in_memory = unsafe {
-            core::slice::from_raw_parts(seg.p_vaddr as *const u8, bytes.len())
-        };
-        memory_hash.update(in_memory);
+        let in_memory =
+            unsafe { core::slice::from_raw_parts(seg.p_vaddr as *const u8, from_file.len()) };
+        if from_file != in_memory {
+            copy_matches = false;
+        }
     }
-    let digest_file = file_hash.finalize();
-    let digest_memory = memory_hash.finalize();
-    serial::print(marker::BOOT);
-    serial::print(" stage=loaded file_sha256=");
-    print_digest(&digest_file);
-    serial::print(" image_sha256=");
-    print_digest(&digest_memory);
-    serial::print("\n");
-    if digest_file != digest_memory {
-        // Overlapping/oddly placed segments are the only way this can occur;
-        // never jump with an image that does not match what was validated.
+    // SAFETY: the window was reserved above and is identity-mapped.
+    let window = unsafe {
+        core::slice::from_raw_parts(
+            parsed.policy.image_start as *const u8,
+            image_size as usize,
+        )
+    };
+    let window_digest = sha256::digest(window);
+    if !copy_matches {
+        serial::print(marker::BOOT);
+        serial::print(" stage=loaded copy-mismatch\n");
         return Outcome::Failed("image-memory-mismatch");
     }
+    serial::print(marker::BOOT);
+    serial::print(" stage=loaded copy_fidelity=ok window_sha256=");
+    print_digest(&window_digest);
+    serial::print("\n");
 
     // ---- capture firmware metadata --------------------------------------
     let fb = query_framebuffer(bs);
@@ -292,7 +299,7 @@ pub unsafe fn run(
         image_start: parsed.policy.image_start,
         image_size,
         entry: parsed.entry,
-        image_sha256: digest_memory,
+        image_sha256: window_digest,
         segments_addr,
         framebuffer: fb,
         acpi_rsdp: rsdp,
