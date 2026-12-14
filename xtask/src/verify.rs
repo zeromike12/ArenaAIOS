@@ -576,8 +576,16 @@ pub fn run_selftests(dir: &Path) -> Vec<String> {
                 arena_abi::marker::TEST_FAIL_PREFIX
             ),
         ),
-        ("forbidden testfail", 33, format!("{good}\n{}\n", arena_abi::marker::KERNEL_TESTFAIL)),
-        ("missing kernel entry", 33, good.replace(arena_abi::marker::KERNEL_ENTRY, "#k")),
+        (
+            "forbidden testfail",
+            33,
+            format!("{good}\n{}\n", arena_abi::marker::KERNEL_TESTFAIL),
+        ),
+        (
+            "missing kernel entry",
+            33,
+            good.replace(arena_abi::marker::KERNEL_ENTRY, "#k"),
+        ),
         (
             "boot failure present",
             33,
