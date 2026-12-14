@@ -36,6 +36,19 @@ jobs:
       - name: Bootstrap
         run: ./tools/bootstrap.sh
 
+      - name: Formatter patch
+        run: |
+          set +e
+          # `cargo fmt --check` fails on the first file, so run the formatter
+          # and export what it changed: the resulting diff is the authoritative
+          # list of edits, rather than one annotation per reported hunk.
+          cargo fmt --all > out.fmt.log 2>&1
+          echo "fmt rc=$?"
+          git diff --no-color > out.fmt.diff
+          python3 tools/annotate-chunks.py fmt-diff out.fmt.diff
+          git checkout -- . 2>/dev/null
+          exit 0
+
       - name: Product-target build + ELF layout
         run: |
           set +e

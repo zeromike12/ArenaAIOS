@@ -1,0 +1,43 @@
+#!/usr/bin/env python3
+"""Emit a file's contents as GitHub annotations, in numbered chunks.
+
+Developer aid: this environment cannot download artifacts or job logs, so a
+generated patch is transported through check-run annotations instead.
+
+Each chunk is emitted as `<index>/<total>` so the receiver can reassemble them
+in order and be sure none were dropped.
+
+Usage: annotate-chunks.py <label> <file> [chunk-size]
+"""
+
+import sys
+
+DEFAULT_CHUNK = 24000
+
+
+def annotate(level, title, message):
+    body = message.replace("%", "%25").replace("\r", "").replace("\n", "%0A")
+    print(f"::{level} title={title}::{body}")
+
+
+def main(argv):
+    if len(argv) < 3:
+        print("usage: annotate-chunks.py <label> <file> [chunk-size]", file=sys.stderr)
+        return 2
+    label, path = argv[1], argv[2]
+    size = int(argv[3]) if len(argv) > 3 else DEFAULT_CHUNK
+    try:
+        with open(path, errors="replace") as handle:
+            text = handle.read()
+    except OSError as exc:
+        annotate("warning", label, f"cannot read {path}: {exc}")
+        return 0
+    chunks = [text[i : i + size] for i in range(0, len(text), size)] or [""]
+    annotate("notice", f"{label}-meta", f"{path}: {len(text)} bytes, {len(chunks)} chunk(s)")
+    for index, chunk in enumerate(chunks, 1):
+        annotate("notice", f"{label}-{index}of{len(chunks)}", chunk)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

@@ -453,7 +453,9 @@ pub fn run_receipt_negatives(dir: &Path) -> Vec<String> {
 
     // Deleted receipt file.
     let del = make("deleted-receipt");
-    if let Err(e) = base_report(fixture_records(&del), commit.clone(), &del).write_summary(&expected, &del) {
+    if let Err(e) =
+        base_report(fixture_records(&del), commit.clone(), &del).write_summary(&expected, &del)
+    {
         problems.push(format!("delete baseline failed: {e}"));
     } else {
         let _ = std::fs::remove_file(del.join("receipts").join("f1.json"));
@@ -553,7 +555,12 @@ pub fn run_selftests(dir: &Path) -> Vec<String> {
     let qualify = &specs[0];
     let good = {
         let mut s = String::new();
-        s.push_str(&format!("{}\n{}\n{}\n", arena_abi::marker::BOOT, arena_abi::marker::BOOT_SUCCESS_MARKER, arena_abi::marker::KERNEL_ENTRY));
+        s.push_str(&format!(
+            "{}\n{}\n{}\n",
+            arena_abi::marker::BOOT,
+            arena_abi::marker::BOOT_SUCCESS_MARKER,
+            arena_abi::marker::KERNEL_ENTRY
+        ));
         for t in &qualify.guest_tests {
             s.push_str(&format!("{}{}\n", arena_abi::marker::TEST_BEGIN_PREFIX, t));
             s.push_str(&format!(
