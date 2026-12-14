@@ -18,22 +18,30 @@
      hashing would be weaker (`BuildInfo`/`exit-boot-services` ordering).
   3. Embed the kernel in the loader (`include_bytes!`) and map it ourselves —
      **chosen**.
-- **Decision:** `xtask build` compiles `arena-kernel`, then regenerates
-  `arena-boot/src/kernel_blob.rs` with `include_bytes!`, then builds the
-  loader. The loader validates the ELF with `arena_abi::elf`, reserves an
-  identity-mapped window, copies segments itself, hashes the *loaded memory*,
-  fills and pre-validates `BootInfo`, calls `ExitBootServices`, and jumps.
+- **Decision:** `xtask build` compiles `arena-kernel` as a static PIE
+  (`ET_DYN` from `0x0`), exports `ARENA_KERNEL_ELF` forwarded by
+  `arena-boot/build.rs` into constant `arena-boot/src/kernel_blob.rs`
+  (`include_bytes!(env!("ARENA_KERNEL_ELF"))`), and builds the loader. The
+  loader validates the ELF (`arena_abi::elf`, `arena-boot::kernel_image`),
+  allocates kernel/stack/handoff/arena pages via `AllocatePages(AllocateAnyPages,
+  EfiLoaderData)` without touching or freeing firmware-owned descriptors,
+  relocates `R_X86_64_RELATIVE` entries, hashes the **relocated window**, fills
+  and pre-validates `BootInfo`, calls `ExitBootServices`, and jumps.
 - **Consequences:**
   - Loader and kernel are built together and shipped as one PE/ELF pair; the
     image contains exactly one `\EFI\BOOT\BOOTX64.EFI` plus the embedded
     kernel window.
   - A kernel that does not satisfy the loader contract fails at *boot* with a
     specific token, and `xtask` also fail-closes at build time on shape errors.
-  - Regenerating a source file during the build is intentional and the file is
-    committed (with an empty placeholder) so a plain `cargo build` links.
+  - `kernel_blob.rs` remains constant so `cargo fmt --check` stays clean across
+    machines, while `arena-boot/build.rs` emits `rerun-if-env-changed` and
+    `rerun-if-changed` on the resolved ELF path so cache invalidation works for
+    both path changes and in-place content edits.
+  - Firmware memory ownership (`EfiBootServicesData`/`Code`) is respected at
+    all times before `ExitBootServices`, independent of where OVMF places DXE.
   - P07 (native executable lifecycle) will add a real file-loaded user program;
     this loader remains kernel-only.
 - **Reconsideration trigger:** when a second stage image, modules or a
   filesystem-loaded kernel become necessary, or when P02 page tables require
-  the kernel to own its own address space before `ExitBootServices`.
+  higher-half kernel virtual mappings prepared by the loader.
 

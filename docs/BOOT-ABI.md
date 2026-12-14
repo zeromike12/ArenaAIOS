@@ -9,66 +9,75 @@ is a bug.**
 Status: P00 implementation. ABI version 1. Reviewed invariants are pinned by
 host tests, by the loader's pre-flight validation and by guest assertions.
 
-## 1. Memory layout
+## 1. Memory layout and UEFI ownership
 
-Physical = virtual for everything below (identity mapping, no page tables in
-P00). All addresses are `u64`, little endian.
+Physical = virtual for everything below (identity mapping inherited from UEFI in
+P00; the kernel sets up its own page tables in P02). All addresses are `u64`,
+little endian.
 
-| Region | Physical range | Size | Purpose |
+No region uses hardcoded physical addresses. The loader allocates every kernel
+and handoff region legitimately via UEFI `AllocatePages(AllocateAnyPages,
+EfiLoaderData, …)`, checks mutual non-overlap, zeroes non-segment allocations,
+and never calls `FreePages` on firmware-owned `EfiBootServicesData` or
+`EfiBootServicesCode` descriptors before `ExitBootServices`:
+
+| Region | Size | Memory type | Purpose |
 |---|---|---|---|
-| Kernel stack | `0x00B0_0000` .. `+96 KiB` | 96 KiB | initial `rsp = 0x00B1_8000` |
-| Handoff (`BootInfo`) | `0x00C0_0000` | 4 KiB (first 256 B used) | `rdi` at entry |
-| Loader arena | `0x00C1_0000` .. `+1 MiB` | 1 MiB | memory-map descriptors, segment records |
-| Kernel image window | `0x0100_0000` .. `+16 MiB` | 16 MiB | all `PT_LOAD` segments |
+| Kernel image window | page-aligned `ET_DYN` span (`<= 16 MiB`) | `EfiLoaderData` (`2`) | all relocated `PT_LOAD` segments |
+| Kernel stack | `KERNEL_STACK_SIZE` (96 KiB) | `EfiLoaderData` (`2`) | initial `rsp = stack_bottom + stack_size` |
+| Handoff (`BootInfo`) | 4 KiB (first 256 B used) | `EfiLoaderData` (`2`) | `rdi` at entry |
+| Loader arena | `LOADER_ARENA_SIZE` (1 MiB) | `EfiLoaderData` (`2`) | memory-map descriptors, segment records |
 
-Constants: `arena_abi::elf::{KERNEL_STACK_BASE, KERNEL_STACK_SIZE,
-KERNEL_STACK_TOP, HANDOFF_PHYS, LOADER_ARENA_BASE, LOADER_ARENA_SIZE,
-KERNEL_LOAD_BASE, KERNEL_WINDOW_SIZE}`.
+Constants: `arena_abi::elf::{KERNEL_STACK_SIZE, LOADER_ARENA_SIZE,
+KERNEL_WINDOW_SIZE, PAGE_SIZE}`. Exact allocated physical bases are passed in
+`BootInfo::kernel` (`load_address`, `stack_top`, `segments`) and
+`BootInfo::memory_map.entries`.
 
-The loader reserves every region with `AllocatePages(AllocateAddress,
-EfiLoaderData, …)` before it captures the memory map, so the firmware reports
-them as loader-owned memory in the map the kernel receives. If any reservation
-fails (for example because firmware already uses that address) the loader
-prints `ARENAOS-BOOT-FAIL reason=reserve-failed addr=…` and returns an error
-status to firmware. It never relocates.
+If any allocation fails, `GetMemoryMap` reports missing ownership, or two
+regions overlap, the loader prints `ARENAOS-BOOT-FAIL reason=…` and returns an
+error status to firmware without calling `ExitBootServices`.
 
 ## 2. Kernel ELF requirements
 
-The kernel is linked by `arena-kernel/kernel.ld` at `KERNEL_LOAD_BASE` and the
-loader enforces (`arena_abi::elf::validate_header` / `validate_segments`):
+The kernel is linked by `arena-kernel/kernel.ld` at virtual address `0x0` as a
+static position-independent executable (`-pie --no-dynamic-linker`) with
+explicit `PHDRS`, producing page-disjoint `PT_LOAD` segments and `PT_DYNAMIC`.
+The loader enforces (`arena_abi::elf` and `arena-boot::kernel_image`):
 
 | Rule | Rejection token |
 |---|---|
 | ELF64, little endian, `EM_X86_64` | `not-elf64` / `not-little-endian` / `wrong-machine` |
-| `ET_EXEC` (fixed address; no relocation) | `not-executable` |
+| `ET_DYN` (static PIE) | `not-pie-executable` |
 | `e_phentsize == 56`, `0 < e_phnum <= 8` | `bad-program-header-size` / `bad-segment-count` |
 | Program headers inside the file | `program-headers-out-of-file` |
-| 1..=8 `PT_LOAD` segments | `no-loadable-segments` / `too-many-segments` |
-| Each segment inside `[KERNEL_LOAD_BASE, +16 MiB)` | `segment-outside-window` |
+| No `PT_INTERP`, no `PT_TLS`, at most one `PT_DYNAMIC` | `bad-segment-type` / `duplicate-dynamic` |
+| 1..=8 `PT_LOAD` segments inside `[0, +16 MiB)` window | `no-loadable-segments` / `too-many-segments` / `segment-outside-window` |
 | Each segment inside the file bytes | `segment-file-out-of-bounds` |
 | `p_memsz >= p_filesz` | `segment-memsz-smaller-than-filesz` |
 | `p_vaddr == p_paddr` | `segment-not-identity-mapped` |
 | No overlap after 4 KiB alignment | `segment-overlap` |
-| No overlap with handoff/arena | `segment-overlaps-handoff` |
-| Entry point inside an executable segment | `entry-not-executable` |
+| Entry offset inside an executable `PT_LOAD` segment | `entry-not-executable` |
+| Only `R_X86_64_RELATIVE` relocations (`DT_NEEDED`/`DT_TEXTREL`/symbol relocs rejected); every `r_offset` inside a writable `PT_LOAD` and resolved target inside `[0, window_size)` | `bad-relocation` |
 
-The loader copies `p_filesz` bytes and leaves the rest of the (pre-zeroed)
-window as zero fill. It then hashes the **loaded window** with SHA-256 and
-compares it with the hash of the embedded file bytes; a mismatch aborts before
-`ExitBootServices` (`ARENAOS-BOOT-FAIL reason=image-memory-mismatch`).
+The loader zeroes the `EfiLoaderData` image window, copies each segment's
+`p_filesz` bytes, verifies byte-for-byte copy fidelity, applies each
+`R_X86_64_RELATIVE` relocation (`*(load_address + r_offset) = load_address +
+r_addend`) with a read-back verification, and computes SHA-256 over the
+**relocated image window**. `BootInfo::kernel.image_sha256` records that final
+window digest.
 
 ## 3. Calling convention at the jump
 
 After `ExitBootServices` succeeds the loader executes exactly:
 
 1. `cli` (interrupt flag cleared);
-2. `rsp = kernel.stack_top` (`0x00B1_8000`, 16-byte aligned);
-3. `rdi = HANDOFF_PHYS` (`0x00C0_0000`);
-4. every other general-purpose register zeroed;
+2. `rsp = kernel.stack_top` (allocated `EfiLoaderData` stack top, 16-byte aligned);
+3. `rdi = handoff_phys` (allocated `BootInfo` page);
+4. every other general-purpose register zeroed (`r9` holds entry target, then cleared/not relied upon by ABI);
 5. `jmp kernel.entry` (an indirect jump, not a call: there is no return
    address on the stack).
 
-`kernel.entry == kernel.entry_phys` and both equal the ELF `e_entry`.
+`kernel.entry == kernel.entry_phys` and both equal `load_address + e_entry`.
 `_start` (`arena-kernel/src/entry.rs`) then executes `cli`, `cld`, aligns
 `rsp` to 16 bytes, subtracts 8 and calls `kernel_main(rdi)` under the System V
 AMD64 convention used by `x86_64-unknown-none`. Result: at `kernel_main` the
@@ -122,16 +131,19 @@ asserted at compile time in `arena-abi/src/handoff.rs`.
 
 `MemoryDescriptor` is the UEFI 40-byte layout:
 `u32 type_id, u64 physical_start, u64 virtual_start, u64 number_of_pages,
-u64 attribute`. Type 7 (`EfiConventionalMemory`) is the only type the kernel
-may use for memory, and `validate` proves it.
+u64 attribute`. `Type 7` (`EfiConventionalMemory`) is free RAM available for future
+allocators; `Type 2` (`EfiLoaderData`) is the only loader-owned type permitted for
+`BootInfo`, `memory_map.entries`, `kernel.segments`, the kernel image window, and
+the kernel stack.
 
 `SegmentRecord` is `u64 physical_start, u64 virtual_start, u64 mem_size,
 u32 flags, u32 reserved`, filled in image order, unused entries all zero.
 
-The memory-map descriptor array and the `SegmentRecord` array live inside the
-loader arena (`0x00C1_0000 .. +1 MiB`). `validate` rejects arrays outside it,
-so a handoff cannot smuggle a pointer anywhere else and a later phase can
-assume the arena survives.
+In production boots, `BootInfo`, `memory_map.entries`, `kernel.segments`, the
+kernel image window, and the kernel stack must all lie inside `EfiLoaderData`
+descriptors and remain pairwise non-overlapping (`validate` rejects any overlap
+or firmware/conventional-memory placement). Host tests (`validate_in_region`)
+additionally pin arrays inside a test arena.
 
 ## 5. Kernel validation (`arena_abi::validate::validate`)
 
@@ -188,13 +200,20 @@ raw port I/O (which do not touch firmware).
 
 | Object | Owner before exit | Owner after exit | Lifetime |
 |---|---|---|---|
-| Kernel image window | loader (UEFI loader data) | kernel | rest of the boot |
-| Kernel stack | loader | kernel | rest of the boot |
-| `BootInfo` page | loader | kernel | immortal until reused |
-| Descriptor array, segment records | loader (arena) | kernel | immortal until reused |
+| Kernel image window (`EfiLoaderData`) | loader (`AllocateAnyPages`) | kernel | rest of the boot |
+| Kernel stack (`EfiLoaderData`) | loader (`AllocateAnyPages`) | kernel | rest of the boot |
+| `BootInfo` page (`EfiLoaderData`) | loader (`AllocateAnyPages`) | kernel | immortal until reused |
+| Descriptor array, segment records (`EfiLoaderData` arena) | loader (`AllocateAnyPages`) | kernel | immortal until reused |
+| `EfiBootServicesData` / `EfiBootServicesCode` | firmware (never freed pre-exit) | kernel (reclaimable in P02 after exit) | intact through `ExitBootServices` |
 | Framebuffer (GOP) | firmware | kernel | rest of the boot; kernel does not write pixels in P00 |
 | RSDP / ACPI tables | firmware | kernel (read-only) | rest of the boot |
 | COM1 | loader, then kernel | kernel | diagnostic channel |
+
+Pre-exit invariant (UEFI Spec §7.2): the loader allocates kernel/handoff storage
+solely from `EfiConventionalMemory` via `AllocatePages(AllocateAnyPages,
+EfiLoaderData, …)` and never modifies or frees firmware-owned
+`EfiBootServicesData` or `EfiBootServicesCode` descriptors before
+`ExitBootServices` succeeds.
 
 The kernel must not free or reallocate any of these in P00. P02 introduces the
 frame allocator and will introduce an explicit hand-off of these regions into

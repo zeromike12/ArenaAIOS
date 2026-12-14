@@ -12,7 +12,7 @@ document.
 | Runs on any hardware | **Not claimed, not tested.** No bare-metal boot has been attempted. |
 | KVM / hardware acceleration | **Not used.** The VM spec pins `accel=tcg` explicitly (ADR-0003). |
 | Other hypervisors, other firmware | **Not tested.** Only `-machine pc` with OVMF code+vars pflash. |
-| Physical memory layout | Only the fixed P00 addresses are exercised; firmware that cannot honour `AllocatePages(AllocateAddress)` fails closed with `reason=reserve-failed`. |
+| Physical memory layout | Physical addresses for image, stack, handoff and arena are chosen dynamically via UEFI `AllocatePages(AllocateAnyPages, EfiLoaderData)`; firmware without enough contiguous `EfiConventionalMemory` fails closed with `reason=allocate-failed`. |
 
 ## 2. Kernel capabilities that do not exist yet
 
@@ -29,15 +29,19 @@ parked kernel, and the only proof that it works is that it reached
 
 ## 3. Boot path limitations
 
-* **No relocation.** The kernel is `ET_EXEC` at a fixed address. PIE/relocation
-  is not supported and is explicitly rejected (`not-executable`).
+* **Static PIE (`R_X86_64_RELATIVE` only).** The kernel is built as a static
+  PIE (`ET_DYN` linked at `0x0`, `--no-dynamic-linker`); fixed-address
+  `ET_EXEC` images, `PT_INTERP`, `PT_TLS`, `DT_NEEDED`, and non-relative
+  relocations are rejected before loading.
 * **One image, no modules.** The loader embeds exactly one kernel ELF. There is
   no module loading, no initrd, no ESP reader.
 * **16 MiB kernel window, 8 segment records.** Larger kernels fail closed
-  (`segment-outside-window`, `too-many-segments`). P00's kernel uses ~1 record.
+  (`segment-outside-window`, `too-many-segments`). P00's kernel uses 3 `PT_LOAD`
+  records (`R E`, `R`, `RW`).
 * **Identity mapping only.** Any address beyond what firmware identity-mapped
-  is unreachable, and the kernel does not query what that is; it relies on the
-  documented P00 addresses.
+  is unreachable, and the kernel does not query what that is; it verifies via
+  `BootInfo.memory_map` that all loader-supplied regions lie inside `EfiLoaderData`
+  (`type_id = 2`) descriptors.
 * **Stale-map retry is exercised by construction, not by an injected race.**
   The retry loop is implemented and its evidence token is classified, but no
   test forces a *real* firmware stale key. Such a race is not deterministically

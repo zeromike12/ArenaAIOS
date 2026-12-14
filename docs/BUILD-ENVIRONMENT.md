@@ -1,30 +1,34 @@
-# Build environment (P00-E)
+# Build environment (P00 / P00-E)
 
 This document defines the approved engineering environment for ArenaOS: how to
-provision it, how to inspect it, which commands are canonical, and what the CI
-qualification workflow actually proves. It exists so that **an agent does not
-require a locally installed compiler or emulator when it has access to an
-approved remote environment capable of producing genuine build and guest
-execution evidence.**
+provision it, how to inspect it, which commands are canonical, and how local
+Antigravity execution and GitHub Actions qualification work together.
 
-Status: P00-E infrastructure. The fixtures under `infra/` are **CI fixtures,
-NOT the ArenaOS kernel** or any product code. Original P00 kernel work has not
-started; C must review this infrastructure first.
+- **Local-development-first (Antigravity cloud Linux VM):** When the workspace
+  exposes Rust 1.100.1 (`rust-toolchain.toml`), QEMU 8.2.2, OVMF, `mtools`,
+  `dosfstools`, `binutils`, and `file` locally (`./tools/doctor.sh` exits `0`),
+  engineers iterate, format, lint, unit-test, build images, and execute full
+  guest boots locally using `cargo xtask` before pushing.
+- **Independent remote CI qualification (GitHub Actions):** `.github/workflows/product.yml`
+  (`P00 product qualification`) and `.github/workflows/qualification.yml`
+  (`P00-E qualification`) remain authoritative for clean-runner verification
+  and uploadable review artifacts on PRs targeting `main`. An agent without local
+  tooling still never needs unofficial sources (see `AGENTS.md` item 21).
 
 ## Pinned environment
 
 | Component | Pin / source | Notes |
 | --- | --- | --- |
-| Runner OS | GitHub Actions `ubuntu-24.04` | Initial remote build environment (C directive). |
+| Runner OS | Ubuntu 24.04 (`ubuntu-24.04`) | Identical OS/package versions in Antigravity VM and GitHub Actions. |
 | Rust | `1.100.1` via `rust-toolchain.toml` | Stable. Nightly requires a documented technical justification (ADR). |
 | Rust profile | `minimal` + `rust-src`, `llvm-tools`, `rustfmt`, `clippy` | Declared in `rust-toolchain.toml`; installed by `tools/bootstrap.sh`. |
 | Rust targets | `x86_64-unknown-none`, `x86_64-unknown-uefi` | Declared in `rust-toolchain.toml`. |
 | rustup | official `https://sh.rustup.rs` | No unofficial compiler binaries, ever. |
-| QEMU | Ubuntu package `qemu-system-x86` (apt) | System x86-64 emulator. |
-| Firmware | Ubuntu package `ovmf` (apt) | OVMF code/vars images; paths reported by `tools/doctor.sh`. |
+| QEMU | Ubuntu package `qemu-system-x86` (`8.2.2`, apt) | System x86-64 emulator. |
+| Firmware | Ubuntu package `ovmf` (`2024.02-2ubuntu0.10`, apt) | `/usr/share/OVMF/OVMF_CODE_4M.fd`; exact sha256 reported by `doctor`. |
 | Disk-image tools | Ubuntu packages `mtools`, `dosfstools` | FAT superfloppy ESP images. |
-| Inspection tools | Ubuntu packages `binutils`, `file` | `readelf`/`objdump`/`file` assertions in CI. |
-| Backend | **TCG, explicitly selected** (`-accel tcg`) | P00-E: TCG accepted; KVM not required and unavailable on the current sandbox (no `/dev/kvm`). No hardware claims. |
+| Inspection tools | Ubuntu packages `binutils`, `file` | `readelf`/`objdump`/`file` assertions in `xtask` and CI. |
+| Backend | **TCG, explicitly selected** (`-machine pc,accel=tcg`) | P00/P00-E: TCG accepted; KVM unavailable in Antigravity VM and unused on CI. No hardware claims. |
 
 Official package sources only (rustup distribution + Ubuntu apt). No paid
 services, no repository visibility changes, no sandbox bypasses, no unrelated
@@ -38,61 +42,48 @@ tools/bootstrap.sh                 # flags: --skip-rust, --skip-apt
 
 # Inspect environment: versions, targets, QEMU, firmware, acceleration, gaps
 tools/doctor.sh                    # exit 0 = ready; exit 1 = MISSING list
+cargo xtask doctor
 
-# Build the infrastructure fixtures (same commands in CI)
-cargo build --release -p fixture-freestanding \
-  --target x86_64-unknown-none    --manifest-path infra/Cargo.toml
-cargo build --release -p fixture-uefi-app \
-  --target x86_64-unknown-uefi    --manifest-path infra/Cargo.toml
+# Host checks (fast feedback loop)
+cargo fmt --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
 
-# Boot one fixture case under QEMU/OVMF (TCG) with a JSON receipt
-#   <case>: success | fail | hang     <expect>: PASS | FAILED | TIMEOUT
-./infra/run-case.sh success \
-  infra/target/x86_64-unknown-uefi/release/success.efi \
-  out/qualification PASS 90
+# Product build, normal boot, and test lanes (`cargo xtask`)
+cargo xtask build --mode image     # or --mode full
+cargo xtask run --timeout 10       # normal product image (arenaos.img)
+cargo xtask test --lane quick      # host tests + normal build
+cargo xtask test --lane guest      # builds all + boots qualify (q)
+cargo xtask accept --mode full     # full 9-case qualification + archive in out/phase
+./out/phase/verify.sh && cargo xtask verify out/phase
 ```
 
-Timing helper used by every measured step: `tools/timed.sh <label> <timings-file> -- <cmd>`
-(appends `<label>_ms` / `<label>_rc`).
-
-When P00 lands, its canonical `doctor/build/run/quick/guest/phase` runner
-(per `docs/TESTING.md`) sits on top of this same environment; the fixture
-commands above are P00-E scope only.
+Infrastructure fixtures (`infra/`) remain verified by `tools/timed.sh` and
+`./infra/run-case.sh` under `.github/workflows/qualification.yml` (`P00-E`).
 
 ## Environment diagnosis is bounded
 
 1. Run `tools/doctor.sh` once.
-2. If it reports `MISSING:...`, either run `tools/bootstrap.sh` (authorized
-   hosts: CI runners and approved project-local environments) or use the CI
-   workflow.
-3. If provisioning is impossible (e.g. a sandbox whose egress allowlist blocks
-   `static.rust-lang.org` and Debian mirrors — as documented in
-   `docs/P00-BLOCKED.md`), **stop**. Use the approved remote environment.
+2. If it reports `MISSING:...`, run `tools/bootstrap.sh` on approved hosts or
+   use GitHub Actions.
+3. If provisioning is blocked on an egress-restricted sandbox (as documented in
+   `docs/P00-BLOCKED.md`), **stop** and use the approved remote CI environment.
 
 Do not repeatedly search for alternative toolchain sources, unofficial
 binaries, or unrelated hosts. That is wasted effort and a supply-chain risk.
 
-## CI qualification workflow
+## CI qualification workflows
 
-`.github/workflows/qualification.yml`
-
-- **Triggers (portable — no per-branch edits needed):** `workflow_dispatch`,
-  push to `main` (the authoritative accepted history), and pull_request
-  targeting `main` — jobs run only for same-repo heads, so untrusted fork
-  contributions never execute them (`docs/**`, `agents/**`, `**.md`-only
-  pushes are ignored).
-- **Routine vs. full:** `.github/workflows/quick.yml` (push to `arena/**`
-  and `main`, plus dispatch) runs provisioning, doctor, locked builds,
-  classifier regression tests and the success + intentional-failure guest
-  cases **without the 30 s hang case** — fast branch iteration. The full
-  gate keeps every check (including the hang) and is the only source of
-  accepted qualification evidence; quick never replaces or weakens it.
-- **Fresh evidence each run:** `rm -rf out` at job start — stale output
-  from earlier runs can never satisfy a new qualification.
-- **Least privilege:** `permissions: contents: read`. No secrets are used, and
-  no credentials appear in logs or artifacts.
-- **Pinned actions:** `actions/checkout` v7.0.1, `actions/cache` v6.1.0,
-  `actions/upload-artifact` v7.0.2 — each pinned to its full commit SHA.
+- **Product gate (`.github/workflows/product.yml`):** runs `cargo xtask doctor`,
+  `cargo xtask accept --mode full`, `./out/phase/verify.sh`, and
+  `cargo xtask verify out/phase` on `workflow_dispatch`, pushes to `main` /
+  `arena/**`, and pull requests targeting `main`, uploading `out/phase/` and
+  `out/ci/` as `p00-product-<attempt>`.
+- **Infra gate (`.github/workflows/qualification.yml` & `.github/workflows/quick.yml`):**
+  retains P00-E bootstrap/fixture regression checks with identical least-privilege
+  `permissions: contents: read`, no secrets, `rm -rf out` fresh output per run,
+  and full commit-SHA pinned official actions (`actions/checkout` v7.0.1,
+  `actions/cache` v6.1.0, `actions/upload-artifact` v7.0.2).
 - **Caching:** `~/.rustup` + `~/.cargo` keyed on `hashFiles('rust-toolchain.toml')`.
   The cache-hit flag is recorded as `cache_hit` in the timings.
 - **Bounded timeouts:** job `timeout-minutes: 30`; bootstrap steps 10 min each;
