@@ -12,7 +12,9 @@ Usage: annotate-chunks.py <label> <file> [chunk-size]
 
 import sys
 
-DEFAULT_CHUNK = 24000
+# GitHub truncates long annotation bodies, so chunks stay well under the
+# practical limit; 4 KiB reliably survives.
+DEFAULT_CHUNK = 4000
 
 
 def annotate(level, title, message):
