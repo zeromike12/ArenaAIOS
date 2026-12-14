@@ -297,10 +297,10 @@ pub fn validate_in_region(
     if mm.count == 0
         || mm.count > MAX_MEMORY_MAP_ENTRIES
         || mm.entries == 0
-        || mm.entries % 8 != 0
+        || !mm.entries.is_multiple_of(8)
         || mm.descriptor_size < core::mem::size_of::<MemoryDescriptor>() as u64
         || mm.descriptor_size > MAX_DESCRIPTOR_STRIDE as u64
-        || mm.descriptor_size % 8 != 0
+        || !mm.descriptor_size.is_multiple_of(8)
     {
         return Err(HandoffError::BadMemoryMap);
     }
@@ -325,7 +325,7 @@ pub fn validate_in_region(
         // kernel, and the kernel has not created aliases or freed it. The
         // stride is at least the descriptor size, so each read is in bounds.
         let d = unsafe { core::ptr::read(cursor as *const MemoryDescriptor) };
-        if d.number_of_pages == 0 || d.physical_start % elf::PAGE_SIZE != 0 {
+        if d.number_of_pages == 0 || !d.physical_start.is_multiple_of(elf::PAGE_SIZE) {
             return Err(HandoffError::BadDescriptor);
         }
         let bytes = d
@@ -392,8 +392,8 @@ pub fn validate_in_region(
         .ok_or(HandoffError::BadKernelImage)?;
     if k.image_size == 0
         || k.image_size > elf::KERNEL_WINDOW_SIZE
-        || k.load_address % elf::PAGE_SIZE != 0
-        || k.image_size % elf::PAGE_SIZE != 0
+        || !k.load_address.is_multiple_of(elf::PAGE_SIZE)
+        || !k.image_size.is_multiple_of(elf::PAGE_SIZE)
         || k.entry != k.entry_phys
         || k.reserved0 != 0
         || k.reserved1 != 0
@@ -419,8 +419,8 @@ pub fn validate_in_region(
         .checked_sub(k.stack_size)
         .ok_or(HandoffError::BadStack)?;
     if k.stack_size < MIN_STACK_SIZE
-        || k.stack_top % 16 != 0
-        || stack_bottom % elf::PAGE_SIZE != 0
+        || !k.stack_top.is_multiple_of(16)
+        || !stack_bottom.is_multiple_of(elf::PAGE_SIZE)
         || stack_bottom < elf::KERNEL_STACK_BASE
         || k.stack_top > elf::KERNEL_STACK_BASE + elf::KERNEL_STACK_SIZE
         // SAFETY: descriptor bounds were validated above.
@@ -435,7 +435,7 @@ pub fn validate_in_region(
         .segments
         .checked_add(seg_bytes)
         .ok_or(HandoffError::BadSegments)?;
-    if k.segments % 8 != 0
+    if !k.segments.is_multiple_of(8)
         || k.segments < arena_start
         || seg_end > arena_end
         || k.mapped_pages == 0
@@ -462,8 +462,8 @@ pub fn validate_in_region(
             .checked_add(s.mem_size)
             .ok_or(HandoffError::BadSegments)?;
         if s.physical_start != s.virtual_start
-            || s.virtual_start % elf::PAGE_SIZE != 0
-            || s.mem_size % elf::PAGE_SIZE != 0
+            || !s.virtual_start.is_multiple_of(elf::PAGE_SIZE)
+            || !s.mem_size.is_multiple_of(elf::PAGE_SIZE)
             || s.virtual_start < k.load_address
             || send > image_end
             || s.reserved != 0

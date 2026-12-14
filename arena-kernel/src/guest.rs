@@ -279,7 +279,7 @@ fn stack_layout(suite: &mut Suite, info: &BootInfo) {
     let rsp = arch::read_rsp();
     let k = &info.kernel;
     let in_range = rsp > k.stack_top.saturating_sub(k.stack_size) && rsp <= k.stack_top;
-    let aligned = k.stack_top % 16 == 0;
+    let aligned = k.stack_top.is_multiple_of(16);
     suite.check(
         in_range && aligned && k.stack_size >= 16 * 1024,
         if in_range && aligned {

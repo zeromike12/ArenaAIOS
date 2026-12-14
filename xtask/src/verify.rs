@@ -191,9 +191,8 @@ fn fixture_records(dir: &Path) -> Vec<CaseRecord> {
             ),
         };
         let verdict = classify::classify(&spec, spec.expect_status, &serial);
-        assert_eq!(
+        assert!(
             verdict.classification != Classification::Unexpected,
-            true,
             "fixture for {} must be classifiable: {:?}",
             spec.id,
             verdict.reasons

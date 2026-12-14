@@ -84,7 +84,7 @@ pub unsafe extern "C" fn kernel_main(handoff: u64) -> ! {
     // a silent triple fault with no evidence. The loader places the handoff on
     // a page boundary in conventional RAM, so obvious nonsense is rejected
     // before any read.
-    if handoff == 0 || handoff % 8 != 0 || handoff > 0x0000_ffff_ffff_ffff {
+    if handoff == 0 || !handoff.is_multiple_of(8) || handoff > 0x0000_ffff_ffff_ffff {
         serial::print(marker::KERNEL_REJECT);
         serial::print(" reason=bad-handoff-pointer addr=");
         serial::print_hex(handoff);
