@@ -299,7 +299,7 @@ pub fn validate_in_region(
         || mm.entries == 0
         || !mm.entries.is_multiple_of(8)
         || mm.descriptor_size < core::mem::size_of::<MemoryDescriptor>() as u64
-        || mm.descriptor_size > MAX_DESCRIPTOR_STRIDE as u64
+        || mm.descriptor_size > MAX_DESCRIPTOR_STRIDE
         || !mm.descriptor_size.is_multiple_of(8)
     {
         return Err(HandoffError::BadMemoryMap);
