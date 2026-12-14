@@ -302,7 +302,7 @@ pub fn test(args: &[String]) -> u8 {
     match get_flag(args, "--lane").as_deref() {
         Some("quick") => lane_quick(&repo),
         Some("guest") => lane_guest(&repo),
-        Some("phase") => lane_phase(&repo, &mode, false),
+        Some("phase") => lane_phase(&repo, &mode),
         Some("release") => {
             eprintln!("test --lane release: not implemented in P00 (no release criteria defined).");
             eprintln!("This is a deliberate failure: a green placeholder would be a false claim.");
@@ -435,14 +435,12 @@ fn lane_guest(repo: &Path) -> u8 {
     finish_lane(&dir, "P00", "guest", &reasons, &timings, ms)
 }
 
-fn lane_phase(repo: &Path, mode: &str, archive: bool) -> u8 {
+fn lane_phase(repo: &Path, mode: &str) -> u8 {
     let full = mode == "full";
     let start = Instant::now();
-    let dir = if archive {
-        artifact_dir(repo, "phase")
-    } else {
-        artifact_dir(repo, "phase")
-    };
+    // The phase lane always writes into the same evidence directory; the
+    // `accept` lane builds its archive from it afterwards.
+    let dir = artifact_dir(repo, "phase");
     let _ = sys::mkdir_clean(&dir);
     let started_utc = sys::utc_now();
     let commit = git_sha(repo);
@@ -669,7 +667,7 @@ fn lane_phase(repo: &Path, mode: &str, archive: bool) -> u8 {
 pub fn accept(args: &[String]) -> u8 {
     let repo = sys::repo_root();
     let mode = get_flag(args, "--mode").unwrap_or_else(|| "full".into());
-    let code = lane_phase(&repo, &mode, true);
+    let code = lane_phase(&repo, &mode);
     if code != 0 {
         eprintln!("accept: phase gate failed; archive is still written for diagnosis");
         return code;
