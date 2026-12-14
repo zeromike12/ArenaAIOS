@@ -68,7 +68,11 @@ pub fn print_hex(value: u64) {
         let digit = ((value >> (shift * 4)) & 0xf) as u8;
         if digit != 0 || started || shift == 0 {
             started = true;
-            let c = if digit < 10 { b'0' + digit } else { b'a' + digit - 10 };
+            let c = if digit < 10 {
+                b'0' + digit
+            } else {
+                b'a' + digit - 10
+            };
             put_byte(c);
         }
     }

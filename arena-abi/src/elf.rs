@@ -474,7 +474,10 @@ mod tests {
             validate_header(&hdr, 0x1000),
             Err(LoadError::BadSegmentCount)
         );
-        let hdr = ElfHeader { phoff: 0xfff, ..hdr };
+        let hdr = ElfHeader {
+            phoff: 0xfff,
+            ..hdr
+        };
         assert_eq!(
             validate_header(&hdr, 0x1000),
             Err(LoadError::ProgramHeadersOutOfFile)

@@ -22,23 +22,23 @@
 
 use crate::arch;
 use crate::efivar::{
-    self, ALLOCATE_ADDRESS, ACPI_10_TABLE_GUID, ACPI_20_TABLE_GUID, BootServices,
-    ConfigurationTable, EfiMemoryDescriptor, Guid, GraphicsOutputProtocol,
-    GRAPHICS_OUTPUT_PROTOCOL_GUID, SystemTable,
+    self, BootServices, ConfigurationTable, EfiMemoryDescriptor, GraphicsOutputProtocol, Guid,
+    SystemTable, ACPI_10_TABLE_GUID, ACPI_20_TABLE_GUID, ALLOCATE_ADDRESS,
+    GRAPHICS_OUTPUT_PROTOCOL_GUID,
 };
 use crate::serial;
 // Both live in this crate's library target (see `main.rs`).
 use crate::{kernel_image, sha256};
-use arena_boot::kernel_image::ParsedKernel;
 use arena_abi::elf::{
-    align_down, align_up, LoadError, LOADER_MAX_SEGMENTS, KERNEL_LOAD_BASE, KERNEL_STACK_SIZE,
-    KERNEL_STACK_TOP, PAGE_SIZE,
+    align_down, align_up, LoadError, KERNEL_LOAD_BASE, KERNEL_STACK_SIZE, KERNEL_STACK_TOP,
+    LOADER_MAX_SEGMENTS, PAGE_SIZE,
 };
 use arena_abi::handoff::{
     BootInfo, FramebufferInfo, KernelImageInfo, MemoryMapInfo, SegmentRecord, ABI_VERSION,
     BOOT_INFO_MAGIC, BOOT_INFO_SIZE,
 };
 use arena_abi::{marker, BOOT_VARIANT_NORMAL, BOOT_VARIANT_TEST};
+use arena_boot::kernel_image::ParsedKernel;
 
 /// Result of a boot attempt.
 pub enum Outcome {
@@ -232,10 +232,7 @@ pub unsafe fn run(
     }
     // SAFETY: the window was reserved above and is identity-mapped.
     let window = unsafe {
-        core::slice::from_raw_parts(
-            parsed.policy.image_start as *const u8,
-            image_size as usize,
-        )
+        core::slice::from_raw_parts(parsed.policy.image_start as *const u8, image_size as usize)
     };
     let window_digest = sha256::digest(window);
     if !copy_matches {
@@ -392,7 +389,9 @@ pub unsafe fn run(
 
 /// Layout constants re-exported so the sequence reads with one prefix.
 mod elf_layout {
-    pub use arena_abi::elf::{HANDOFF_PHYS, KERNEL_STACK_BASE, LOADER_ARENA_BASE, LOADER_ARENA_SIZE};
+    pub use arena_abi::elf::{
+        HANDOFF_PHYS, KERNEL_STACK_BASE, LOADER_ARENA_BASE, LOADER_ARENA_SIZE,
+    };
 }
 
 fn ascii(bytes: &[u8]) -> &str {
@@ -602,12 +601,7 @@ fn reclaim(bs: &BootServices, addr: u64, len: u64) -> usize {
 /// the conflict can be attributed: a `LoaderCode`/`LoaderData` descriptor is
 /// this very image, a `BootServicesData` one is a runtime allocation, and
 /// either way the operator can see which addresses are actually free.
-fn dump_map_overlaps(
-    bs: &BootServices,
-    image_handle: *mut core::ffi::c_void,
-    addr: u64,
-    len: u64,
-) {
+fn dump_map_overlaps(bs: &BootServices, image_handle: *mut core::ffi::c_void, addr: u64, len: u64) {
     let mut self_ptr: *mut core::ffi::c_void = core::ptr::null_mut();
     // Scratch inside the arena window; only descriptors are read, and only on
     // the failure path.
@@ -1036,7 +1030,8 @@ unsafe fn write_handoff(
                 entry_phys: handoff.entry,
                 stack_top: KERNEL_STACK_TOP,
                 stack_size: KERNEL_STACK_SIZE,
-                mapped_pages: (handoff.image_size / PAGE_SIZE + KERNEL_STACK_SIZE / PAGE_SIZE) as u16,
+                mapped_pages: (handoff.image_size / PAGE_SIZE + KERNEL_STACK_SIZE / PAGE_SIZE)
+                    as u16,
                 reserved0: 0,
                 reserved1: 0,
                 segments: handoff.segments_addr,

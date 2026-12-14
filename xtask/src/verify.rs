@@ -137,14 +137,16 @@ fn fixture_records(dir: &Path) -> Vec<CaseRecord> {
             classify::CaseFamily::Qualify => {
                 let mut s = String::new();
                 s.push_str(&format!("{} x\n", arena_abi::marker::BOOT));
-                s.push_str(&format!("{} map_key=1\n", arena_abi::marker::BOOT_SUCCESS_MARKER));
-                s.push_str(&format!("{} handoff=0xc00000\n", arena_abi::marker::KERNEL_ENTRY));
+                s.push_str(&format!(
+                    "{} map_key=1\n",
+                    arena_abi::marker::BOOT_SUCCESS_MARKER
+                ));
+                s.push_str(&format!(
+                    "{} handoff=0xc00000\n",
+                    arena_abi::marker::KERNEL_ENTRY
+                ));
                 for t in &spec.guest_tests {
-                    s.push_str(&format!(
-                        "{}{}\n",
-                        arena_abi::marker::TEST_BEGIN_PREFIX,
-                        t
-                    ));
+                    s.push_str(&format!("{}{}\n", arena_abi::marker::TEST_BEGIN_PREFIX, t));
                     s.push_str(&format!(
                         "{}{} detail=ok\n",
                         arena_abi::marker::TEST_PASS_PREFIX,
@@ -201,7 +203,10 @@ fn fixture_records(dir: &Path) -> Vec<CaseRecord> {
         out.push(CaseRecord {
             verdict,
             qemu_status: spec.expect_status,
-            timed_out: matches!(spec.family, classify::CaseFamily::Hang | classify::CaseFamily::Normal),
+            timed_out: matches!(
+                spec.family,
+                classify::CaseFamily::Hang | classify::CaseFamily::Normal
+            ),
             duration_ms: 1000,
             serial_sha256: sys::sha256_bytes(serial.as_bytes()),
             image_sha256: "a".repeat(64),
@@ -263,7 +268,9 @@ pub fn run_transport_fixtures(dir: &Path) -> Vec<String> {
     let _ = sys::write(&ok_dir.join("timings.env"), "fixture_ms=1\n");
     let base = base_report(fixture_records(&ok_dir), commit.clone(), &ok_dir);
     if let Err(e) = base.write_summary(&expected, &ok_dir) {
-        problems.push(format!("transport fixture baseline should pass but failed: {e}"));
+        problems.push(format!(
+            "transport fixture baseline should pass but failed: {e}"
+        ));
         return problems;
     }
 
@@ -411,7 +418,9 @@ pub fn run_receipt_negatives(dir: &Path) -> Vec<String> {
 
     // Baseline must pass, or the negatives below are meaningless.
     let ok = make("ok");
-    if let Err(e) = base_report(fixture_records(&ok), commit.clone(), &ok).write_summary(&expected, &ok) {
+    if let Err(e) =
+        base_report(fixture_records(&ok), commit.clone(), &ok).write_summary(&expected, &ok)
+    {
         problems.push(format!("receipt negative baseline failed: {e}"));
         return problems;
     }
@@ -422,12 +431,17 @@ pub fn run_receipt_negatives(dir: &Path) -> Vec<String> {
 
     // Classification flip: a PASS becomes UNEXPECTED in the written receipt.
     let flip = make("flipped-classification");
-    if let Err(e) = base_report(fixture_records(&flip), commit.clone(), &flip).write_summary(&expected, &flip) {
+    if let Err(e) =
+        base_report(fixture_records(&flip), commit.clone(), &flip).write_summary(&expected, &flip)
+    {
         problems.push(format!("flip baseline failed: {e}"));
     } else {
         let receipt = flip.join("receipts").join("q.json");
         if let Some(text) = sys::read(&receipt) {
-            let mutated = text.replace("\"classification\": \"PASS\"", "\"classification\": \"UNEXPECTED\"");
+            let mutated = text.replace(
+                "\"classification\": \"PASS\"",
+                "\"classification\": \"UNEXPECTED\"",
+            );
             let _ = sys::write(&receipt, &mutated);
             if verify_archive_silent(&flip) {
                 problems.push("classification flip was not detected".into());
@@ -437,7 +451,9 @@ pub fn run_receipt_negatives(dir: &Path) -> Vec<String> {
 
     // Serial hash blanking.
     let blank = make("blanked-hash");
-    if let Err(e) = base_report(fixture_records(&blank), commit.clone(), &blank).write_summary(&expected, &blank) {
+    if let Err(e) = base_report(fixture_records(&blank), commit.clone(), &blank)
+        .write_summary(&expected, &blank)
+    {
         problems.push(format!("blank baseline failed: {e}"));
     } else {
         let receipt = blank.join("receipts").join("q.json");

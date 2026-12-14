@@ -124,7 +124,11 @@ pub fn version_of(program: &str, args: &[&str]) -> Option<String> {
             .find(|l| !l.trim().is_empty())
             .map(|l| l.trim().to_string())
     } else {
-        Some(format!("present (exit {}): {}", r.code().unwrap_or(-1), r.stderr.trim()))
+        Some(format!(
+            "present (exit {}): {}",
+            r.code().unwrap_or(-1),
+            r.stderr.trim()
+        ))
     }
 }
 
@@ -277,7 +281,10 @@ pub fn append(path: &Path, text: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let mut f = fs::OpenOptions::new().create(true).append(true).open(path)?;
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
     f.write_all(text.as_bytes())?;
     Ok(())
 }
@@ -300,7 +307,9 @@ pub fn repo_root() -> PathBuf {
 
 /// Percent-encode for GitHub Actions annotations.
 pub fn gh_encode(s: &str) -> String {
-    s.replace('%', "%25").replace('\r', "%0D").replace('\n', "%0A")
+    s.replace('%', "%25")
+        .replace('\r', "%0D")
+        .replace('\n', "%0A")
 }
 
 /// Emit a `::notice::`/`::error::` annotation when running in CI.

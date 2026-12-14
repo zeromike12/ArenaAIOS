@@ -278,10 +278,13 @@ pub fn validate_in_region(
     if info.flags & !KNOWN_FLAGS != 0 || info.flags & FLAG_BOOT_VARIANT_VALID == 0 {
         return Err(HandoffError::BadFlags);
     }
-    if info.boot_variant != crate::BOOT_VARIANT_NORMAL && info.boot_variant != crate::BOOT_VARIANT_TEST {
+    if info.boot_variant != crate::BOOT_VARIANT_NORMAL
+        && info.boot_variant != crate::BOOT_VARIANT_TEST
+    {
         return Err(HandoffError::BadVariant);
     }
-    let behavior = TestBehavior::from_raw(info.test_behavior).ok_or(HandoffError::BadTestBehavior)?;
+    let behavior =
+        TestBehavior::from_raw(info.test_behavior).ok_or(HandoffError::BadTestBehavior)?;
     if behavior != TestBehavior::Normal && info.boot_variant != crate::BOOT_VARIANT_TEST {
         return Err(HandoffError::TestBehaviorInNormalImage);
     }

@@ -256,9 +256,7 @@ pub fn classify(spec: &CaseSpec, qemu_status: i32, serial: &str) -> Verdict {
                             ));
                         }
                         if passes > 0 && fails > 0 {
-                            reasons.push(format!(
-                                "guest test {name}: contradictory pass and fail"
-                            ));
+                            reasons.push(format!("guest test {name}: contradictory pass and fail"));
                         }
                         let verdict = if fails > 0 {
                             "FAIL"
@@ -384,7 +382,10 @@ pub fn phase_cases() -> Vec<CaseSpec> {
         family: CaseFamily::Normal,
         expect_status: 124,
         expect_marker: marker::KERNEL_IDLE.into(),
-        forbid_markers: vec![marker::KERNEL_TESTPASS.into(), marker::KERNEL_TESTFAIL.into()],
+        forbid_markers: vec![
+            marker::KERNEL_TESTPASS.into(),
+            marker::KERNEL_TESTFAIL.into(),
+        ],
         guest_tests: vec![],
     });
     cases.push(CaseSpec {
@@ -441,18 +442,26 @@ mod tests {
     fn good_serial() -> String {
         let mut s = String::new();
         s.push_str(&format!("{} stage=start image=qualify\n", marker::BOOT));
-        s.push_str(&format!("{} map_key=7 backend=exitbootservices\n", marker::BOOT_EXITOK));
-        s.push_str(&format!("{} handoff=0xc00000 rsp=0xb18000\n", marker::KERNEL_ENTRY));
-        s.push_str(&format!("{} version=1 size=256 behavior=1\n", marker::KERNEL_HANDOFF));
+        s.push_str(&format!(
+            "{} map_key=7 backend=exitbootservices\n",
+            marker::BOOT_EXITOK
+        ));
+        s.push_str(&format!(
+            "{} handoff=0xc00000 rsp=0xb18000\n",
+            marker::KERNEL_ENTRY
+        ));
+        s.push_str(&format!(
+            "{} version=1 size=256 behavior=1\n",
+            marker::KERNEL_HANDOFF
+        ));
         for t in marker::GUEST_TESTS {
             s.push_str(&format!("{}{}\n", marker::TEST_BEGIN_PREFIX, t));
-            s.push_str(&format!(
-                "{}{} detail=ok\n",
-                marker::TEST_PASS_PREFIX,
-                t
-            ));
+            s.push_str(&format!("{}{} detail=ok\n", marker::TEST_PASS_PREFIX, t));
         }
-        s.push_str(&format!("{} passed=13 failed=0 total=13\n", marker::KERNEL_TESTPASS));
+        s.push_str(&format!(
+            "{} passed=13 failed=0 total=13\n",
+            marker::KERNEL_TESTPASS
+        ));
         s
     }
 
@@ -566,10 +575,17 @@ mod tests {
     fn hang_requires_timeout_and_silence_after_marker() {
         let s = format!(
             "{}\n{} handoff=1\n{} variant=1 action=idle-forever\n",
-            marker::BOOT, marker::KERNEL_ENTRY, marker::KERNEL_HANG
+            marker::BOOT,
+            marker::KERNEL_ENTRY,
+            marker::KERNEL_HANG
         );
         let v = classify(&case_of("h"), 124, &s);
-        assert_eq!(v.classification, Classification::Expected, "{:?}", v.reasons);
+        assert_eq!(
+            v.classification,
+            Classification::Expected,
+            "{:?}",
+            v.reasons
+        );
         let v = classify(&case_of("h"), 0, &s);
         assert_eq!(v.classification, Classification::Unexpected);
     }
@@ -578,11 +594,22 @@ mod tests {
     fn panic_case_requires_panic_marker() {
         let s = format!(
             "{}\n{} handoff=1\n{} source=kernel\n",
-            marker::BOOT, marker::KERNEL_ENTRY, marker::KERNEL_PANIC
+            marker::BOOT,
+            marker::KERNEL_ENTRY,
+            marker::KERNEL_PANIC
         );
         let v = classify(&case_of("p"), 63, &s);
-        assert_eq!(v.classification, Classification::Expected, "{:?}", v.reasons);
-        let v = classify(&case_of("p"), 63, &format!("{}\n{}\n", marker::BOOT, marker::KERNEL_ENTRY));
+        assert_eq!(
+            v.classification,
+            Classification::Expected,
+            "{:?}",
+            v.reasons
+        );
+        let v = classify(
+            &case_of("p"),
+            63,
+            &format!("{}\n{}\n", marker::BOOT, marker::KERNEL_ENTRY),
+        );
         assert_eq!(v.classification, Classification::Unexpected);
     }
 
@@ -602,10 +629,18 @@ mod tests {
     #[test]
     fn fault_case_requires_exact_reason() {
         let base = format!("{}\n{} handoff=1\n", marker::BOOT, marker::KERNEL_ENTRY);
-        let good = format!("{} reason=bad-magic version_seen=0\n", marker::KERNEL_REJECT);
+        let good = format!(
+            "{} reason=bad-magic version_seen=0\n",
+            marker::KERNEL_REJECT
+        );
         let s = format!("{base}{good}");
         let v = classify(&case_of("f0"), 63, &s);
-        assert_eq!(v.classification, Classification::Expected, "{:?}", v.reasons);
+        assert_eq!(
+            v.classification,
+            Classification::Expected,
+            "{:?}",
+            v.reasons
+        );
 
         let wrong_reason = format!("{} reason=bad-size\n", marker::KERNEL_REJECT);
         let v = classify(&case_of("f0"), 63, &format!("{base}{wrong_reason}"));
@@ -648,7 +683,9 @@ mod tests {
     fn quick_cases_subset_is_consistent() {
         let q = quick_cases();
         assert_eq!(q.len(), 2);
-        assert!(q.iter().all(|c| matches!(c.family, CaseFamily::Qualify | CaseFamily::Panic)));
+        assert!(q
+            .iter()
+            .all(|c| matches!(c.family, CaseFamily::Qualify | CaseFamily::Panic)));
     }
 
     #[test]

@@ -39,17 +39,11 @@ pub struct Artifacts {
 
 impl Artifacts {
     pub fn kernel(&self, kind: &str) -> Option<&PathBuf> {
-        self.kernels
-            .iter()
-            .find(|(k, _)| k == kind)
-            .map(|(_, p)| p)
+        self.kernels.iter().find(|(k, _)| k == kind).map(|(_, p)| p)
     }
 
     pub fn loader(&self, kind: &str) -> Option<&PathBuf> {
-        self.loaders
-            .iter()
-            .find(|(k, _)| k == kind)
-            .map(|(_, p)| p)
+        self.loaders.iter().find(|(k, _)| k == kind).map(|(_, p)| p)
     }
 }
 
@@ -111,15 +105,7 @@ fn features_for(kind: &str) -> &'static [&'static str] {
 /// can never confuse two images. `fault*` kinds differ only in the
 /// `ARENA_FAULT` build constant the loader compiles in.
 pub const KINDS: [&str; 9] = [
-    "normal",
-    "qualify",
-    "hang",
-    "panic",
-    "fault0",
-    "fault1",
-    "fault2",
-    "fault3",
-    "fault4",
+    "normal", "qualify", "hang", "panic", "fault0", "fault1", "fault2", "fault3", "fault4",
 ];
 
 /// The kernel build kind a loader kind embeds.
@@ -163,11 +149,7 @@ pub fn case_id(loader_kind: &str) -> &str {
 }
 
 /// Build the kernel for `kind`, returning `(elf path, ms)`.
-pub fn build_kernel(
-    repo: &Path,
-    kind: &str,
-    log: &mut BuildLog,
-) -> Result<PathBuf, String> {
+pub fn build_kernel(repo: &Path, kind: &str, log: &mut BuildLog) -> Result<PathBuf, String> {
     let sha = repo_sha(repo);
     let mut args: Vec<&str> = vec![
         "build",
@@ -247,8 +229,11 @@ pub fn write_kernel_blob(repo: &Path, kind: &str, elf: &Path) -> Result<(), Stri
         kind = kind,
         path = abs.display()
     );
-    sys::write(&repo.join("arena-boot").join("src").join("kernel_blob.rs"), &contents)
-        .map_err(|e| format!("write kernel_blob.rs: {e}"))
+    sys::write(
+        &repo.join("arena-boot").join("src").join("kernel_blob.rs"),
+        &contents,
+    )
+    .map_err(|e| format!("write kernel_blob.rs: {e}"))
 }
 
 /// Build the loader embedding the kernel for `kind`, returning its EFI path.

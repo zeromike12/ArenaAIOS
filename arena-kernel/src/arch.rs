@@ -75,7 +75,9 @@ pub fn read_rflags() -> u64 {
 pub fn read_rsp() -> u64 {
     let v: u64;
     // SAFETY: reading the stack pointer has no side effects.
-    unsafe { core::arch::asm!("mov {}, rsp", out(reg) v, options(nomem, nostack, preserves_flags)) };
+    unsafe {
+        core::arch::asm!("mov {}, rsp", out(reg) v, options(nomem, nostack, preserves_flags))
+    };
     v
 }
 
@@ -83,7 +85,9 @@ pub fn read_rsp() -> u64 {
 pub fn read_cr0() -> u64 {
     let v: u64;
     // SAFETY: privileged read with no side effects.
-    unsafe { core::arch::asm!("mov {}, cr0", out(reg) v, options(nomem, nostack, preserves_flags)) };
+    unsafe {
+        core::arch::asm!("mov {}, cr0", out(reg) v, options(nomem, nostack, preserves_flags))
+    };
     v
 }
 
@@ -91,7 +95,9 @@ pub fn read_cr0() -> u64 {
 pub fn read_cr3() -> u64 {
     let v: u64;
     // SAFETY: privileged read with no side effects.
-    unsafe { core::arch::asm!("mov {}, cr3", out(reg) v, options(nomem, nostack, preserves_flags)) };
+    unsafe {
+        core::arch::asm!("mov {}, cr3", out(reg) v, options(nomem, nostack, preserves_flags))
+    };
     v
 }
 
@@ -99,7 +105,9 @@ pub fn read_cr3() -> u64 {
 pub fn read_cr4() -> u64 {
     let v: u64;
     // SAFETY: privileged read with no side effects.
-    unsafe { core::arch::asm!("mov {}, cr4", out(reg) v, options(nomem, nostack, preserves_flags)) };
+    unsafe {
+        core::arch::asm!("mov {}, cr4", out(reg) v, options(nomem, nostack, preserves_flags))
+    };
     v
 }
 

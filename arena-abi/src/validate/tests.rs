@@ -11,10 +11,10 @@ use crate::elf;
 use crate::handoff::{BootInfo, FramebufferInfo, MemoryDescriptor, SegmentRecord};
 use crate::marker;
 use std::boxed::Box;
+use std::collections::BTreeSet;
 use std::format;
 use std::string::{String, ToString};
 use std::vec;
-use std::collections::BTreeSet;
 use std::vec::Vec;
 
 // ---------------------------------------------------------------------------
@@ -52,14 +52,21 @@ impl Arena {
     fn bytes_mut(&mut self) -> &mut [u8] {
         // SAFETY: reinterpreting a `u64` slice as bytes is always valid.
         unsafe {
-            core::slice::from_raw_parts_mut(self.words.as_mut_ptr() as *mut u8, self.words.len() * 8)
+            core::slice::from_raw_parts_mut(
+                self.words.as_mut_ptr() as *mut u8,
+                self.words.len() * 8,
+            )
         }
     }
 
     fn write<T: Copy>(&mut self, offset: u64, value: &T) {
         let off = offset as usize;
         assert!(off + core::mem::size_of::<T>() <= self.words.len() * 8);
-        assert_eq!(off % core::mem::align_of::<T>(), 0, "fixture write must be aligned");
+        assert_eq!(
+            off % core::mem::align_of::<T>(),
+            0,
+            "fixture write must be aligned"
+        );
         // SAFETY: the arena is large enough (asserted) and the destination is
         // aligned for `T` (asserted); the base is a live `u64` allocation.
         unsafe {
@@ -69,7 +76,11 @@ impl Arena {
 
     fn write_slice<T: Copy>(&mut self, offset: u64, values: &[T]) {
         let off = offset as usize;
-        assert_eq!(off % core::mem::align_of::<T>(), 0, "fixture write must be aligned");
+        assert_eq!(
+            off % core::mem::align_of::<T>(),
+            0,
+            "fixture write must be aligned"
+        );
         assert!(off + values.len() * core::mem::size_of::<T>() <= self.words.len() * 8);
         for (i, v) in values.iter().enumerate() {
             // SAFETY: bounds and alignment asserted above.
@@ -294,7 +305,10 @@ fn rejects_bad_memory_map() {
     );
     expect_err(|i| i.memory_map.entries = 0, HandoffError::BadMemoryMap);
     expect_err(|i| i.memory_map.entries += 3, HandoffError::BadMemoryMap);
-    expect_err(|i| i.memory_map.descriptor_size = 0, HandoffError::BadMemoryMap);
+    expect_err(
+        |i| i.memory_map.descriptor_size = 0,
+        HandoffError::BadMemoryMap,
+    );
     expect_err(
         |i| i.memory_map.descriptor_size = 1 << 20,
         HandoffError::BadMemoryMap,
@@ -428,7 +442,11 @@ fn accepts_the_unaligned_rsdp_ovmf_actually_reports() {
     let mut info = valid_boot_info(&mut arena);
     info.acpi_rsdp_present = 1;
     info.acpi_rsdp = 0x0fb7_e014;
-    assert_eq!(info.acpi_rsdp % 16, 4, "the real value is not 16-byte aligned");
+    assert_eq!(
+        info.acpi_rsdp % 16,
+        4,
+        "the real value is not 16-byte aligned"
+    );
     let v = validate_arena(&arena, &info).expect("unaligned configured RSDP is valid");
     assert!(v.acpi_rsdp_present);
 }
@@ -492,7 +510,10 @@ fn rejects_bad_kernel_image_descriptions() {
 
 #[test]
 fn rejects_bad_hash() {
-    expect_err(|i| i.kernel.image_sha256 = [0; SHA256_SIZE], HandoffError::BadHash);
+    expect_err(
+        |i| i.kernel.image_sha256 = [0; SHA256_SIZE],
+        HandoffError::BadHash,
+    );
 }
 
 #[test]
@@ -530,7 +551,10 @@ fn rejects_underflowing_stack_without_panic() {
 fn rejects_bad_segments() {
     expect_err(|i| i.kernel.segments = 0, HandoffError::BadSegments);
     expect_err(|i| i.kernel.mapped_pages = 0, HandoffError::BadSegments);
-    expect_err(|i| i.kernel.mapped_pages = u16::MAX, HandoffError::BadSegments);
+    expect_err(
+        |i| i.kernel.mapped_pages = u16::MAX,
+        HandoffError::BadSegments,
+    );
     expect_err(
         |i| i.kernel.mapped_pages = i.kernel.mapped_pages.wrapping_add(1),
         HandoffError::BadSegments,
@@ -544,7 +568,10 @@ fn rejects_non_executable_entry_segment() {
     let seg = (arena.base + SEG_OFFSET) as *mut SegmentRecord;
     // SAFETY: test-owned array; only this test aliases it.
     unsafe { (*seg).flags = 6 };
-    assert_eq!(validate_arena(&arena, &info).err(), Some(HandoffError::BadEntry));
+    assert_eq!(
+        validate_arena(&arena, &info).err(),
+        Some(HandoffError::BadEntry)
+    );
 }
 
 #[test]
@@ -562,7 +589,10 @@ fn rejects_overlapping_segment_records() {
             reserved: 0,
         };
     }
-    assert_eq!(validate_arena(&arena, &info).err(), Some(HandoffError::BadSegments));
+    assert_eq!(
+        validate_arena(&arena, &info).err(),
+        Some(HandoffError::BadSegments)
+    );
 }
 
 #[test]

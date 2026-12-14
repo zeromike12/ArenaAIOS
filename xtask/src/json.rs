@@ -449,8 +449,8 @@ impl<'a> Parser<'a> {
                             }
                             let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
                                 .map_err(|_| "bad \\u escape".to_string())?;
-                            let code =
-                                u32::from_str_radix(hex, 16).map_err(|_| "bad \\u hex".to_string())?;
+                            let code = u32::from_str_radix(hex, 16)
+                                .map_err(|_| "bad \\u hex".to_string())?;
                             self.pos += 4;
                             s.push(char::from_u32(code).unwrap_or('\u{fffd}'));
                         }
@@ -463,7 +463,8 @@ impl<'a> Parser<'a> {
                     let len = utf8_len(c);
                     let end = (start + len).min(self.bytes.len());
                     let slice = &self.bytes[start..end];
-                    let part = std::str::from_utf8(slice).map_err(|_| "invalid utf8".to_string())?;
+                    let part =
+                        std::str::from_utf8(slice).map_err(|_| "invalid utf8".to_string())?;
                     s.push_str(part);
                     self.pos = end;
                 }

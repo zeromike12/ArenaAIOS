@@ -20,8 +20,7 @@ use crate::serial;
 use crate::sha256;
 use arena_abi::elf;
 use arena_abi::handoff::{
-    BootInfo, MemoryDescriptor, SegmentRecord, BOOT_INFO_SIZE, ABI_VERSION,
-    FLAG_BOOT_VARIANT_VALID,
+    BootInfo, MemoryDescriptor, SegmentRecord, ABI_VERSION, BOOT_INFO_SIZE, FLAG_BOOT_VARIANT_VALID,
 };
 use arena_abi::marker;
 use arena_abi::validate::{validate, HandoffError};
@@ -263,7 +262,8 @@ fn segment_layout(suite: &mut Suite, info: &BootInfo) {
             executable_entry = true;
         }
     }
-    let ok = n >= 1 && n <= elf::LOADER_MAX_SEGMENTS as u64 && executable_entry && total <= k.image_size;
+    let ok =
+        n >= 1 && n <= elf::LOADER_MAX_SEGMENTS as u64 && executable_entry && total <= k.image_size;
     suite.check(
         ok,
         if ok {

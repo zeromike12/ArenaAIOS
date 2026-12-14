@@ -89,7 +89,11 @@ struct BuildOutput {
     purity: Vec<String>,
 }
 
-fn do_build(repo: &Path, full: bool, timings: &mut Vec<TimingSample>) -> Result<BuildOutput, String> {
+fn do_build(
+    repo: &Path,
+    full: bool,
+    timings: &mut Vec<TimingSample>,
+) -> Result<BuildOutput, String> {
     let mut log = BuildLog::default();
     let mut purity_notes = Vec::new();
 
@@ -146,8 +150,14 @@ fn do_build(repo: &Path, full: bool, timings: &mut Vec<TimingSample>) -> Result<
     let pl = purity::check_production_loader(repo);
     // Record *what* was audited, not just the verdict: a passing purity check
     // is only meaningful if it names the file it read.
-    purity_notes.push(format!("purity kernel: ok={} files={:?}", pk.ok, pk.checked));
-    purity_notes.push(format!("purity loader: ok={} files={:?}", pl.ok, pl.checked));
+    purity_notes.push(format!(
+        "purity kernel: ok={} files={:?}",
+        pk.ok, pk.checked
+    ));
+    purity_notes.push(format!(
+        "purity loader: ok={} files={:?}",
+        pl.ok, pl.checked
+    ));
     if !pk.ok || !pl.ok {
         return Err(format!(
             "product purity check failed: {:?} {:?}",
@@ -167,13 +177,19 @@ fn do_build(repo: &Path, full: bool, timings: &mut Vec<TimingSample>) -> Result<
             let k = artifacts.kernel(kind).ok_or_else(|| {
                 format!("internal: kernel for kind {kind} missing from the artifact set")
             })?;
-            purity_notes.push(format!("kernel-{kind}: {}", build::check_kernel_elf(k)?.join(" ")));
+            purity_notes.push(format!(
+                "kernel-{kind}: {}",
+                build::check_kernel_elf(k)?.join(" ")
+            ));
         }
         for kind in build::KINDS {
             let l = artifacts.loader(kind).ok_or_else(|| {
                 format!("internal: loader for kind {kind} missing from the artifact set")
             })?;
-            purity_notes.push(format!("loader-{kind}: {}", build::check_loader_pe(l)?.join(" ")));
+            purity_notes.push(format!(
+                "loader-{kind}: {}",
+                build::check_loader_pe(l)?.join(" ")
+            ));
         }
     }
 
@@ -226,7 +242,10 @@ pub fn run(args: &[String]) -> u8 {
     let image = get_flag(args, "--image").unwrap_or_else(|| "arenaos.img".into());
     let loader = build::loader_path(&repo, "normal");
     if !loader.is_file() {
-        eprintln!("run: product loader not built ({}) — run `cargo xtask build`", loader.display());
+        eprintln!(
+            "run: product loader not built ({}) — run `cargo xtask build`",
+            loader.display()
+        );
         return 1;
     }
     let dir = artifact_dir(&repo, "run");
@@ -239,7 +258,12 @@ pub fn run(args: &[String]) -> u8 {
     };
     match vm::boot(&plan, &dir) {
         Ok(o) => {
-            println!("[run] qemu status {} after {} ms ({})", o.qemu_status, o.duration_ms, if o.timed_out { "timeout" } else { "exited" });
+            println!(
+                "[run] qemu status {} after {} ms ({})",
+                o.qemu_status,
+                o.duration_ms,
+                if o.timed_out { "timeout" } else { "exited" }
+            );
             println!("[run] serial: {}", o.serial_path.display());
             print!("{}", o.serial);
             // A normal product boot is never terminated by the guest: it must
@@ -247,11 +271,16 @@ pub fn run(args: &[String]) -> u8 {
             let verdict = classify::classify(&classify::phase_cases()[1], o.qemu_status, &o.serial);
             match verdict.classification {
                 Classification::Pass => {
-                    println!("[run] product boot: PASS (resident kernel, test-only markers absent)");
+                    println!(
+                        "[run] product boot: PASS (resident kernel, test-only markers absent)"
+                    );
                     0
                 }
                 _ => {
-                    eprintln!("[run] product boot: UNEXPECTED: {}", verdict.reasons.join("; "));
+                    eprintln!(
+                        "[run] product boot: UNEXPECTED: {}",
+                        verdict.reasons.join("; ")
+                    );
                     1
                 }
             }
@@ -280,7 +309,9 @@ pub fn test(args: &[String]) -> u8 {
             3
         }
         other => {
-            eprintln!("test: unknown or missing --lane {other:?}; expected quick|guest|phase|release");
+            eprintln!(
+                "test: unknown or missing --lane {other:?}; expected quick|guest|phase|release"
+            );
             2
         }
     }
@@ -328,7 +359,9 @@ fn lane_quick(repo: &Path) -> u8 {
     write_timings(&dir, &timings, ms);
     let _ = std::fs::write(dir.join("verify.sh"), VERIFY_SH);
     if ms > BUDGET_QUICK_MS {
-        reasons.push(format!("quick lane exceeded {BUDGET_QUICK_MS} ms budget (took {ms} ms)"));
+        reasons.push(format!(
+            "quick lane exceeded {BUDGET_QUICK_MS} ms budget (took {ms} ms)"
+        ));
     }
     finish_lane(&dir, "P00", "quick", &reasons, &timings, ms)
 }
@@ -353,7 +386,13 @@ fn lane_guest(repo: &Path) -> u8 {
     let specs = classify::phase_cases();
     let spec = match specs.into_iter().next() {
         Some(s) => s,
-        None => return fail_lane(&dir, "guest", vec!["no qualification case configured".into()]),
+        None => {
+            return fail_lane(
+                &dir,
+                "guest",
+                vec!["no qualification case configured".into()],
+            )
+        }
     };
     let loader = match artifacts.loader("qualify") {
         Some(l) => l.clone(),
@@ -380,13 +419,18 @@ fn lane_guest(repo: &Path) -> u8 {
         ms: rec.duration_ms,
     });
     if rec.verdict.classification != Classification::Pass {
-        reasons.push(format!("qualification boot: {}", rec.verdict.reasons.join("; ")));
+        reasons.push(format!(
+            "qualification boot: {}",
+            rec.verdict.reasons.join("; ")
+        ));
     }
     let ms = start.elapsed().as_millis();
     write_timings(&dir, &timings, ms);
     let _ = std::fs::write(dir.join("verify.sh"), VERIFY_SH);
     if ms > BUDGET_GUEST_MS {
-        reasons.push(format!("guest lane exceeded {BUDGET_GUEST_MS} ms budget (took {ms} ms)"));
+        reasons.push(format!(
+            "guest lane exceeded {BUDGET_GUEST_MS} ms budget (took {ms} ms)"
+        ));
     }
     finish_lane(&dir, "P00", "guest", &reasons, &timings, ms)
 }
@@ -445,7 +489,16 @@ fn lane_phase(repo: &Path, mode: &str, archive: bool) -> u8 {
                         .collect(),
                 ),
             )
-            .set("purity", Json::Arr(build_out.purity.iter().map(|s| Json::str(s.clone())).collect()))
+            .set(
+                "purity",
+                Json::Arr(
+                    build_out
+                        .purity
+                        .iter()
+                        .map(|s| Json::str(s.clone()))
+                        .collect(),
+                ),
+            )
             .pretty(),
     );
 
@@ -547,13 +600,17 @@ fn lane_phase(repo: &Path, mode: &str, archive: bool) -> u8 {
     }
 
     if ms > BUDGET_PHASE_MS {
-        reasons.push(format!("phase lane exceeded {BUDGET_PHASE_MS} ms (took {ms} ms)"));
+        reasons.push(format!(
+            "phase lane exceeded {BUDGET_PHASE_MS} ms (took {ms} ms)"
+        ));
     }
 
     let mut environment_gaps = Vec::new();
     if !Path::new("/dev/kvm").exists() {
-        environment_gaps
-            .push("KVM absent on host: TCG evidence only; not hardware proof (accepted for P00)".to_string());
+        environment_gaps.push(
+            "KVM absent on host: TCG evidence only; not hardware proof (accepted for P00)"
+                .to_string(),
+        );
     }
     if std::env::var_os("GITHUB_ACTIONS").is_none() {
         environment_gaps.push("local runner: evidence produced outside CI".to_string());
@@ -667,7 +724,6 @@ pub fn selftest() -> u8 {
 
 pub const VERIFY_SH: &str = "#!/usr/bin/env bash\n# ArenaOS archive verification (shipped inside every phase archive).\n#\n# Independent check of the archive it lives in:\n#   1. every file matches artifact-hashes.sha256;\n#   2. summary.json says PASS and lists exactly the expected cases;\n#   3. each case's classification equals the expectation encoded in\n#      expected-cases.json, which the runner writes from the same classifier\n#      the gate uses (no hand-maintained table here).\n#\n# It deliberately does not import any arenaos code: a reviewer can run it on\n# any machine with bash, coreutils and python3.\nset -euo pipefail\ncd \"$(dirname \"$0\")\"\n\necho \"[verify] manifest: $(wc -l < artifact-hashes.sha256) entries\"\nsha256sum -c --quiet artifact-hashes.sha256\necho \"[verify] MANIFEST OK\"\n\npython3 - <<'PYEOF'\nimport json, sys\n\ndef fail(msg):\n    print(\"[verify] FAIL:\", msg)\n    sys.exit(1)\n\ndef load(path):\n    try:\n        with open(path) as h:\n            return json.load(h)\n    except OSError as exc:\n        fail(\"cannot read %s: %s\" % (path, exc))\n    except ValueError as exc:\n        fail(\"invalid JSON in %s: %s\" % (path, exc))\n\nsummary = load(\"summary.json\")\nexpected = load(\"expected-cases.json\")\n\nif summary.get(\"overall\") != \"PASS\":\n    print(\"[verify] FAIL: overall =\", summary.get(\"overall\"))\n    for r in summary.get(\"failure_reasons\", []):\n        print(\"  -\", r)\n    sys.exit(1)\n\nif not summary.get(\"commit_sha\") or len(summary[\"commit_sha\"]) < 40:\n    fail(\"summary commit_sha is not a full commit id\")\n\ncases = summary.get(\"cases\", [])\nif not cases:\n    fail(\"no cases in summary\")\n\nobserved = {}\nfor c in cases:\n    cid = c.get(\"id\")\n    if cid in observed:\n        fail(\"duplicate case id in summary: %s\" % cid)\n    observed[cid] = c\n\nwant = {c[\"id\"]: c for c in expected.get(\"cases\", [])}\nif not want:\n    fail(\"expected-cases.json lists no cases\")\n\nfor cid, spec in want.items():\n    if cid not in observed:\n        fail(\"missing case in summary: %s\" % cid)\n    got = observed[cid]\n    if got.get(\"classification\") != spec[\"classification\"]:\n        fail(\"case %s classification %r != expected %r\"\n             % (cid, got.get(\"classification\"), spec[\"classification\"]))\n    if got.get(\"family\") != spec[\"family\"]:\n        fail(\"case %s family %r != expected %r\"\n             % (cid, got.get(\"family\"), spec[\"family\"]))\n    if spec[\"classification\"] == \"UNEXPECTED\":\n        fail(\"expected-cases.json contains an UNEXPECTED case: %s\" % cid)\n\nfor cid in observed:\n    if cid not in want:\n        fail(\"unexpected case in summary: %s\" % cid)\n\nprint(\"[verify] SUMMARY OK: phase=%s commit=%s cases=%d\"\n      % (summary.get(\"phase\"), summary.get(\"commit_sha\")[:12], len(cases)))\nprint(\"[verify] RESULT: archive verified\")\nPYEOF\n";
 
-
 /// Loader kind that carries the corruption for a fault case id.
 ///
 /// One loader per corruption, so a fault case can only pass on an image that
@@ -746,7 +802,10 @@ fn fail_lane(dir: &Path, lane: &str, reasons: Vec<String>) -> u8 {
             .set("phase", "P00")
             .set("mode", lane)
             .set("overall", "FAIL")
-            .set("failure_reasons", Json::Arr(reasons.iter().map(|r| Json::str(r.clone())).collect()))
+            .set(
+                "failure_reasons",
+                Json::Arr(reasons.iter().map(|r| Json::str(r.clone())).collect()),
+            )
             .pretty(),
     );
     for r in &reasons {
@@ -780,7 +839,11 @@ fn finish_lane(
             Json::Arr(
                 timings
                     .iter()
-                    .map(|t| Json::obj().set("label", t.label.clone()).set("ms", t.ms as u64))
+                    .map(|t| {
+                        Json::obj()
+                            .set("label", t.label.clone())
+                            .set("ms", t.ms as u64)
+                    })
                     .collect(),
             ),
         );

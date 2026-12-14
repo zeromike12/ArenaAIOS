@@ -158,8 +158,13 @@ pub struct BootServices {
     pub restore_tpl: *mut core::ffi::c_void,
     pub allocate_pages: unsafe extern "efiapi" fn(u32, u32, usize, *mut u64) -> usize,
     pub free_pages: unsafe extern "efiapi" fn(u64, usize) -> usize,
-    pub get_memory_map:
-        unsafe extern "efiapi" fn(*mut usize, *mut EfiMemoryDescriptor, *mut usize, *mut usize, *mut u32) -> usize,
+    pub get_memory_map: unsafe extern "efiapi" fn(
+        *mut usize,
+        *mut EfiMemoryDescriptor,
+        *mut usize,
+        *mut usize,
+        *mut u32,
+    ) -> usize,
     pub allocate_pool: *mut core::ffi::c_void,
     pub free_pool: *mut core::ffi::c_void,
     pub create_event: *mut core::ffi::c_void,
@@ -171,8 +176,11 @@ pub struct BootServices {
     pub install_protocol_interface: *mut core::ffi::c_void,
     pub reinstall_protocol_interface: *mut core::ffi::c_void,
     pub uninstall_protocol_interface: *mut core::ffi::c_void,
-    pub handle_protocol:
-        unsafe extern "efiapi" fn(*mut core::ffi::c_void, *const Guid, *mut *mut core::ffi::c_void) -> usize,
+    pub handle_protocol: unsafe extern "efiapi" fn(
+        *mut core::ffi::c_void,
+        *const Guid,
+        *mut *mut core::ffi::c_void,
+    ) -> usize,
     pub reserved: *mut core::ffi::c_void,
     pub register_protocol_notify: *mut core::ffi::c_void,
     pub locate_handle: *mut core::ffi::c_void,
@@ -193,8 +201,11 @@ pub struct BootServices {
     pub open_protocol_information: *mut core::ffi::c_void,
     pub protocols_per_handle: *mut core::ffi::c_void,
     pub locate_handle_buffer: *mut core::ffi::c_void,
-    pub locate_protocol:
-        unsafe extern "efiapi" fn(*const Guid, *mut core::ffi::c_void, *mut *mut core::ffi::c_void) -> usize,
+    pub locate_protocol: unsafe extern "efiapi" fn(
+        *const Guid,
+        *mut core::ffi::c_void,
+        *mut *mut core::ffi::c_void,
+    ) -> usize,
     pub install_multiple_protocol_interfaces: *mut core::ffi::c_void,
     pub uninstall_multiple_protocol_interfaces: *mut core::ffi::c_void,
     pub calculate_crc32: *mut core::ffi::c_void,

@@ -115,7 +115,11 @@ fn case_json(rec: &CaseRecord) -> Json {
     let family = family_name(&rec.spec.family);
     let mut guest = Vec::new();
     for (name, verdict) in &rec.verdict.guest_cases {
-        guest.push(Json::obj().set("id", name.clone()).set("verdict", verdict.clone()));
+        guest.push(
+            Json::obj()
+                .set("id", name.clone())
+                .set("verdict", verdict.clone()),
+        );
     }
     let mut markers = Json::obj();
     for (k, v) in &rec.verdict.markers {
@@ -143,18 +147,19 @@ fn case_json(rec: &CaseRecord) -> Json {
     // QEMU's own diagnostics, when it produced any: an empty serial plus a
     // QEMU error is a completely different failure from an empty serial with
     // silent QEMU, and only the latter implicates the image.
-    let qemu_stderr = std::fs::read_to_string(
-        rec.serial_path.with_file_name(format!(
+    let qemu_stderr = std::fs::read_to_string(rec.serial_path.with_file_name(format!(
             "{}.qemu.stderr.log",
             rec.serial_path
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("unknown")
-        )),
-    )
+        )))
     .unwrap_or_default();
     let stderr_tail: String = {
-        let lines: Vec<&str> = qemu_stderr.lines().filter(|l| !l.trim().is_empty()).collect();
+        let lines: Vec<&str> = qemu_stderr
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .collect();
         let start = lines.len().saturating_sub(6);
         lines[start..].join(" | ")
     };
@@ -178,7 +183,13 @@ fn case_json(rec: &CaseRecord) -> Json {
         .set("markers", markers)
         .set(
             "reasons",
-            Json::Arr(rec.verdict.reasons.iter().map(|r| Json::str(r.clone())).collect()),
+            Json::Arr(
+                rec.verdict
+                    .reasons
+                    .iter()
+                    .map(|r| Json::str(r.clone()))
+                    .collect(),
+            ),
         )
 }
 
@@ -270,10 +281,11 @@ impl RunReport {
                 .set("machine", self.machine.clone())
                 .set("firmware_path", self.firmware_path.clone());
             sys::write(&path, &rec.pretty()).map_err(|e| e.to_string())?;
-            index.push(Json::obj().set("id", c.spec.id.clone()).set(
-                "receipt",
-                format!("receipts/{}.json", c.spec.id),
-            ));
+            index.push(
+                Json::obj()
+                    .set("id", c.spec.id.clone())
+                    .set("receipt", format!("receipts/{}.json", c.spec.id)),
+            );
         }
         // If two records share an id this overwrites, so the duplicate is
         // visible in the written set *and* previously recorded as a reason.
@@ -383,14 +395,23 @@ impl RunReport {
     /// Render the human-readable REPORT.md for the archive.
     pub fn report_markdown(&self, expected: &[CaseSpec]) -> String {
         let mut s = String::new();
-        s.push_str(&format!("# ArenaOS {} — {} qualification report\n\n", self.phase, self.mode));
+        s.push_str(&format!(
+            "# ArenaOS {} — {} qualification report\n\n",
+            self.phase, self.mode
+        ));
         s.push_str(&format!("- commit: `{}`\n", self.commit_sha));
         s.push_str(&format!("- dirty tree: {}\n", self.dirty));
         s.push_str(&format!("- started (UTC): {}\n", self.start_utc));
         s.push_str(&format!("- duration: {} ms\n", self.duration_ms));
-        s.push_str(&format!("- backend: {} (requested {})\n", self.backend_actual, self.backend_requested));
+        s.push_str(&format!(
+            "- backend: {} (requested {})\n",
+            self.backend_actual, self.backend_requested
+        ));
         s.push_str(&format!("- machine: {}\n", self.machine));
-        s.push_str(&format!("- firmware: {} sha256={}\n\n", self.firmware_path, self.firmware_sha256));
+        s.push_str(&format!(
+            "- firmware: {} sha256={}\n\n",
+            self.firmware_path, self.firmware_sha256
+        ));
         s.push_str("## Cases\n\n| id | family | expected status | actual | classification | duration ms |\n|---|---|---:|---:|---|---:|\n");
         for c in &self.cases {
             let family = match &c.spec.family {
@@ -427,7 +448,10 @@ impl RunReport {
             }
         }
         let reasons = self.gate_reasons(expected);
-        s.push_str(&format!("\n## Verdict\n\n{}\n", if reasons.is_empty() { "PASS" } else { "FAIL" }));
+        s.push_str(&format!(
+            "\n## Verdict\n\n{}\n",
+            if reasons.is_empty() { "PASS" } else { "FAIL" }
+        ));
         for r in &reasons {
             s.push_str(&format!("- {r}\n"));
         }

@@ -117,13 +117,11 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 
 /// Symbols must not be present in the production kernel.
 fn has_symbol(path: &Path, name: &str) -> bool {
-    let r = sys::run(
-        "readelf",
-        &["-sW", &path.display().to_string()],
-        None,
-        &[],
-    );
-    r.success() && r.stdout.lines().any(|l| l.split_whitespace().any(|f| f == name))
+    let r = sys::run("readelf", &["-sW", &path.display().to_string()], None, &[]);
+    r.success()
+        && r.stdout
+            .lines()
+            .any(|l| l.split_whitespace().any(|f| f == name))
 }
 
 /// Check the production kernel for test-only leakage.
@@ -134,7 +132,11 @@ pub fn check_production_kernel(repo: &Path) -> PurityReport {
         "production kernel",
     );
     // Exact emitted literals, in addition to the bare marker names.
-    let extra = check_absent(&kernel_path(repo, "normal"), &FORBIDDEN_KERNEL_LINES, "production kernel");
+    let extra = check_absent(
+        &kernel_path(repo, "normal"),
+        &FORBIDDEN_KERNEL_LINES,
+        "production kernel",
+    );
     report.problems.extend(extra.problems);
     report.ok = report.ok && extra.ok;
     let path = kernel_path(repo, "normal");
@@ -212,7 +214,9 @@ pub fn check_qualification_kernel(repo: &Path) -> PurityReport {
     // different bugs and were previously indistinguishable.
     if !report.ok {
         if let Ok(bytes) = std::fs::read(&path) {
-            report.problems.push(format!("diagnostic: file {} bytes", bytes.len()));
+            report
+                .problems
+                .push(format!("diagnostic: file {} bytes", bytes.len()));
             for marker_name in [
                 "ARENAOS-TEST-BEGIN",
                 "ARENAOS-TEST-PASS",
@@ -267,7 +271,9 @@ fn check_absent(path: &Path, forbidden: &[&'static str], what: &str) -> PurityRe
         Ok(b) => b,
         Err(e) => {
             report.ok = false;
-            report.problems.push(format!("read {}: {e}", path.display()));
+            report
+                .problems
+                .push(format!("read {}: {e}", path.display()));
             return report;
         }
     };

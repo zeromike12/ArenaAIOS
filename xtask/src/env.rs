@@ -40,7 +40,10 @@ impl Doctor {
         if self.missing.is_empty() {
             s.push_str("doctor_result=OK\n");
         } else {
-            s.push_str(&format!("doctor_result=MISSING:{}\n", self.missing.join(" ")));
+            s.push_str(&format!(
+                "doctor_result=MISSING:{}\n",
+                self.missing.join(" ")
+            ));
         }
         s
     }
@@ -128,9 +131,11 @@ pub fn inspect(repo: &Path) -> Doctor {
         std::fs::read_to_string("/etc/os-release")
             .ok()
             .and_then(|s| {
-                s.lines()
-                    .find(|l| l.starts_with("PRETTY_NAME="))
-                    .map(|l| l.trim_start_matches("PRETTY_NAME=").trim_matches('"').to_string())
+                s.lines().find(|l| l.starts_with("PRETTY_NAME=")).map(|l| {
+                    l.trim_start_matches("PRETTY_NAME=")
+                        .trim_matches('"')
+                        .to_string()
+                })
             })
             .unwrap_or_else(|| "unknown".into()),
     );
@@ -146,7 +151,10 @@ pub fn inspect(repo: &Path) -> Doctor {
     }
     if let Ok(mem) = std::fs::read_to_string("/proc/meminfo") {
         if let Some(line) = mem.lines().find(|l| l.starts_with("MemTotal:")) {
-            d.fact("host_mem", line.trim_start_matches("MemTotal:").trim().to_string());
+            d.fact(
+                "host_mem",
+                line.trim_start_matches("MemTotal:").trim().to_string(),
+            );
         }
     }
 
@@ -182,7 +190,10 @@ pub fn inspect(repo: &Path) -> Doctor {
         let r = sys::run("rustup", &["toolchain", "list"], Some(repo), &[]);
         d.fact("rustup_toolchains", r.stdout.trim().replace('\n', ","));
     } else {
-        d.fact("rustup", "not installed (any cargo >= pinned version works)");
+        d.fact(
+            "rustup",
+            "not installed (any cargo >= pinned version works)",
+        );
     }
     if let Some(v) = sys::version_of("rustc", &["--version"]) {
         d.fact("rustc", v);
@@ -196,7 +207,14 @@ pub fn inspect(repo: &Path) -> Doctor {
     for target in [KERNEL_TARGET, BOOT_TARGET] {
         let r = sys::run(
             "rustc",
-            &["--print", "target-spec-json", "-Z", "unstable-options", "--target", target],
+            &[
+                "--print",
+                "target-spec-json",
+                "-Z",
+                "unstable-options",
+                "--target",
+                target,
+            ],
             None,
             &[],
         );
@@ -222,7 +240,10 @@ pub fn inspect(repo: &Path) -> Doctor {
     }
     for comp in ["rustfmt", "clippy"] {
         let ok = sys::version_of("cargo", &[comp, "--version"]).is_some();
-        d.fact(&format!("component_{comp}"), if ok { "installed" } else { "MISSING" });
+        d.fact(
+            &format!("component_{comp}"),
+            if ok { "installed" } else { "MISSING" },
+        );
         if !ok {
             d.miss(&format!("component:{comp}"));
         }
@@ -269,10 +290,7 @@ pub fn inspect(repo: &Path) -> Doctor {
     d.fact("backend_selected", "tcg");
 
     // ---- image tools ------------------------------------------------------
-    for (tool, pkg) in [
-        ("mkfs.vfat", "dosfstools"),
-        ("mcopy", "mtools"),
-    ] {
+    for (tool, pkg) in [("mkfs.vfat", "dosfstools"), ("mcopy", "mtools")] {
         if sys::have(tool) {
             d.fact(&format!("tool_{tool}"), "installed");
         } else {
@@ -291,13 +309,15 @@ pub fn inspect(repo: &Path) -> Doctor {
     }
 
     // ---- installed package versions (Debian/Ubuntu) ----------------------
-    for pkg in ["qemu-system-x86", "ovmf", "mtools", "dosfstools", "binutils", "file"] {
-        let r = sys::run(
-            "dpkg-query",
-            &["-W", "-f=${Version}", pkg],
-            None,
-            &[],
-        );
+    for pkg in [
+        "qemu-system-x86",
+        "ovmf",
+        "mtools",
+        "dosfstools",
+        "binutils",
+        "file",
+    ] {
+        let r = sys::run("dpkg-query", &["-W", "-f=${Version}", pkg], None, &[]);
         let key = format!("pkg_{}", pkg.replace('-', "_"));
         if r.success() && !r.stdout.trim().is_empty() {
             d.fact(&key, r.stdout.trim().to_string());

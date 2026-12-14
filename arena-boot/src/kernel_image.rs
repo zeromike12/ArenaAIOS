@@ -53,12 +53,16 @@ pub struct ParsedKernel<'a> {
 }
 
 fn read_u16(bytes: &[u8], off: usize) -> Result<u16, LoadError> {
-    let s = bytes.get(off..off + 2).ok_or(LoadError::ProgramHeadersOutOfFile)?;
+    let s = bytes
+        .get(off..off + 2)
+        .ok_or(LoadError::ProgramHeadersOutOfFile)?;
     Ok(u16::from_le_bytes([s[0], s[1]]))
 }
 
 fn read_u32(bytes: &[u8], off: usize) -> Result<u32, LoadError> {
-    let s = bytes.get(off..off + 4).ok_or(LoadError::ProgramHeadersOutOfFile)?;
+    let s = bytes
+        .get(off..off + 4)
+        .ok_or(LoadError::ProgramHeadersOutOfFile)?;
     Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
