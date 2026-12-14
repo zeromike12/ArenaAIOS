@@ -9,6 +9,9 @@ name: Format (developer aid)
 # tree changed, commits and pushes to the same branch. It is deleted before
 # the P00 review.
 on:
+  push:
+    branches:
+      - 'arena/**'
   workflow_dispatch:
 
 permissions:
