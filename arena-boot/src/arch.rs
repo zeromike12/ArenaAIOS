@@ -136,21 +136,20 @@ pub fn read_rsp() -> u64 {
 /// must have completed `ExitBootServices` successfully: after this call the
 /// loader must never touch firmware services again.
 pub unsafe fn jump_to_kernel(entry: u64, handoff: u64, stack_top: u64) -> ! {
-    // SAFETY: contract delegated to the caller; the asm block performs only
-    // register writes, a stack switch and an indirect jump, and it never
-    // returns (`options(noreturn)`).
-    // The entry address is loaded into `rax` as the *last* step before the
-    // jump, from a register the zeroing below cannot touch.
+    // Registers are pinned because every instruction below clears a set of
+    // them: with `in(reg)` the allocator may put an input in a register that
+    // is cleared before it is read, turning the jump target (or the stack
+    // pointer, or the handoff address) into zero.
     //
-    // This ordering is the whole point. With `in(reg)` the allocator is free
-    // to put `entry` in, say, `r8`, and the `xor r8, r8` two lines later then
-    // turns the jump target into 0 — a triple fault with no serial output
-    // whatsoever, which is indistinguishable from a hung kernel. Pinning the
-    // target in `r9` (not cleared here) and loading `rax` only at the end
-    // makes the sequence correct by construction rather than by luck.
+    // * `rsi` carries the stack top and is read *first*, before `esi` is
+    //   cleared;
+    // * `rdi` already holds the handoff in the SysV argument position, so it
+    //   is constrained rather than moved;
+    // * `r9` carries the entry and is never cleared;
+    // * `rax` is loaded from `r9` immediately before the indirect jump.
     unsafe {
         core::arch::asm!(
-            "mov rsp, {stack}",
+            "mov rsp, rsi",
             "xor ebx, ebx",
             "xor ecx, ecx",
             "xor edx, edx",
@@ -165,8 +164,8 @@ pub unsafe fn jump_to_kernel(entry: u64, handoff: u64, stack_top: u64) -> ! {
             "xor r15, r15",
             "mov rax, r9",
             "jmp rax",
-            stack = in("rsi") stack_top,
-            handoff = in("rdi") handoff,
+            in("rsi") stack_top,
+            in("rdi") handoff,
             in("r9") entry,
             options(noreturn, nostack)
         );
