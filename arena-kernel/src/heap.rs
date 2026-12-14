@@ -2,11 +2,13 @@
 //!
 //! # Design summary (ADR-0008)
 //!
-//! * Operates strictly inside a caller-owned contiguous byte slice
-//!   `&mut [u8]` backed by mapped, owned physical frames (`RW + NX`, flanked by
-//!   unmapped lower and upper guard pages in the kernel virtual address space).
+//! * Operates over a range-scoped [`HeapMemory`] abstraction backed by mapped,
+//!   owned physical frames (`RW + NX`, flanked by unmapped lower and upper
+//!   guard pages in the kernel virtual address space). The allocator NEVER
+//!   requires or constructs a whole-heap `&mut [u8]` slice that could alias
+//!   live allocations returned to callers.
 //! * Intrusive 32-byte boundary-tag block headers stored in little-endian wire
-//!   format at 16-byte-aligned offsets inside the slice:
+//!   format at 16-byte-aligned offsets:
 //!   - `magic: u64` (`MAGIC_FREE` or `MAGIC_ALLOC`) — detects corruption and
 //!     double frees;
 //!   - `block_size: u64` — total block byte length including this 32-byte header;
@@ -19,8 +21,8 @@
 //!   before the aligned payload at `payload_off - HEADER_SIZE`).
 //! * Performs immediate forward + backward coalescing on deallocation and
 //!   zero-fills freed payload bytes before returning them to the free pool.
-//! * Single-CPU (`-smp 1`): callers in `heap_runtime` guard access with a
-//!   non-reentrant critical-section check; interrupt/trap handlers MUST NOT
+//! * Single-CPU (`-smp 1`): callers in `mm` guard access with interrupt masking
+//!   and a non-reentrant critical-section latch; interrupt/trap handlers MUST NOT
 //!   allocate from the heap.
 
 /// Minimum alignment of every block header and payload (16 bytes).
@@ -87,6 +89,41 @@ pub struct HeapStats {
     pub block_count: usize,
 }
 
+/// Range-scoped byte-access abstraction for the bounded kernel heap backing
+/// region.
+///
+/// # Rust aliasing contract
+///
+/// Production implementations MUST NOT construct a Rust slice (`&[u8]` or
+/// `&mut [u8]`) spanning the whole heap while allocations are live, because
+/// callers may concurrently hold `&mut` references to disjoint allocated
+/// payloads. Instead, each method accesses **only** the exact requested
+/// `[off, off + len)` subrange:
+///
+/// * 32-byte intrusive block headers (`[hdr_off, hdr_off + HEADER_SIZE)`),
+///   which are strictly disjoint from every live caller payload; and
+/// * unowned/free payload ranges (during `init`, payload zeroing before an
+///   allocation pointer is returned, and payload zeroing during `dealloc` after
+///   the caller has surrendered ownership).
+pub trait HeapMemory {
+    /// Total byte span of the heap backing region.
+    fn len(&self) -> usize;
+
+    /// True if the backing region has zero length.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Read `dst.len()` bytes from `[off, off + dst.len())` into `dst`.
+    fn read_bytes(&self, off: usize, dst: &mut [u8]) -> Result<(), HeapError>;
+
+    /// Write `src` into `[off, off + src.len())`.
+    fn write_bytes(&mut self, off: usize, src: &[u8]) -> Result<(), HeapError>;
+
+    /// Zero-fill `[off, off + len)`.
+    fn zero_range(&mut self, off: usize, len: usize) -> Result<(), HeapError>;
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Header {
     magic: u64,
@@ -97,14 +134,15 @@ struct Header {
 }
 
 impl Header {
-    fn read(buf: &[u8], off: usize) -> Result<Self, HeapError> {
+    fn read<M: HeapMemory + ?Sized>(mem: &M, off: usize) -> Result<Self, HeapError> {
         let end = off
             .checked_add(HEADER_SIZE)
             .ok_or(HeapError::CorruptMetadata)?;
-        if end > buf.len() || !off.is_multiple_of(MIN_BLOCK_ALIGN) {
+        if end > mem.len() || !off.is_multiple_of(MIN_BLOCK_ALIGN) {
             return Err(HeapError::CorruptMetadata);
         }
-        let s = &buf[off..end];
+        let mut s = [0u8; HEADER_SIZE];
+        mem.read_bytes(off, &mut s)?;
         let magic = u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
         let block_size = usize::try_from(u64::from_le_bytes([
             s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15],
@@ -125,27 +163,28 @@ impl Header {
         })
     }
 
-    fn write(self, buf: &mut [u8], off: usize) -> Result<(), HeapError> {
+    fn write<M: HeapMemory + ?Sized>(self, mem: &mut M, off: usize) -> Result<(), HeapError> {
         let end = off
             .checked_add(HEADER_SIZE)
             .ok_or(HeapError::CorruptMetadata)?;
-        if end > buf.len() || !off.is_multiple_of(MIN_BLOCK_ALIGN) {
+        if end > mem.len() || !off.is_multiple_of(MIN_BLOCK_ALIGN) {
             return Err(HeapError::CorruptMetadata);
         }
-        let s = &mut buf[off..end];
+        let mut s = [0u8; HEADER_SIZE];
         s[0..8].copy_from_slice(&self.magic.to_le_bytes());
         s[8..16].copy_from_slice(&(self.block_size as u64).to_le_bytes());
         s[16..24].copy_from_slice(&(self.prev_size as u64).to_le_bytes());
         s[24..28].copy_from_slice(&self.req_size.to_le_bytes());
         s[28..32].copy_from_slice(&self.req_align.to_le_bytes());
-        Ok(())
+        mem.write_bytes(off, &s)
     }
 }
 
-/// Pure metadata tracker for a bounded slice-backed kernel heap.
+/// Pure metadata tracker for a bounded kernel heap backed by [`HeapMemory`].
 ///
-/// The backing mapped slice `&mut [u8]` is supplied to every operation so the
-/// core allocator contains zero `unsafe` and is host-testable directly.
+/// The range-scoped [`HeapMemory`] implementation is passed to every operation
+/// so the core allocator contains zero `unsafe`, never aliases live caller
+/// payloads with a whole-heap slice, and is host-testable directly.
 #[derive(Clone, Copy, Debug)]
 pub struct BoundedHeap {
     base_addr: usize,
@@ -155,20 +194,20 @@ pub struct BoundedHeap {
 }
 
 impl BoundedHeap {
-    /// Initialize a fresh bounded heap over `buf` whose virtual start address
+    /// Initialize a fresh bounded heap over `mem` whose virtual start address
     /// is `base_addr`.
     ///
-    /// Both `base_addr` and `buf.len()` must be aligned to [`MIN_BLOCK_ALIGN`]
-    /// and `buf.len() >= MIN_SPLIT_BLOCK`.
-    pub fn init(base_addr: usize, buf: &mut [u8]) -> Result<Self, HeapError> {
-        let len = buf.len();
+    /// Both `base_addr` and `mem.len()` must be aligned to [`MIN_BLOCK_ALIGN`]
+    /// and `mem.len() >= MIN_SPLIT_BLOCK`.
+    pub fn init<M: HeapMemory + ?Sized>(base_addr: usize, mem: &mut M) -> Result<Self, HeapError> {
+        let len = mem.len();
         if !base_addr.is_multiple_of(MIN_BLOCK_ALIGN)
             || !len.is_multiple_of(MIN_BLOCK_ALIGN)
             || len < MIN_SPLIT_BLOCK
         {
             return Err(HeapError::InvalidRegion);
         }
-        buf.fill(0);
+        mem.zero_range(0, len)?;
         let initial = Header {
             magic: MAGIC_FREE,
             block_size: len,
@@ -176,7 +215,7 @@ impl BoundedHeap {
             req_size: 0,
             req_align: 0,
         };
-        initial.write(buf, 0)?;
+        initial.write(mem, 0)?;
         Ok(Self {
             base_addr,
             total_bytes: len,
@@ -195,14 +234,19 @@ impl BoundedHeap {
         self.total_bytes
     }
 
-    /// Allocate a block satisfying `(size, align)` inside `buf`, returning the
-    /// **byte offset** of the aligned payload from `buf[0]`.
+    /// Allocate a block satisfying `(size, align)` inside `mem`, returning the
+    /// **byte offset** of the aligned payload from `base_addr`.
     ///
     /// The virtual address `base_addr + payload_off` is guaranteed aligned to
     /// `align`. Zero-sized allocations receive a valid aligned non-overlapping
     /// block of minimum payload size.
-    pub fn alloc(&mut self, buf: &mut [u8], size: usize, align: usize) -> Result<usize, HeapError> {
-        if buf.len() != self.total_bytes {
+    pub fn alloc<M: HeapMemory + ?Sized>(
+        &mut self,
+        mem: &mut M,
+        size: usize,
+        align: usize,
+    ) -> Result<usize, HeapError> {
+        if mem.len() != self.total_bytes {
             return Err(HeapError::InvalidRegion);
         }
         if align == 0
@@ -218,7 +262,7 @@ impl BoundedHeap {
 
         let mut off = 0usize;
         while off < self.total_bytes {
-            let hdr = Header::read(buf, off)?;
+            let hdr = Header::read(mem, off)?;
             if hdr.block_size < HEADER_SIZE
                 || !hdr.block_size.is_multiple_of(MIN_BLOCK_ALIGN)
                 || off + hdr.block_size > self.total_bytes
@@ -246,7 +290,7 @@ impl BoundedHeap {
                             req_size: 0,
                             req_align: 0,
                         }
-                        .write(buf, off)?;
+                        .write(mem, off)?;
                         cur_prev_size = lead_size;
                     }
 
@@ -260,26 +304,26 @@ impl BoundedHeap {
                             req_size: 0,
                             req_align: 0,
                         };
-                        trail_hdr.write(buf, alloc_end_off)?;
+                        trail_hdr.write(mem, alloc_end_off)?;
                         // Patch following block's prev_size if one exists.
                         if blk_end < self.total_bytes {
-                            let mut after = Header::read(buf, blk_end)?;
+                            let mut after = Header::read(mem, blk_end)?;
                             after.prev_size = trailing;
-                            after.write(buf, blk_end)?;
+                            after.write(mem, blk_end)?;
                         }
                         alloc_end_off - alloc_hdr_off
                     } else {
                         // Absorb small remainder into allocated block; patch following block's prev_size.
                         let full = blk_end - alloc_hdr_off;
                         if blk_end < self.total_bytes {
-                            let mut after = Header::read(buf, blk_end)?;
+                            let mut after = Header::read(mem, blk_end)?;
                             after.prev_size = full;
-                            after.write(buf, blk_end)?;
+                            after.write(mem, blk_end)?;
                         }
                         full
                     };
 
-                    // 3. Write allocated block header and zero payload.
+                    // 3. Write allocated block header and zero unowned payload before handoff.
                     Header {
                         magic: MAGIC_ALLOC,
                         block_size: final_alloc_size,
@@ -287,8 +331,9 @@ impl BoundedHeap {
                         req_size: size as u32,
                         req_align: align as u32,
                     }
-                    .write(buf, alloc_hdr_off)?;
-                    buf[payload_off..alloc_hdr_off + final_alloc_size].fill(0);
+                    .write(mem, alloc_hdr_off)?;
+                    let payload_len = (alloc_hdr_off + final_alloc_size) - payload_off;
+                    mem.zero_range(payload_off, payload_len)?;
 
                     self.used_bytes += final_alloc_size;
                     self.live_allocations += 1;
@@ -305,14 +350,14 @@ impl BoundedHeap {
     /// Free a previously allocated block identified by its payload byte offset,
     /// validating metadata integrity and coalescing immediately with adjacent
     /// free blocks.
-    pub fn dealloc(
+    pub fn dealloc<M: HeapMemory + ?Sized>(
         &mut self,
-        buf: &mut [u8],
+        mem: &mut M,
         payload_off: usize,
         size: usize,
         align: usize,
     ) -> Result<(), HeapError> {
-        if buf.len() != self.total_bytes {
+        if mem.len() != self.total_bytes {
             return Err(HeapError::InvalidRegion);
         }
         if payload_off < HEADER_SIZE
@@ -322,7 +367,7 @@ impl BoundedHeap {
             return Err(HeapError::InvalidPointer);
         }
         let mut hdr_off = payload_off - HEADER_SIZE;
-        let hdr = Header::read(buf, hdr_off)?;
+        let hdr = Header::read(mem, hdr_off)?;
         if hdr.magic == MAGIC_FREE {
             return Err(HeapError::DoubleFree);
         }
@@ -338,8 +383,9 @@ impl BoundedHeap {
         }
 
         let freed_size = hdr.block_size;
-        // Zero payload on free to prevent stale data reuse across allocations.
-        buf[payload_off..hdr_off + freed_size].fill(0);
+        // Zero caller-relinquished payload on free to prevent stale data reuse.
+        let payload_len = (hdr_off + freed_size) - payload_off;
+        mem.zero_range(payload_off, payload_len)?;
 
         self.used_bytes = self
             .used_bytes
@@ -356,14 +402,14 @@ impl BoundedHeap {
         // Forward coalesce with next block if free.
         let next_off = hdr_off + merged_size;
         if next_off < self.total_bytes {
-            let next_hdr = Header::read(buf, next_off)?;
+            let next_hdr = Header::read(mem, next_off)?;
             if next_hdr.magic != MAGIC_FREE && next_hdr.magic != MAGIC_ALLOC {
                 return Err(HeapError::CorruptMetadata);
             }
             if next_hdr.magic == MAGIC_FREE {
                 merged_size += next_hdr.block_size;
                 // Clear absorbed header bytes.
-                buf[next_off..next_off + HEADER_SIZE].fill(0);
+                mem.zero_range(next_off, HEADER_SIZE)?;
             }
         }
 
@@ -373,12 +419,12 @@ impl BoundedHeap {
                 return Err(HeapError::CorruptMetadata);
             }
             let prev_off = hdr_off - merged_prev_size;
-            let prev_hdr = Header::read(buf, prev_off)?;
+            let prev_hdr = Header::read(mem, prev_off)?;
             if prev_hdr.block_size != merged_prev_size {
                 return Err(HeapError::CorruptMetadata);
             }
             if prev_hdr.magic == MAGIC_FREE {
-                buf[hdr_off..hdr_off + HEADER_SIZE].fill(0);
+                mem.zero_range(hdr_off, HEADER_SIZE)?;
                 hdr_off = prev_off;
                 merged_size += prev_hdr.block_size;
                 merged_prev_size = prev_hdr.prev_size;
@@ -392,14 +438,14 @@ impl BoundedHeap {
             req_size: 0,
             req_align: 0,
         }
-        .write(buf, hdr_off)?;
+        .write(mem, hdr_off)?;
 
         // Update following block's prev_size link if one exists.
         let after_off = hdr_off + merged_size;
         if after_off < self.total_bytes {
-            let mut after = Header::read(buf, after_off)?;
+            let mut after = Header::read(mem, after_off)?;
             after.prev_size = merged_size;
-            after.write(buf, after_off)?;
+            after.write(mem, after_off)?;
         }
 
         Ok(())
@@ -407,9 +453,12 @@ impl BoundedHeap {
 
     /// Walk every block in the heap to verify magic, size sums, `prev_size`
     /// links, absence of adjacent uncoalesced free blocks, and accounting
-    /// totals.
-    pub fn verify_integrity(&self, buf: &[u8]) -> Result<HeapStats, HeapError> {
-        if buf.len() != self.total_bytes {
+    /// totals without touching any live payload bytes.
+    pub fn verify_integrity<M: HeapMemory + ?Sized>(
+        &self,
+        mem: &M,
+    ) -> Result<HeapStats, HeapError> {
+        if mem.len() != self.total_bytes {
             return Err(HeapError::InvalidRegion);
         }
         let mut off = 0usize;
@@ -421,7 +470,7 @@ impl BoundedHeap {
         let mut blocks = 0usize;
 
         while off < self.total_bytes {
-            let h = Header::read(buf, off)?;
+            let h = Header::read(mem, off)?;
             if h.block_size < HEADER_SIZE
                 || !h.block_size.is_multiple_of(MIN_BLOCK_ALIGN)
                 || h.prev_size != prev_size
@@ -503,13 +552,104 @@ fn fit_in_free_block(
 mod tests {
     use super::*;
 
+    /// Test-only Vec-backed [`HeapMemory`] that explicitly tracks every live
+    /// caller payload range `[start, end)` and panics immediately if
+    /// [`BoundedHeap`] ever reads, writes, or zeroes ANY byte inside a live
+    /// allocation payload during `alloc`, `dealloc`, or `verify_integrity`.
+    struct TrackingHeapMemory {
+        bytes: Vec<u8>,
+        live_payloads: Vec<(usize, usize)>,
+    }
+
+    impl TrackingHeapMemory {
+        fn new(size: usize) -> Self {
+            Self {
+                bytes: vec![0u8; size],
+                live_payloads: Vec::new(),
+            }
+        }
+
+        fn register_live(&mut self, off: usize, len: usize) {
+            let end = off + len.max(1);
+            for &(s, e) in &self.live_payloads {
+                assert!(
+                    end <= s || e <= off,
+                    "live payloads overlap: [{off:#x}, {end:#x}) vs [{s:#x}, {e:#x})"
+                );
+            }
+            self.live_payloads.push((off, end));
+        }
+
+        fn release_live(&mut self, off: usize) {
+            let idx = self
+                .live_payloads
+                .iter()
+                .position(|&(s, _)| s == off)
+                .expect("released payload was not live");
+            self.live_payloads.swap_remove(idx);
+        }
+
+        fn assert_disjoint_from_live(&self, off: usize, len: usize, op: &str) {
+            if len == 0 {
+                return;
+            }
+            let end = off + len;
+            for &(s, e) in &self.live_payloads {
+                assert!(
+                    end <= s || e <= off,
+                    "allocator {op} [{off:#x}, {end:#x}) touched live payload [{s:#x}, {e:#x})"
+                );
+            }
+        }
+    }
+
+    impl HeapMemory for TrackingHeapMemory {
+        fn len(&self) -> usize {
+            self.bytes.len()
+        }
+
+        fn read_bytes(&self, off: usize, dst: &mut [u8]) -> Result<(), HeapError> {
+            let end = off
+                .checked_add(dst.len())
+                .ok_or(HeapError::CorruptMetadata)?;
+            if end > self.bytes.len() {
+                return Err(HeapError::CorruptMetadata);
+            }
+            self.assert_disjoint_from_live(off, dst.len(), "read_bytes");
+            dst.copy_from_slice(&self.bytes[off..end]);
+            Ok(())
+        }
+
+        fn write_bytes(&mut self, off: usize, src: &[u8]) -> Result<(), HeapError> {
+            let end = off
+                .checked_add(src.len())
+                .ok_or(HeapError::CorruptMetadata)?;
+            if end > self.bytes.len() {
+                return Err(HeapError::CorruptMetadata);
+            }
+            self.assert_disjoint_from_live(off, src.len(), "write_bytes");
+            self.bytes[off..end].copy_from_slice(src);
+            Ok(())
+        }
+
+        fn zero_range(&mut self, off: usize, len: usize) -> Result<(), HeapError> {
+            let end = off.checked_add(len).ok_or(HeapError::CorruptMetadata)?;
+            if end > self.bytes.len() {
+                return Err(HeapError::CorruptMetadata);
+            }
+            self.assert_disjoint_from_live(off, len, "zero_range");
+            self.bytes[off..end].fill(0);
+            Ok(())
+        }
+    }
+
     #[test]
     fn alignment_non_overlap_coalescing_and_reuse() {
         const BASE: usize = 0x1000_0000;
-        let mut buf = vec![0u8; 64 * 1024];
-        let mut heap = BoundedHeap::init(BASE, &mut buf).unwrap();
+        let mut mem = TrackingHeapMemory::new(64 * 1024);
+        let mut heap = BoundedHeap::init(BASE, &mut mem).unwrap();
 
-        let initial = heap.verify_integrity(&buf).unwrap();
+        let initial = heap.verify_integrity(&mem).unwrap();
         assert_eq!(initial.block_count, 1);
         assert_eq!(initial.free_bytes, 64 * 1024);
 
@@ -524,89 +664,166 @@ mod tests {
             (4096, 4096),
             (37, 16),
         ] {
-            let off = heap.alloc(&mut buf, sz, al).unwrap();
+            let off = heap.alloc(&mut mem, sz, al).unwrap();
             assert_eq!((BASE + off) % al, 0, "alignment {al} violated");
             // Fill each payload with a unique byte tag to detect overlap.
             let tag = (live.len() as u8) + 0x11;
-            buf[off..off + sz].fill(tag);
+            mem.bytes[off..off + sz].fill(tag);
+            mem.register_live(off, sz);
             live.push((off, sz, al));
+            // Integrity check must never touch any live payload byte.
+            heap.verify_integrity(&mem).unwrap();
         }
 
         // Verify pairwise non-overlap and preserved payload tags.
         for (i, &(off, sz, _)) in live.iter().enumerate() {
             let tag = (i as u8) + 0x11;
-            assert!(buf[off..off + sz].iter().all(|&b| b == tag));
+            assert!(mem.bytes[off..off + sz].iter().all(|&b| b == tag));
             for &(o2, s2, _) in live.iter().skip(i + 1) {
                 assert!(off + sz <= o2 || o2 + s2 <= off, "allocations overlapped");
             }
         }
         assert_eq!(
-            heap.verify_integrity(&buf).unwrap().live_allocations,
+            heap.verify_integrity(&mem).unwrap().live_allocations,
             live.len()
         );
 
-        // Free in alternating order to exercise forward, backward, and 3-way coalescing.
+        // Free in alternating order to exercise forward, backward, and 3-way
+        // coalescing while verifying remaining live allocations are untouched.
         for &(off, sz, al) in live.iter().step_by(2) {
-            heap.dealloc(&mut buf, off, sz, al).unwrap();
-            heap.verify_integrity(&buf).unwrap();
+            mem.release_live(off);
+            heap.dealloc(&mut mem, off, sz, al).unwrap();
+            heap.verify_integrity(&mem).unwrap();
+        }
+        for (i, &(off, sz, _)) in live.iter().enumerate() {
+            if i % 2 == 1 {
+                let tag = (i as u8) + 0x11;
+                assert!(mem.bytes[off..off + sz].iter().all(|&b| b == tag));
+            }
         }
         for &(off, sz, al) in live.iter().skip(1).step_by(2) {
-            heap.dealloc(&mut buf, off, sz, al).unwrap();
-            heap.verify_integrity(&buf).unwrap();
+            mem.release_live(off);
+            heap.dealloc(&mut mem, off, sz, al).unwrap();
+            heap.verify_integrity(&mem).unwrap();
         }
 
         // After freeing all allocations, the heap must coalesce back to 1 block.
-        let end = heap.verify_integrity(&buf).unwrap();
+        let end = heap.verify_integrity(&mem).unwrap();
         assert_eq!(end.live_allocations, 0);
         assert_eq!(end.used_bytes, 0);
         assert_eq!(end.block_count, 1);
         assert_eq!(end.free_bytes, 64 * 1024);
 
         // Reuse: large allocation spanning nearly the whole heap must succeed.
-        let big = heap.alloc(&mut buf, 60 * 1024, 64).unwrap();
+        let big = heap.alloc(&mut mem, 60 * 1024, 64).unwrap();
         assert_eq!((BASE + big) % 64, 0);
-        heap.dealloc(&mut buf, big, 60 * 1024, 64).unwrap();
-        assert_eq!(heap.verify_integrity(&buf).unwrap().block_count, 1);
+        mem.register_live(big, 60 * 1024);
+        heap.verify_integrity(&mem).unwrap();
+        mem.release_live(big);
+        heap.dealloc(&mut mem, big, 60 * 1024, 64).unwrap();
+        assert_eq!(heap.verify_integrity(&mem).unwrap().block_count, 1);
     }
 
     #[test]
     fn detects_exhaustion_double_free_invalid_layout_and_corruption() {
         const BASE: usize = 0x2000_0000;
-        let mut buf = vec![0u8; 4096];
-        let mut heap = BoundedHeap::init(BASE, &mut buf).unwrap();
+        let mut mem = TrackingHeapMemory::new(4096);
+        let mut heap = BoundedHeap::init(BASE, &mut mem).unwrap();
 
         // Invalid layouts rejected.
-        assert_eq!(heap.alloc(&mut buf, 16, 0), Err(HeapError::InvalidLayout));
-        assert_eq!(heap.alloc(&mut buf, 16, 3), Err(HeapError::InvalidLayout));
+        assert_eq!(heap.alloc(&mut mem, 16, 0), Err(HeapError::InvalidLayout));
+        assert_eq!(heap.alloc(&mut mem, 16, 3), Err(HeapError::InvalidLayout));
 
         // Exhaustion returns OutOfMemory cleanly.
-        assert_eq!(heap.alloc(&mut buf, 8192, 16), Err(HeapError::OutOfMemory));
+        assert_eq!(heap.alloc(&mut mem, 8192, 16), Err(HeapError::OutOfMemory));
 
-        let a = heap.alloc(&mut buf, 1024, 16).unwrap();
-        let b = heap.alloc(&mut buf, 1024, 16).unwrap();
-        assert_eq!(heap.alloc(&mut buf, 2048, 16), Err(HeapError::OutOfMemory));
+        let a = heap.alloc(&mut mem, 1024, 16).unwrap();
+        mem.register_live(a, 1024);
+        let b = heap.alloc(&mut mem, 1024, 16).unwrap();
+        mem.register_live(b, 1024);
+        assert_eq!(heap.alloc(&mut mem, 2048, 16), Err(HeapError::OutOfMemory));
 
-        // Layout mismatch and double free rejected.
+        // Layout mismatch and double free rejected without disturbing live b.
         assert_eq!(
-            heap.dealloc(&mut buf, a, 512, 16),
+            heap.dealloc(&mut mem, a, 512, 16),
             Err(HeapError::LayoutMismatch)
         );
         assert_eq!(
-            heap.dealloc(&mut buf, 0, 1024, 16),
+            heap.dealloc(&mut mem, 0, 1024, 16),
             Err(HeapError::InvalidPointer)
         );
-        heap.dealloc(&mut buf, a, 1024, 16).unwrap();
+        mem.release_live(a);
+        heap.dealloc(&mut mem, a, 1024, 16).unwrap();
         assert_eq!(
-            heap.dealloc(&mut buf, a, 1024, 16),
+            heap.dealloc(&mut mem, a, 1024, 16),
             Err(HeapError::DoubleFree)
         );
 
         // Corrupting a live block header is caught by verify_integrity and dealloc.
-        buf[b - HEADER_SIZE] ^= 0xFF;
-        assert_eq!(heap.verify_integrity(&buf), Err(HeapError::CorruptMetadata));
+        mem.bytes[b - HEADER_SIZE] ^= 0xFF;
+        assert_eq!(heap.verify_integrity(&mem), Err(HeapError::CorruptMetadata));
+        mem.release_live(b);
         assert_eq!(
-            heap.dealloc(&mut buf, b, 1024, 16),
+            heap.dealloc(&mut mem, b, 1024, 16),
             Err(HeapError::CorruptMetadata)
         );
+    }
+
+    #[test]
+    fn interleaved_alloc_and_dealloc_never_accesses_live_payload_bytes() {
+        const BASE: usize = 0x3000_0000;
+        let mut mem = TrackingHeapMemory::new(32 * 1024);
+        let mut heap = BoundedHeap::init(BASE, &mut mem).unwrap();
+
+        // Establish 4 persistent live allocations with distinct byte patterns.
+        let mut keepers = Vec::new();
+        for (idx, &(sz, al)) in [(48usize, 16usize), (192, 64), (512, 256), (96, 32)]
+            .iter()
+            .enumerate()
+        {
+            let off = heap.alloc(&mut mem, sz, al).unwrap();
+            let fill = 0xA0u8 + idx as u8;
+            mem.bytes[off..off + sz].fill(fill);
+            mem.register_live(off, sz);
+            keepers.push((off, sz, al, fill));
+        }
+
+        // Churn temporary allocations of varying sizes/alignments around the live keepers.
+        for round in 0..8usize {
+            let mut temps = Vec::new();
+            for &(sz, al) in &[(32usize, 16usize), (256, 128), (1024, 512), (17, 1)] {
+                let off = heap.alloc(&mut mem, sz, al).unwrap();
+                assert!(
+                    mem.bytes[off..off + sz].iter().all(|&b| b == 0),
+                    "fresh allocation must be zeroed"
+                );
+                mem.bytes[off..off + sz].fill(0x50u8.wrapping_add(round as u8));
+                mem.register_live(off, sz);
+                temps.push((off, sz, al));
+            }
+            heap.verify_integrity(&mem).unwrap();
+
+            // Free in reverse/mixed order to exercise forward, backward, and 3-way coalescing.
+            for &(off, sz, al) in temps.iter().rev() {
+                mem.release_live(off);
+                heap.dealloc(&mut mem, off, sz, al).unwrap();
+                heap.verify_integrity(&mem).unwrap();
+            }
+
+            // Confirm every keeper's bytes remained completely intact.
+            for &(off, sz, _, fill) in &keepers {
+                assert!(mem.bytes[off..off + sz].iter().all(|&b| b == fill));
+            }
+        }
+
+        // Release keepers and verify full coalescing back to 1 block.
+        for (off, sz, al, _) in keepers {
+            mem.release_live(off);
+            heap.dealloc(&mut mem, off, sz, al).unwrap();
+        }
+        let stats = heap.verify_integrity(&mem).unwrap();
+        assert_eq!(stats.live_allocations, 0);
+        assert_eq!(stats.block_count, 1);
+        assert_eq!(stats.free_bytes, 32 * 1024);
     }
 }

@@ -29,20 +29,24 @@ Implemented as of P02:
   (~100 Hz), monotonic `AtomicU64` tick progression, and interrupt-driven normal
   resident idle (`ARENAOS-KERNEL-IDLE` + `ARENAOS-KERNEL-HEARTBEAT`).
 - Validated UEFI memory-map parser, reservation splitter, active inherited
-  page-table frame walker, and dynamically-placed region-indexed dual-bitmap
-  physical frame allocator (`64 KiB` per `1 GiB` of managed conventional RAM)
-  with mandatory frame zeroing on assignment/reassignment and invalid/double/
-  reserved free detection.
+  page-table frame walker, and dynamically-placed region-indexed physical frame
+  allocator (`reserved_bits` + `allocated_bits` + 1-byte per-frame
+  `FrameMapState` = `320 KiB` per `1 GiB` of managed conventional RAM) with
+  mandatory frame zeroing on assignment/reassignment and invalid/double/
+  reserved/still-mapped free detection.
 - Kernel-owned x86-64 4-level page tables (`PML4 -> PDPT -> PD -> PT`, 4 KiB
   granularity), CPU paging capability inspection (fail closed on `LA57` or
   missing `NX`), `EFER.NXE` and `CR0.WP` enable + verification, safe `CR3`
   transition with `IF = 0`, filtered higher-half direct map (`HHDM_BASE`) with
-  strict W^X across all aliases, unmapped page 0 + stack guard page + heap guard
-  pages, and conservative UC (`PCD | PWT`) framebuffer mapping.
+  strict W^X across all HHDM and non-HHDM aliases (refcounted `Protected(1..=254)`,
+  `ExclusiveRw`, direct HHDM bypass rejection, atomic map failure), unmapped
+  page 0 + stack guard page + heap guard pages, and conservative UC
+  (`PCD | PWT`) framebuffer mapping.
 - Bounded higher-half kernel heap (`KERNEL_HEAP_BASE`, default 2 MiB capped to
   available RAM) with boundary-tag coalescing, arbitrary power-of-two alignment,
-  explicit exhaustion handling, metadata integrity verification, and Rust
-  `alloc` (`#[global_allocator]`) support.
+  explicit exhaustion handling, metadata integrity verification, range-scoped
+  `HeapMemory`/`RawHeapMemory` access (no whole-heap mutable slice aliasing live
+  allocations), and Rust `alloc` (`#[global_allocator]`) support.
 
 Still deliberately absent (deferred to later roadmap phases):
 - Monotonic wall-clock time precision, kernel threads, blocking/yield, and
@@ -76,6 +80,12 @@ Still deliberately absent (deferred to later roadmap phases):
   filtered HHDM use 4 KiB PTEs (~0.2% RAM overhead, ~508 KiB on 256 MiB VM) so
   every reserved frame and W^X alias demotion operates at single-page precision
   without huge-page splitting.
+* **Dynamic mapping alias limits:** Managed physical frames allow at most one
+  non-HHDM writable (`RW + NX`) mapping (`ExclusiveRw`) or up to 254
+  simultaneous non-HHDM protected (`RO`/`RX`) mappings (`Protected(1..=254)`),
+  consuming 320 KiB of dynamically placed metadata per 1 GiB of managed RAM
+  (~68 KiB on 256 MiB VM; ~148 KiB on 512 MiB VM). Shared writable non-HHDM
+  aliases are not supported in P02.
 * **Conservative framebuffer caching:** Framebuffer MMIO is mapped strong
   uncacheable (`PCD | PWT`) without modifying `IA32_PAT` MSRs. Write-combining
   (`WC`) optimization waits for display rendering benchmarks in P09.
@@ -87,6 +97,12 @@ Still deliberately absent (deferred to later roadmap phases):
   and fails closed rather than silently corrupting 4-level page-table walks.
 * **Bounded kernel heap:** Heap size is fixed at initialization (default 2 MiB,
   bounded by available RAM) and does not dynamically grow on exhaustion.
+* **Miri execution environment:** The pinned stable toolchain (`rust-toolchain.toml`,
+  `rustc 1.100.1`) does not ship the nightly `miri` component, so Miri was not
+  executed in local or CI verification. Instead, aliasing soundness is enforced
+  structurally by `HeapMemory`/`RawHeapMemory` (zero whole-heap slices), verified
+  by `TrackingHeapMemory` payload-disjointness assertions in `heap.rs`, and
+  covered by the Miri-ready raw-pointer host test `arena-kernel/tests/heap_aliasing.rs`.
 
 ## 4. Interrupt controller, boot path, and test-coverage limits (carried from P00/P01)
 

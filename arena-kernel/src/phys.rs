@@ -14,12 +14,13 @@
 //!   inherited firmware page tables, and allocator metadata frames) are
 //!   subtracted/locked so they can never be allocated and attempting to free
 //!   them returns [`FrameError::ReservedFrame`].
-//! * Physical address holes consume zero bitmap storage because the dual bitmap
-//!   (`reserved_bits` + `allocated_bits`, 2 bits per managed 4 KiB frame =
-//!   64 KiB per 1 GiB of usable RAM) indexes only the coalesced usable regions.
+//! * Physical address holes consume zero bitmap storage because the metadata
+//!   buffer (`reserved_bits` + `allocated_bits` + 1-byte per-frame
+//!   [`FrameMapState`] table = 320 KiB per 1 GiB of usable RAM) indexes only
+//!   the coalesced usable regions.
 //! * Complexity: `alloc_frame` is O(1) amortized / O(N/64) worst-case
 //!   deterministic word scan; `free_frame` is O(log R) region binary search +
-//!   O(1) bitmap update.
+//!   O(1) bitmap and mapping-state check.
 
 use arena_abi::elf::PAGE_SIZE;
 use arena_abi::handoff::MemoryDescriptor;
@@ -186,6 +187,9 @@ pub enum FrameError {
     ReservedFrame,
     /// Managed frame is already free.
     DoubleFree,
+    /// Managed frame is still referenced by at least one live dynamic
+    /// non-HHDM virtual mapping and cannot be released or reused yet.
+    FrameStillMapped,
     /// Bitmap backing slice was shorter than required.
     BitmapTooSmall,
 }
@@ -199,8 +203,56 @@ impl FrameError {
             FrameError::OutOfPhysicalBounds => "out-of-physical-bounds",
             FrameError::ReservedFrame => "reserved-frame",
             FrameError::DoubleFree => "double-free",
+            FrameError::FrameStillMapped => "frame-still-mapped",
             FrameError::BitmapTooSmall => "bitmap-too-small",
         }
+    }
+}
+
+/// Maximum number of simultaneous protected (`RO` or `RX`) non-HHDM virtual
+/// mappings permitted for one managed physical frame (`1..=254`).
+pub const MAX_PROTECTED_ALIASES: u8 = 254;
+
+/// Dynamic non-HHDM virtual mapping ownership state for one managed 4 KiB
+/// physical frame (packed as 1 byte per managed frame inside [`FrameTracker`]'s
+/// dynamically placed metadata buffer).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameMapState {
+    /// Zero dynamic non-HHDM mappings reference this frame; its HHDM slot (if
+    /// present) is `RW + NX`.
+    Unmapped,
+    /// Exactly one dynamic non-HHDM writable (`RW + NX`) mapping references
+    /// this frame; no other non-HHDM mapping (neither writable nor protected)
+    /// is permitted.
+    ExclusiveRw,
+    /// `count` (`1..=MAX_PROTECTED_ALIASES`) live non-HHDM protected (`RO` or
+    /// `RX`) mappings reference this frame; its HHDM slot MUST remain `RO + NX`
+    /// and no writable mapping is permitted until `count` reaches 0.
+    Protected(u8),
+}
+
+impl FrameMapState {
+    /// Encode to the 1-byte wire representation stored in the metadata array.
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            FrameMapState::Unmapped => 0,
+            FrameMapState::Protected(n) => n,
+            FrameMapState::ExclusiveRw => 0xFF,
+        }
+    }
+
+    /// Decode from the 1-byte wire representation stored in the metadata array.
+    pub const fn from_u8(raw: u8) -> Self {
+        match raw {
+            0 => FrameMapState::Unmapped,
+            0xFF => FrameMapState::ExclusiveRw,
+            n => FrameMapState::Protected(n),
+        }
+    }
+
+    /// True when at least one dynamic non-HHDM mapping references the frame.
+    pub const fn is_mapped(self) -> bool {
+        !matches!(self, FrameMapState::Unmapped)
     }
 }
 
@@ -230,7 +282,8 @@ pub struct FrameStats {
     pub free_frames: u64,
     /// Number of disjoint coalesced usable RAM spans.
     pub region_count: usize,
-    /// Total bitmap metadata size in bytes (page-aligned).
+    /// Total metadata size in bytes (page-aligned: dual bitmap + per-frame
+    /// dynamic mapping-state table).
     pub metadata_bytes: u64,
 }
 
@@ -244,10 +297,15 @@ pub const fn max_phys_addr_for_bits(phys_bits: u8) -> Result<u64, PhysError> {
 }
 
 /// Compute the page-aligned metadata byte size needed for `total_frames`
-/// managed frames (2 bits per frame: `reserved_bits` + `allocated_bits`).
+/// managed frames: 2 bitmap bits (`reserved_bits` + `allocated_bits`) plus
+/// 1 `FrameMapState` byte per frame (`320 KiB` per `1 GiB` of managed RAM).
 pub const fn metadata_bytes_for_frames(total_frames: u64) -> Result<u64, PhysError> {
     let words_per_bitmap = total_frames.div_ceil(64);
-    let Some(total_words) = words_per_bitmap.checked_mul(2) else {
+    let map_state_words = total_frames.div_ceil(8);
+    let Some(bitmap_words) = words_per_bitmap.checked_mul(2) else {
+        return Err(PhysError::ArithmeticOverflow);
+    };
+    let Some(total_words) = bitmap_words.checked_add(map_state_words) else {
         return Err(PhysError::ArithmeticOverflow);
     };
     let Some(raw_bytes) = total_words.checked_mul(8) else {
@@ -277,6 +335,7 @@ pub struct FrameTracker {
     reserved_frames: u64,
     allocated_frames: u64,
     words_per_bitmap: usize,
+    map_state_words: usize,
     max_phys_addr: u64,
     cursor_region: usize,
     cursor_word: usize,
@@ -379,7 +438,7 @@ impl FrameTracker {
             return Err(PhysError::NoUsableMemory);
         }
 
-        // 4. Build indexed UsableRegion table and compute bitmap geometry.
+        // 4. Build indexed UsableRegion table and compute metadata geometry.
         let mut regions = [UsableRegion::EMPTY; MAX_USABLE_REGIONS];
         let mut total_frames = 0u64;
         for i in 0..conv_count {
@@ -399,6 +458,8 @@ impl FrameTracker {
 
         let words_per_bitmap = usize::try_from(total_frames.div_ceil(64))
             .map_err(|_| PhysError::ArithmeticOverflow)?;
+        let map_state_words =
+            usize::try_from(total_frames.div_ceil(8)).map_err(|_| PhysError::ArithmeticOverflow)?;
         // Verify metadata byte computation does not overflow.
         let _ = metadata_bytes_for_frames(total_frames)?;
 
@@ -409,21 +470,24 @@ impl FrameTracker {
             reserved_frames: 0,
             allocated_frames: 0,
             words_per_bitmap,
+            map_state_words,
             max_phys_addr,
             cursor_region: 0,
             cursor_word: 0,
         })
     }
 
-    /// Number of `u64` words required in the backing dual bitmap
-    /// (`reserved_bits` followed by `allocated_bits`).
+    /// Number of `u64` words required in the backing metadata buffer
+    /// (`reserved_bits`, `allocated_bits`, then packed per-frame
+    /// [`FrameMapState`] bytes).
     pub const fn required_bitmap_words(&self) -> usize {
-        self.words_per_bitmap * 2
+        self.words_per_bitmap * 2 + self.map_state_words
     }
 
-    /// Page-aligned metadata size in bytes required for the dual bitmap.
+    /// Page-aligned metadata size in bytes required for the dual bitmap plus
+    /// per-frame dynamic mapping-state table.
     pub const fn metadata_bytes(&self) -> u64 {
-        let raw = (self.words_per_bitmap as u64) * 2 * 8;
+        let raw = (self.required_bitmap_words() as u64) * 8;
         if raw == 0 {
             PAGE_SIZE
         } else {
@@ -690,6 +754,9 @@ impl FrameTracker {
         if (bitmap[alloc_off] & mask) == 0 {
             return Err(FrameError::DoubleFree);
         }
+        if self.read_map_state_at(bitmap, bit_idx).is_mapped() {
+            return Err(FrameError::FrameStillMapped);
+        }
         bitmap[alloc_off] &= !mask;
         self.allocated_frames -= 1;
         if reg_idx < self.cursor_region
@@ -699,6 +766,64 @@ impl FrameTracker {
             self.cursor_word = word;
         }
         Ok(())
+    }
+
+    /// Read the dynamic non-HHDM mapping state for a managed 4 KiB frame.
+    ///
+    /// Returns `None` if `phys` is unaligned, out-of-bounds, or outside the
+    /// managed usable regions (for example kernel image, stack, `BootInfo`,
+    /// ACPI, framebuffer, or MMIO).
+    pub fn frame_map_state(&self, bitmap: &[u64], phys: u64) -> Option<FrameMapState> {
+        if !phys.is_multiple_of(PAGE_SIZE)
+            || phys == 0
+            || phys >= self.max_phys_addr
+            || bitmap.len() < self.required_bitmap_words()
+        {
+            return None;
+        }
+        let bit_idx = self.frame_to_bit(phys >> PAGE_SHIFT)?;
+        Some(self.read_map_state_at(bitmap, bit_idx))
+    }
+
+    /// Update the dynamic non-HHDM mapping state for a managed 4 KiB frame.
+    pub fn set_frame_map_state(
+        &self,
+        bitmap: &mut [u64],
+        phys: u64,
+        state: FrameMapState,
+    ) -> Result<(), FrameError> {
+        if bitmap.len() < self.required_bitmap_words() {
+            return Err(FrameError::BitmapTooSmall);
+        }
+        if let FrameMapState::Protected(n) = state {
+            if n == 0 || n > MAX_PROTECTED_ALIASES {
+                return Err(FrameError::ReservedFrame);
+            }
+        }
+        if !phys.is_multiple_of(PAGE_SIZE) {
+            return Err(FrameError::Unaligned);
+        }
+        if phys == 0 {
+            return Err(FrameError::ReservedFrame);
+        }
+        if phys >= self.max_phys_addr {
+            return Err(FrameError::OutOfPhysicalBounds);
+        }
+        let Some(bit_idx) = self.frame_to_bit(phys >> PAGE_SHIFT) else {
+            return Err(FrameError::ReservedFrame);
+        };
+        let word_idx = self.words_per_bitmap * 2 + (bit_idx / 8) as usize;
+        let shift = ((bit_idx % 8) * 8) as u32;
+        bitmap[word_idx] =
+            (bitmap[word_idx] & !(0xFFu64 << shift)) | ((state.to_u8() as u64) << shift);
+        Ok(())
+    }
+
+    fn read_map_state_at(&self, bitmap: &[u64], bit_idx: u64) -> FrameMapState {
+        let word_idx = self.words_per_bitmap * 2 + (bit_idx / 8) as usize;
+        let shift = ((bit_idx % 8) * 8) as u32;
+        let raw = ((bitmap[word_idx] >> shift) & 0xFF) as u8;
+        FrameMapState::from_u8(raw)
     }
 
     /// Inspect the ownership state of one 4 KiB-aligned physical address.
@@ -1106,5 +1231,97 @@ mod tests {
             tracker.alloc_frame(&mut bitmap),
             Err(FrameError::OutOfMemory)
         );
+    }
+
+    #[test]
+    fn rejects_freeing_frame_while_dynamic_mapping_remains() {
+        let map = [desc(MEMORY_TYPE_CONVENTIONAL, 0x10_0000, 16)];
+        let mut tracker = FrameTracker::from_memory_map(&map, &[], 40).unwrap();
+        let mut bitmap = vec![0u64; tracker.required_bitmap_words()];
+
+        // Round-trip wire encoding for all valid states.
+        assert_eq!(
+            FrameMapState::from_u8(FrameMapState::Unmapped.to_u8()),
+            FrameMapState::Unmapped
+        );
+        assert_eq!(
+            FrameMapState::from_u8(FrameMapState::ExclusiveRw.to_u8()),
+            FrameMapState::ExclusiveRw
+        );
+        for n in 1..=MAX_PROTECTED_ALIASES {
+            let st = FrameMapState::Protected(n);
+            assert_eq!(FrameMapState::from_u8(st.to_u8()), st);
+            assert!(st.is_mapped());
+        }
+        assert!(!FrameMapState::Unmapped.is_mapped());
+        assert!(FrameMapState::ExclusiveRw.is_mapped());
+
+        // Allocate two adjacent frames (spanning byte slots inside the same u64 word)
+        // to prove per-byte packing does not corrupt neighbors.
+        let f0 = tracker.alloc_frame(&mut bitmap).unwrap();
+        let f1 = tracker.alloc_frame(&mut bitmap).unwrap();
+        assert_eq!(
+            tracker.frame_map_state(&bitmap, f0),
+            Some(FrameMapState::Unmapped)
+        );
+        assert_eq!(
+            tracker.frame_map_state(&bitmap, f1),
+            Some(FrameMapState::Unmapped)
+        );
+        assert_eq!(tracker.frame_map_state(&bitmap, 0), None);
+        assert_eq!(tracker.frame_map_state(&bitmap, 0x90_0000), None);
+
+        // ExclusiveRw mapping blocks release/reuse without affecting neighbor f1.
+        tracker
+            .set_frame_map_state(&mut bitmap, f0, FrameMapState::ExclusiveRw)
+            .unwrap();
+        assert_eq!(
+            tracker.frame_map_state(&bitmap, f0),
+            Some(FrameMapState::ExclusiveRw)
+        );
+        assert_eq!(
+            tracker.frame_map_state(&bitmap, f1),
+            Some(FrameMapState::Unmapped)
+        );
+        assert_eq!(
+            tracker.free_frame(&mut bitmap, f0),
+            Err(FrameError::FrameStillMapped)
+        );
+        assert_eq!(tracker.frame_state(&bitmap, f0), FrameState::Allocated);
+
+        // Protected(n) mappings also block release until count returns to Unmapped.
+        tracker
+            .set_frame_map_state(&mut bitmap, f0, FrameMapState::Protected(2))
+            .unwrap();
+        assert_eq!(
+            tracker.free_frame(&mut bitmap, f0),
+            Err(FrameError::FrameStillMapped)
+        );
+        tracker
+            .set_frame_map_state(&mut bitmap, f0, FrameMapState::Protected(1))
+            .unwrap();
+        assert_eq!(
+            tracker.free_frame(&mut bitmap, f0),
+            Err(FrameError::FrameStillMapped)
+        );
+
+        // Invalid Protected counts are rejected.
+        assert_eq!(
+            tracker.set_frame_map_state(&mut bitmap, f0, FrameMapState::Protected(0)),
+            Err(FrameError::ReservedFrame)
+        );
+        assert_eq!(
+            tracker.set_frame_map_state(&mut bitmap, f0, FrameMapState::Protected(255)),
+            Err(FrameError::ReservedFrame)
+        );
+
+        // Once unmapped, frame release and deterministic reuse succeed.
+        tracker
+            .set_frame_map_state(&mut bitmap, f0, FrameMapState::Unmapped)
+            .unwrap();
+        tracker.free_frame(&mut bitmap, f0).unwrap();
+        assert_eq!(tracker.alloc_frame(&mut bitmap).unwrap(), f0);
+        tracker.free_frame(&mut bitmap, f0).unwrap();
+        tracker.free_frame(&mut bitmap, f1).unwrap();
     }
 }
