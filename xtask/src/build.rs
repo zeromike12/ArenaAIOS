@@ -356,11 +356,12 @@ pub fn host_checks(repo: &Path, log: &mut BuildLog) -> Result<(), String> {
 /// Verify the shape of a built kernel ELF (used by `build` and `verify`).
 pub fn check_kernel_elf(elf: &Path) -> Result<Vec<String>, String> {
     let mut facts = Vec::new();
-    let h = sys::run("readelf", &["-h", &elf.display().to_string()], None, &[]);
+    let path_str = elf.display().to_string();
+    let h = sys::run("readelf", &["-h", &path_str], None, &[]);
     if !h.success() {
         return Err(format!("readelf failed on {}", elf.display()));
     }
-    for want in ["ELF64", "Advanced Micro Devices X86-64", "EXEC"] {
+    for want in ["ELF64", "Advanced Micro Devices X86-64", "DYN"] {
         if !h.stdout.contains(want) {
             return Err(format!(
                 "kernel {} missing expected ELF header fact {want:?}",
@@ -368,8 +369,11 @@ pub fn check_kernel_elf(elf: &Path) -> Result<Vec<String>, String> {
             ));
         }
     }
-    facts.push("elf64-exec-x86_64".into());
-    let l = sys::run("readelf", &["-lW", &elf.display().to_string()], None, &[]);
+    facts.push("elf64-dyn-x86_64".into());
+    let l = sys::run("readelf", &["-lW", &path_str], None, &[]);
+    if !l.success() {
+        return Err(format!("readelf -lW failed on {}", elf.display()));
+    }
     let loads = parse_load_segments(&l.stdout)?;
     let load_count = loads.len();
     if load_count == 0 || load_count > 8 {
@@ -385,17 +389,68 @@ pub fn check_kernel_elf(elf: &Path) -> Result<Vec<String>, String> {
     // instead of surfacing later as an unexplained boot failure.
     check_page_disjoint(&loads).map_err(|e| format!("kernel {}: {e}", elf.display()))?;
     facts.push("segments-page-disjoint".into());
-    let s = sys::run("readelf", &["-sW", &elf.display().to_string()], None, &[]);
+    let d = sys::run("readelf", &["-d", &path_str], None, &[]);
+    if !d.success() {
+        return Err(format!("readelf -d failed on {}", elf.display()));
+    }
+    check_dynamic_section(&d.stdout).map_err(|e| format!("kernel {}: {e}", elf.display()))?;
+    facts.push("no-dt-needed".into());
+    let r = sys::run("readelf", &["-rW", &path_str], None, &[]);
+    if !r.success() {
+        return Err(format!("readelf -rW failed on {}", elf.display()));
+    }
+    let reloc_count =
+        check_relocations(&r.stdout).map_err(|e| format!("kernel {}: {e}", elf.display()))?;
+    facts.push(format!("relocs=relative({reloc_count})"));
+    let s = sys::run("readelf", &["-sW", &path_str], None, &[]);
     if !s.stdout.contains("_start") {
         return Err(format!("kernel {} has no _start symbol", elf.display()));
     }
     facts.push("entry-symbol-present".into());
-    if l.stdout.contains("0x0000000000c00000") {
-        // A segment in the handoff page would be rejected by the loader; the
-        // real check is the loader itself, this is an early warning.
-        facts.push("warning:segment-near-handoff".into());
-    }
     Ok(facts)
+}
+
+/// Reject any dynamic dependency (`DT_NEEDED`) or unsupported `FLAGS_1` in `.dynamic`.
+fn check_dynamic_section(readelf_d_stdout: &str) -> Result<(), String> {
+    if readelf_d_stdout.contains("(NEEDED)") {
+        return Err("kernel must be static PIE without DT_NEEDED libraries".into());
+    }
+    Ok(())
+}
+
+/// Verify that all ELF relocations in `readelf -rW` are `R_X86_64_RELATIVE`.
+fn check_relocations(readelf_r_stdout: &str) -> Result<usize, String> {
+    let mut count = 0usize;
+    let mut in_reloc_table = false;
+    for line in readelf_r_stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("There are no relocations") {
+            in_reloc_table = false;
+            continue;
+        }
+        if trimmed.starts_with("Relocation section") {
+            in_reloc_table = true;
+            continue;
+        }
+        if trimmed.starts_with("Offset") && trimmed.contains("Type") {
+            continue;
+        }
+        if !in_reloc_table {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split_whitespace().collect();
+        if cols.len() < 3 {
+            return Err(format!("unrecognized relocation row: {trimmed:?}"));
+        }
+        if cols[2] != "R_X86_64_RELATIVE" {
+            return Err(format!(
+                "unsupported non-relative ELF relocation {} in {trimmed:?}",
+                cols[2]
+            ));
+        }
+        count += 1;
+    }
+    Ok(count)
 }
 
 /// One `PT_LOAD` segment as printed by `readelf -lW`.
@@ -545,5 +600,36 @@ Program Headers:
         let segs = parse_load_segments(REJECTED).expect("parse");
         assert_eq!(segs[0].vaddr, 0x0100_0000);
         assert_eq!(segs[1].memsz, 0x4dc);
+    }
+
+    #[test]
+    fn accepts_relative_only_relocations() {
+        let r = "\
+Relocation section '.rela.dyn' at offset 0x4000 contains 2 entries:
+  Offset          Info           Type           Sym. Value    Sym. Name + Addend
+0000000000005000  0000000000000008 R_X86_64_RELATIVE                        1230
+0000000000005008  0000000000000008 R_X86_64_RELATIVE                        1240
+";
+        assert_eq!(check_relocations(r).expect("relative only"), 2);
+        assert_eq!(
+            check_relocations("There are no relocations in this file.\n").expect("empty"),
+            0
+        );
+    }
+
+    #[test]
+    fn rejects_non_relative_relocations_and_dt_needed() {
+        let r = "\
+Relocation section '.rela.plt' at offset 0x4000 contains 1 entry:
+  Offset          Info           Type           Sym. Value    Sym. Name + Addend
+0000000000005010  0000000100000007 R_X86_64_JUMP_SLOT 0000000000000000 foo + 0
+";
+        let err = check_relocations(r).expect_err("must reject JUMP_SLOT");
+        assert!(err.contains("R_X86_64_JUMP_SLOT"), "{err}");
+
+        let dyn_err =
+            check_dynamic_section(" 0x0000000000000001 (NEEDED) Shared library: [libc.so.6]\n")
+                .expect_err("must reject NEEDED");
+        assert!(dyn_err.contains("DT_NEEDED"), "{dyn_err}");
     }
 }

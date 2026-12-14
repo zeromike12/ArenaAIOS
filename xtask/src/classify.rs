@@ -135,6 +135,7 @@ pub fn guest_test_lines(lines: &[&str]) -> BTreeMap<String, Vec<&'static str>> {
     for line in lines {
         // The prefixes are the *same single literals* the guest writes, so the
         // grammar is shared by construction rather than by convention.
+        let mut matched = false;
         for (prefix, kind) in [
             (marker::TEST_BEGIN_PREFIX, "begin"),
             (marker::TEST_PASS_PREFIX, "pass"),
@@ -149,6 +150,21 @@ pub fn guest_test_lines(lines: &[&str]) -> BTreeMap<String, Vec<&'static str>> {
                 .filter(|name| !name.is_empty())
                 .unwrap_or(MALFORMED);
             map.entry(name.to_string()).or_default().push(kind);
+            matched = true;
+            break;
+        }
+        if matched {
+            continue;
+        }
+        for (bare, kind) in [
+            (marker::TEST_BEGIN, "begin"),
+            (marker::TEST_PASS, "pass"),
+            (marker::TEST_FAIL, "fail"),
+        ] {
+            if line.starts_with(bare) {
+                map.entry(MALFORMED.to_string()).or_default().push(kind);
+                break;
+            }
         }
     }
     map
@@ -489,7 +505,10 @@ mod tests {
     #[test]
     fn rejects_duplicate_test() {
         let mut s = good_serial();
-        s.push_str(&format!("{} framework-selfcheck ok\n", marker::TEST_PASS));
+        s.push_str(&format!(
+            "{}framework-selfcheck detail=ok\n",
+            marker::TEST_PASS_PREFIX
+        ));
         let v = classify(&qualify_spec(), 33, &s);
         assert_eq!(v.classification, Classification::Unexpected);
         assert!(v.reasons.iter().any(|r| r.contains("terminal count")));
@@ -498,10 +517,22 @@ mod tests {
     #[test]
     fn rejects_contradictory_test_markers() {
         let mut s = good_serial();
-        s.push_str(&format!("{} framework-selfcheck bad\n", marker::TEST_FAIL));
+        s.push_str(&format!(
+            "{}framework-selfcheck detail=bad\n",
+            marker::TEST_FAIL_PREFIX
+        ));
         let v = classify(&qualify_spec(), 33, &s);
         assert_eq!(v.classification, Classification::Unexpected);
         assert!(v.reasons.iter().any(|r| r.contains("contradictory")));
+    }
+
+    #[test]
+    fn rejects_malformed_test_marker_without_test_field() {
+        let mut s = good_serial();
+        s.push_str(&format!("{} rogue-format\n", marker::TEST_PASS));
+        let v = classify(&qualify_spec(), 33, &s);
+        assert_eq!(v.classification, Classification::Unexpected);
+        assert!(v.reasons.iter().any(|r| r.contains("<malformed>")));
     }
 
     #[test]
@@ -574,8 +605,9 @@ mod tests {
     #[test]
     fn hang_requires_timeout_and_silence_after_marker() {
         let s = format!(
-            "{}\n{} handoff=1\n{} variant=1 action=idle-forever\n",
+            "{}\n{}\n{} handoff=1\n{} variant=1 action=idle-forever\n",
             marker::BOOT,
+            marker::BOOT_SUCCESS_MARKER,
             marker::KERNEL_ENTRY,
             marker::KERNEL_HANG
         );
@@ -593,8 +625,9 @@ mod tests {
     #[test]
     fn panic_case_requires_panic_marker() {
         let s = format!(
-            "{}\n{} handoff=1\n{} source=kernel\n",
+            "{}\n{}\n{} handoff=1\n{} source=kernel\n",
             marker::BOOT,
+            marker::BOOT_SUCCESS_MARKER,
             marker::KERNEL_ENTRY,
             marker::KERNEL_PANIC
         );
@@ -608,7 +641,12 @@ mod tests {
         let v = classify(
             &case_of("p"),
             63,
-            &format!("{}\n{}\n", marker::BOOT, marker::KERNEL_ENTRY),
+            &format!(
+                "{}\n{}\n{}\n",
+                marker::BOOT,
+                marker::BOOT_SUCCESS_MARKER,
+                marker::KERNEL_ENTRY
+            ),
         );
         assert_eq!(v.classification, Classification::Unexpected);
     }
@@ -616,8 +654,9 @@ mod tests {
     #[test]
     fn panic_case_rejects_testpass() {
         let s = format!(
-            "{}\n{} handoff=1\n{} source=kernel\n{}\n",
+            "{}\n{}\n{} handoff=1\n{} source=kernel\n{}\n",
             marker::BOOT,
+            marker::BOOT_SUCCESS_MARKER,
             marker::KERNEL_ENTRY,
             marker::KERNEL_PANIC,
             marker::KERNEL_TESTPASS
@@ -628,7 +667,12 @@ mod tests {
 
     #[test]
     fn fault_case_requires_exact_reason() {
-        let base = format!("{}\n{} handoff=1\n", marker::BOOT, marker::KERNEL_ENTRY);
+        let base = format!(
+            "{}\n{}\n{} handoff=1\n",
+            marker::BOOT,
+            marker::BOOT_SUCCESS_MARKER,
+            marker::KERNEL_ENTRY
+        );
         let good = format!(
             "{} reason=bad-magic version_seen=0\n",
             marker::KERNEL_REJECT
@@ -654,8 +698,9 @@ mod tests {
     #[test]
     fn fault_case_rejects_suite_execution() {
         let s = format!(
-            "{}\n{} handoff=1\n{} reason=bad-magic\n{}\n",
+            "{}\n{}\n{} handoff=1\n{} reason=bad-magic\n{}\n",
             marker::BOOT,
+            marker::BOOT_SUCCESS_MARKER,
             marker::KERNEL_ENTRY,
             marker::KERNEL_REJECT,
             marker::KERNEL_TESTPASS

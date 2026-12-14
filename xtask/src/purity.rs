@@ -345,7 +345,9 @@ mod tests {
             // Either the marker is followed by a field name (so it cannot be a
             // suffix of another marker), or it is a whole marker used bare.
             assert!(
-                literal.contains(" test=") || !literal.contains(' '),
+                literal.contains(" test=")
+                    || literal.contains(" channel=")
+                    || !literal.contains(' '),
                 "unexpected literal shape: {literal:?}"
             );
         }

@@ -112,13 +112,14 @@ fn do_build(
     };
 
     // Product image (arenaos.img) is part of every build.
+    let img_start = Instant::now();
     let image_dir = out_dir(repo).join("images");
     let product_image = image_dir.join("arenaos.img");
     vm::build_image(&normal_loader, &product_image, "ARENAOS")?;
     timings.push(TimingSample {
         label: "image_build".into(),
-        ms: 0,
-    }); // refined by caller from measured span below
+        ms: img_start.elapsed().as_millis(),
+    });
 
     if full {
         let start = Instant::now();
@@ -357,7 +358,7 @@ fn lane_quick(repo: &Path) -> u8 {
 
     let ms = start.elapsed().as_millis();
     write_timings(&dir, &timings, ms);
-    let _ = std::fs::write(dir.join("verify.sh"), VERIFY_SH);
+    write_verify_script(&dir.join("verify.sh"));
     if ms > BUDGET_QUICK_MS {
         reasons.push(format!(
             "quick lane exceeded {BUDGET_QUICK_MS} ms budget (took {ms} ms)"
@@ -426,7 +427,7 @@ fn lane_guest(repo: &Path) -> u8 {
     }
     let ms = start.elapsed().as_millis();
     write_timings(&dir, &timings, ms);
-    let _ = std::fs::write(dir.join("verify.sh"), VERIFY_SH);
+    write_verify_script(&dir.join("verify.sh"));
     if ms > BUDGET_GUEST_MS {
         reasons.push(format!(
             "guest lane exceeded {BUDGET_GUEST_MS} ms budget (took {ms} ms)"
@@ -454,7 +455,7 @@ fn lane_phase(repo: &Path, mode: &str) -> u8 {
     if !doctor.ok {
         reasons.push(format!("doctor gaps: {}", doctor.missing.join(" ")));
     }
-    let _ = std::fs::write(dir.join("verify.sh"), VERIFY_SH);
+    write_verify_script(&dir.join("verify.sh"));
 
     // ---- build ----------------------------------------------------------
     let build_start = Instant::now();
@@ -791,6 +792,19 @@ fn write_timings(dir: &Path, timings: &[TimingSample], total_ms: u128) {
     }
     s.push_str(&format!("lane_total_ms={total_ms}\n"));
     let _ = sys::write(&dir.join("timings.env"), &s);
+}
+
+fn write_verify_script(path: &Path) {
+    let _ = sys::write(path, VERIFY_SH);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(path) {
+            let mut perms = meta.permissions();
+            perms.set_mode(0o755);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+    }
 }
 
 fn fail_lane(dir: &Path, lane: &str, reasons: Vec<String>) -> u8 {
