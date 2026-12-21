@@ -56,8 +56,10 @@ mod mm;
 mod sched;
 mod serial;
 mod sync;
+mod syscall;
 mod timer;
 mod traps;
+mod usermem;
 
 // The guest qualification suite and test-only exception triggers/probes are
 // compiled out of the production image.

@@ -28,6 +28,8 @@
 
 use crate::clock;
 use crate::stack::GuardedStack;
+use arena_abi::elf::PAGE_SIZE;
+use arena_abi::syscall::{is_canonical_user_rip, ProcessPersonality, USER_VA_MAX, USER_VA_MIN};
 
 /// Bounded maximum number of concurrent threads in the kernel TCB table
 /// (slot 0 = bootstrap thread, slot 1 = dedicated idle thread, slots 2..64 =
@@ -194,6 +196,91 @@ pub enum ThreadState {
     Reclaiming,
 }
 
+/// Privilege mode of a scheduled thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThreadMode {
+    /// Kernel thread executing exclusively in Ring 0 (`kernel_cr3`).
+    Kernel,
+    /// User-mode thread executing in Ring 3 with an isolated user `CR3` and
+    /// dedicated guarded Ring 0 kernel stack.
+    User,
+}
+
+/// Architectural fault details captured when a Ring 3 thread is contained
+/// without crashing Ring 0 (ADR-0011).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UserFaultInfo {
+    /// CPU exception vector (`0..=31`, e.g. `13` `#GP`, `14` `#PF`, `6` `#UD`).
+    pub vector: u8,
+    /// Hardware error code pushed by the CPU (or `0` for vectors without one).
+    pub error_code: u64,
+    /// Faulting linear address read from `CR2` on `#PF` (`0` otherwise).
+    pub cr2: u64,
+    /// Faulting Ring 3 instruction pointer (`RIP`).
+    pub rip: u64,
+}
+
+/// Terminal exit or fault status recorded for a completed thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThreadExitStatus {
+    /// Thread terminated cleanly (via `SYS_EXIT(code)` or kernel thread return).
+    Exited(u64),
+    /// User-mode thread was contained after raising a hardware exception or
+    /// violating canonical `SYSRETQ` return `RIP` invariants.
+    Faulted(UserFaultInfo),
+}
+
+/// Creation parameters for a Ring 3 user thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UserThreadConfig {
+    /// Opaque generation-checked user address-space identifier (`AddressSpaceId::as_u64()`).
+    pub address_space_id: u64,
+    /// Page-aligned physical PML4 address (`CR3`) of the thread's user address space.
+    pub cr3_phys: u64,
+    /// Multi-personality syscall ABI bound to this thread.
+    pub personality: ProcessPersonality,
+    /// Initial user `IA32_FS_BASE` (canonical lower-half or `0`).
+    pub fs_base: u64,
+    /// Initial user `IA32_GS_BASE` loaded via `IA32_KERNEL_GS_BASE` + `SWAPGS`
+    /// (canonical lower-half or `0`).
+    pub gs_base: u64,
+    /// Initial Ring 3 instruction pointer (`[USER_VA_MIN, USER_VA_MAX)`).
+    pub user_entry: u64,
+    /// Initial Ring 3 stack pointer (16-byte aligned in `[USER_VA_MIN, USER_VA_MAX]`).
+    pub user_rsp: u64,
+    /// Initial argument passed to Ring 3 in `rdi`.
+    pub user_arg: u64,
+}
+
+/// Validate that `cfg` satisfies all Ring 3 entry, stack alignment, CR3, and
+/// canonical lower-half `FS_BASE`/`GS_BASE` invariants.
+pub const fn validate_user_thread_config(cfg: &UserThreadConfig) -> bool {
+    if cfg.cr3_phys == 0 || !cfg.cr3_phys.is_multiple_of(PAGE_SIZE) {
+        return false;
+    }
+    if cfg.user_entry < USER_VA_MIN || cfg.user_entry >= USER_VA_MAX {
+        return false;
+    }
+    if cfg.user_rsp < USER_VA_MIN || cfg.user_rsp > USER_VA_MAX || !cfg.user_rsp.is_multiple_of(16)
+    {
+        return false;
+    }
+    if !is_canonical_user_rip(cfg.fs_base) || !is_canonical_user_rip(cfg.gs_base) {
+        return false;
+    }
+    true
+}
+
+/// Reserved high wait-key bit distinguishing per-thread completion wait channels
+/// from ordinary `WaitEvent` keys and `park_forever()` (`u64::MAX`).
+pub const WAIT_KEY_THREAD_EXIT_BIT: u64 = 1u64 << 62;
+
+/// Compute the deterministic scheduler wait-channel key woken when `tid` exits
+/// or faults.
+pub const fn thread_exit_wait_key(tid: ThreadId) -> u64 {
+    WAIT_KEY_THREAD_EXIT_BIT | (tid.as_u64() & !(3u64 << 62))
+}
+
 /// Thread Control Block (TCB) stored in the fixed-size scheduler table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ThreadControlBlock {
@@ -201,6 +288,8 @@ pub struct ThreadControlBlock {
     pub generation: u32,
     /// Explicit lifecycle state.
     pub state: ThreadState,
+    /// Kernel vs Ring 3 user privilege mode.
+    pub mode: ThreadMode,
     /// True iff this slot is currently enqueued in the ready queue.
     pub in_ready_queue: bool,
     /// True iff this slot is currently enqueued in the exited zombie queue.
@@ -215,16 +304,33 @@ pub struct ThreadControlBlock {
     pub stack: Option<GuardedStack>,
     /// Valid stack bounds `(bottom, top)` for runtime RSP sanity checks.
     pub stack_bottom: u64,
-    /// Exclusive top of the thread's stack.
+    /// Exclusive top of the thread's kernel stack (`TSS.RSP0` / `PER_CPU.kernel_rsp0`).
     pub stack_top: u64,
     /// Total number of times this thread was scheduled onto the CPU.
     pub run_count: u64,
+    /// Opaque user address-space handle (`None` for kernel threads).
+    pub address_space_id: Option<u64>,
+    /// Physical PML4 address loaded into `CR3` when this thread runs.
+    pub cr3_phys: u64,
+    /// Multi-personality syscall ABI bound to this thread.
+    pub personality: ProcessPersonality,
+    /// Per-thread user `IA32_FS_BASE` (`0` for kernel threads).
+    pub fs_base: u64,
+    /// Per-thread user `IA32_GS_BASE` (`0` for kernel threads).
+    pub gs_base: u64,
+    /// Initial Ring 3 entry `RIP` (`0` for kernel threads).
+    pub user_entry: u64,
+    /// Initial Ring 3 stack pointer `RSP` (`0` for kernel threads).
+    pub user_rsp: u64,
+    /// Initial Ring 3 entry argument (`rdi`, `0` for kernel threads).
+    pub user_arg: u64,
 }
 
 impl ThreadControlBlock {
     const UNUSED: Self = Self {
         generation: 0,
         state: ThreadState::Unused,
+        mode: ThreadMode::Kernel,
         in_ready_queue: false,
         in_exited_queue: false,
         is_bootstrap: false,
@@ -234,6 +340,14 @@ impl ThreadControlBlock {
         stack_bottom: 0,
         stack_top: 0,
         run_count: 0,
+        address_space_id: None,
+        cr3_phys: 0,
+        personality: ProcessPersonality::Native,
+        fs_base: 0,
+        gs_base: 0,
+        user_entry: 0,
+        user_rsp: 0,
+        user_arg: 0,
     };
 
     /// Current `ThreadId` for this slot if occupied.
@@ -265,6 +379,11 @@ pub enum SchedError {
     CannotBlockIdleThread,
     /// Slot was not in the expected state for reclamation completion.
     InvalidReclaimState,
+    /// Supplied [`UserThreadConfig`] violated Ring 3 entry, stack, CR3, or
+    /// canonical `FS_BASE`/`GS_BASE` invariants.
+    InvalidUserConfig,
+    /// Guarded kernel-stack allocation failed while spawning a thread.
+    StackAllocationFailed,
 }
 
 impl SchedError {
@@ -279,6 +398,8 @@ impl SchedError {
             SchedError::CannotDestroySpecialThread => "sched-cannot-destroy-special",
             SchedError::CannotBlockIdleThread => "sched-cannot-block-idle",
             SchedError::InvalidReclaimState => "sched-invalid-reclaim-state",
+            SchedError::InvalidUserConfig => "sched-invalid-user-config",
+            SchedError::StackAllocationFailed => "sched-stack-alloc-failed",
         }
     }
 }
@@ -295,6 +416,16 @@ pub struct SwitchPlan {
     pub prev_id: ThreadId,
     /// Identifier of next thread.
     pub next_id: ThreadId,
+    /// Incoming thread's Ring 0 kernel stack top (`TSS.RSP0` / `PER_CPU.kernel_rsp0`).
+    pub next_kernel_rsp0: u64,
+    /// Outgoing thread's physical `CR3` PML4 address.
+    pub prev_cr3: u64,
+    /// Incoming thread's physical `CR3` PML4 address.
+    pub next_cr3: u64,
+    /// Incoming thread's `IA32_FS_BASE`.
+    pub next_fs_base: u64,
+    /// Incoming thread's user `IA32_GS_BASE` (loaded into `IA32_KERNEL_GS_BASE`).
+    pub next_gs_base: u64,
 }
 
 /// Scheduler runtime accounting snapshot.
@@ -373,7 +504,10 @@ impl SlotRing {
 /// Pure, allocation-free, deterministic single-CPU round-robin scheduler core.
 pub struct SchedulerCore {
     initialized: bool,
+    kernel_cr3: u64,
     threads: [ThreadControlBlock; MAX_THREADS],
+    completed: [Option<(ThreadId, ThreadExitStatus)>; MAX_THREADS],
+    completed_cursor: usize,
     current: usize,
     ready: SlotRing,
     exited: SlotRing,
@@ -390,7 +524,10 @@ impl SchedulerCore {
     pub const fn new() -> Self {
         Self {
             initialized: false,
+            kernel_cr3: 0,
             threads: [ThreadControlBlock::UNUSED; MAX_THREADS],
+            completed: [None; MAX_THREADS],
+            completed_cursor: 0,
             current: BOOT_THREAD_SLOT,
             ready: SlotRing::new(),
             exited: SlotRing::new(),
@@ -409,21 +546,25 @@ impl SchedulerCore {
     }
 
     /// Initialize the scheduler with explicit bootstrap (slot 0) and dedicated
-    /// idle (slot 1) threads, returning `(boot_id, idle_id)`.
+    /// idle (slot 1) threads on `kernel_cr3`, returning `(boot_id, idle_id)`.
     pub fn init(
         &mut self,
         boot_stack_bottom: u64,
         boot_stack_top: u64,
         idle_stack: GuardedStack,
+        kernel_cr3: u64,
     ) -> Result<(ThreadId, ThreadId), SchedError> {
         if self.initialized {
             return Err(SchedError::AlreadyInitialized);
         }
-        // Slot 0: Bootstrap thread (currently executing on UEFI-owned guarded boot stack).
+        self.kernel_cr3 = kernel_cr3;
+
+        // Slot 0: Bootstrap thread (currently executing on kernel boot stack).
         let boot_gen = 1u32;
         self.threads[BOOT_THREAD_SLOT] = ThreadControlBlock {
             generation: boot_gen,
             state: ThreadState::Running,
+            mode: ThreadMode::Kernel,
             in_ready_queue: false,
             in_exited_queue: false,
             is_bootstrap: true,
@@ -433,6 +574,14 @@ impl SchedulerCore {
             stack_bottom: boot_stack_bottom,
             stack_top: boot_stack_top,
             run_count: 1,
+            address_space_id: None,
+            cr3_phys: kernel_cr3,
+            personality: ProcessPersonality::Native,
+            fs_base: 0,
+            gs_base: 0,
+            user_entry: 0,
+            user_rsp: 0,
+            user_arg: 0,
         };
 
         // Slot 1: Dedicated idle fallback thread (never enters ordinary ready queue).
@@ -440,6 +589,7 @@ impl SchedulerCore {
         self.threads[IDLE_THREAD_SLOT] = ThreadControlBlock {
             generation: idle_gen,
             state: ThreadState::Ready,
+            mode: ThreadMode::Kernel,
             in_ready_queue: false,
             in_exited_queue: false,
             is_bootstrap: false,
@@ -449,8 +599,18 @@ impl SchedulerCore {
             stack_bottom: idle_stack.bottom,
             stack_top: idle_stack.top,
             run_count: 0,
+            address_space_id: None,
+            cr3_phys: kernel_cr3,
+            personality: ProcessPersonality::Native,
+            fs_base: 0,
+            gs_base: 0,
+            user_entry: 0,
+            user_rsp: 0,
+            user_arg: 0,
         };
 
+        self.completed = [None; MAX_THREADS];
+        self.completed_cursor = 0;
         self.current = BOOT_THREAD_SLOT;
         self.ready = SlotRing::new();
         self.exited = SlotRing::new();
@@ -481,6 +641,43 @@ impl SchedulerCore {
         }
     }
 
+    /// Current running thread's ABI personality.
+    pub const fn current_personality(&self) -> ProcessPersonality {
+        if !self.initialized {
+            ProcessPersonality::Native
+        } else {
+            self.threads[self.current].personality
+        }
+    }
+
+    /// Launch parameters `(UserThreadConfig, kernel_rsp0)` for the current
+    /// thread if it is a Ring 3 user thread.
+    pub const fn current_user_launch(&self) -> Option<(UserThreadConfig, u64)> {
+        if !self.initialized {
+            return None;
+        }
+        let t = &self.threads[self.current];
+        if !matches!(t.mode, ThreadMode::User) {
+            return None;
+        }
+        let Some(as_id) = t.address_space_id else {
+            return None;
+        };
+        Some((
+            UserThreadConfig {
+                address_space_id: as_id,
+                cr3_phys: t.cr3_phys,
+                personality: t.personality,
+                fs_base: t.fs_base,
+                gs_base: t.gs_base,
+                user_entry: t.user_entry,
+                user_rsp: t.user_rsp,
+                user_arg: t.user_arg,
+            },
+            t.stack_top,
+        ))
+    }
+
     /// Inspect a live thread's state by `ThreadId`.
     pub fn thread_state(&self, tid: ThreadId) -> Option<ThreadState> {
         let slot = self.resolve_slot(tid).ok()?;
@@ -492,6 +689,18 @@ impl SchedulerCore {
         let slot = self.resolve_slot(tid).ok()?;
         let t = &self.threads[slot];
         Some((t.stack_bottom, t.stack_top))
+    }
+
+    /// Query the recorded completion status (`Exited` or `Faulted`) for exact
+    /// generation-checked `tid`, preserved across [`Self::take_exited_for_reclaim`]
+    /// and [`Self::finish_reclaim`].
+    pub fn get_exit_status(&self, tid: ThreadId) -> Option<ThreadExitStatus> {
+        for entry in self.completed.iter().flatten() {
+            if entry.0 == tid {
+                return Some(entry.1);
+            }
+        }
+        None
     }
 
     /// True if at least one ordinary thread is sitting in the ready queue.
@@ -521,20 +730,12 @@ impl SchedulerCore {
         if !self.initialized {
             return Err(SchedError::NotInitialized);
         }
-        let Some(slot) = self
-            .threads
-            .iter()
-            .enumerate()
-            .skip(IDLE_THREAD_SLOT + 1)
-            .find_map(|(slot, tcb)| matches!(tcb.state, ThreadState::Unused).then_some(slot))
-        else {
-            return Err(SchedError::ThreadTableFull);
-        };
-
+        let slot = self.alloc_slot()?;
         let next_gen = self.threads[slot].generation.wrapping_add(1).max(1);
         self.threads[slot] = ThreadControlBlock {
             generation: next_gen,
             state: ThreadState::Ready,
+            mode: ThreadMode::Kernel,
             in_ready_queue: false,
             in_exited_queue: false,
             is_bootstrap: false,
@@ -544,11 +745,79 @@ impl SchedulerCore {
             stack_bottom: stack.bottom,
             stack_top: stack.top,
             run_count: 0,
+            address_space_id: None,
+            cr3_phys: self.kernel_cr3,
+            personality: ProcessPersonality::Native,
+            fs_base: 0,
+            gs_base: 0,
+            user_entry: 0,
+            user_rsp: 0,
+            user_arg: 0,
         };
         self.live_threads += 1;
         self.enqueue_ready(slot);
 
         Ok((slot, ThreadId::from_parts(slot as u16, next_gen)))
+    }
+
+    /// Register a newly prepared Ring 3 user thread with its exclusively owned
+    /// guarded Ring 0 kernel stack and validated [`UserThreadConfig`],
+    /// enqueueing it into the ready queue.
+    pub fn spawn_user(
+        &mut self,
+        stack: GuardedStack,
+        config: UserThreadConfig,
+    ) -> Result<(usize, ThreadId), SchedError> {
+        if !self.initialized {
+            return Err(SchedError::NotInitialized);
+        }
+        if !validate_user_thread_config(&config)
+            || (self.kernel_cr3 != 0 && config.cr3_phys == self.kernel_cr3)
+        {
+            return Err(SchedError::InvalidUserConfig);
+        }
+        let slot = self.alloc_slot()?;
+        let next_gen = self.threads[slot].generation.wrapping_add(1).max(1);
+        self.threads[slot] = ThreadControlBlock {
+            generation: next_gen,
+            state: ThreadState::Ready,
+            mode: ThreadMode::User,
+            in_ready_queue: false,
+            in_exited_queue: false,
+            is_bootstrap: false,
+            is_idle: false,
+            remaining_slice: self.time_slice_ticks,
+            stack: Some(stack),
+            stack_bottom: stack.bottom,
+            stack_top: stack.top,
+            run_count: 0,
+            address_space_id: Some(config.address_space_id),
+            cr3_phys: config.cr3_phys,
+            personality: config.personality,
+            fs_base: config.fs_base,
+            gs_base: config.gs_base,
+            user_entry: config.user_entry,
+            user_rsp: config.user_rsp,
+            user_arg: config.user_arg,
+        };
+        self.live_threads += 1;
+        self.enqueue_ready(slot);
+
+        Ok((slot, ThreadId::from_parts(slot as u16, next_gen)))
+    }
+
+    fn alloc_slot(&self) -> Result<usize, SchedError> {
+        self.threads
+            .iter()
+            .enumerate()
+            .skip(IDLE_THREAD_SLOT + 1)
+            .find_map(|(slot, tcb)| matches!(tcb.state, ThreadState::Unused).then_some(slot))
+            .ok_or(SchedError::ThreadTableFull)
+    }
+
+    fn record_completed(&mut self, tid: ThreadId, status: ThreadExitStatus) {
+        self.completed[self.completed_cursor] = Some((tid, status));
+        self.completed_cursor = (self.completed_cursor + 1) % MAX_THREADS;
     }
 
     /// Handle one hardware timer tick at monotonic tick `now_ticks` (called
@@ -717,11 +986,16 @@ impl SchedulerCore {
         Ok(())
     }
 
-    /// Terminate the currently executing ordinary thread, queueing its slot for
-    /// deferred reclamation from another safe execution context.
+    /// Terminate the currently executing ordinary thread with explicit
+    /// completion `status` (`Exited` or `Faulted`), queueing its slot for
+    /// deferred reclamation and waking any threads blocked on
+    /// [`thread_exit_wait_key`].
     ///
     /// Refuses to exit the bootstrap or idle threads.
-    pub fn prepare_exit(&mut self) -> Result<SwitchPlan, SchedError> {
+    pub fn prepare_exit_with_status(
+        &mut self,
+        status: ThreadExitStatus,
+    ) -> Result<SwitchPlan, SchedError> {
         if !self.initialized {
             return Err(SchedError::NotInitialized);
         }
@@ -729,14 +1003,28 @@ impl SchedulerCore {
         if self.threads[prev].is_idle || self.threads[prev].is_bootstrap {
             return Err(SchedError::CannotDestroySpecialThread);
         }
+        let prev_id = self.threads[prev]
+            .id(prev)
+            .ok_or(SchedError::InvalidThreadId)?;
+        self.record_completed(prev_id, status);
         self.threads[prev].state = ThreadState::Exited;
         if !self.threads[prev].in_exited_queue {
             self.threads[prev].in_exited_queue = true;
             let pushed = self.exited.push_back(prev);
             debug_assert!(pushed);
         }
+        let _ = self.wake_all(thread_exit_wait_key(prev_id));
         let next = self.pick_next_or_idle();
         Ok(self.dispatch_next(prev, next))
+    }
+
+    /// Terminate the currently executing ordinary thread with exit code `0`,
+    /// queueing its slot for deferred reclamation from another safe execution
+    /// context.
+    ///
+    /// Refuses to exit the bootstrap or idle threads.
+    pub fn prepare_exit(&mut self) -> Result<SwitchPlan, SchedError> {
+        self.prepare_exit_with_status(ThreadExitStatus::Exited(0))
     }
 
     /// Pop one exited thread whose stack can safely be reclaimed by the current
@@ -931,6 +1219,11 @@ impl SchedulerCore {
             next_id: self.threads[next]
                 .id(next)
                 .unwrap_or(ThreadId::from_parts(next as u16, 1)),
+            next_kernel_rsp0: self.threads[next].stack_top,
+            prev_cr3: self.threads[prev].cr3_phys,
+            next_cr3: self.threads[next].cr3_phys,
+            next_fs_base: self.threads[next].fs_base,
+            next_gs_base: self.threads[next].gs_base,
         }
     }
 }
@@ -946,11 +1239,15 @@ mod tests {
     use super::*;
     use crate::stack::StackSlotAllocator;
 
+    const TEST_KERNEL_CR3: u64 = 0x0010_0000;
+
     fn make_initialized() -> (SchedulerCore, StackSlotAllocator, ThreadId, ThreadId) {
         let mut sched = SchedulerCore::new();
         let mut slots = StackSlotAllocator::new();
         let idle_stack = slots.alloc_slot().unwrap();
-        let (boot_id, idle_id) = sched.init(0x100_1000, 0x101_8000, idle_stack).unwrap();
+        let (boot_id, idle_id) = sched
+            .init(0x100_1000, 0x101_8000, idle_stack, TEST_KERNEL_CR3)
+            .unwrap();
         sched.check_invariants().unwrap();
         (sched, slots, boot_id, idle_id)
     }
@@ -1144,6 +1441,223 @@ mod tests {
         let (new_slot, new_tid) = sched.register_thread(new_stack).unwrap();
         assert_eq!(new_slot, slot);
         assert_eq!(new_tid.generation(), tid.generation() + 1);
+        sched.check_invariants().unwrap();
+    }
+
+    #[test]
+    fn user_thread_spawn_validation_and_switch_plan_fields() {
+        let (mut sched, mut slots, boot_id, _idle_id) = make_initialized();
+
+        let base_cfg = UserThreadConfig {
+            address_space_id: 0x0001_0000,
+            cr3_phys: 0x0020_0000,
+            personality: ProcessPersonality::Native,
+            fs_base: 0x0000_0000_0050_0000,
+            gs_base: 0x0000_0000_0060_0000,
+            user_entry: 0x0000_0000_0040_0000,
+            user_rsp: 0x0000_0000_0070_0000,
+            user_arg: 0x1234,
+        };
+
+        // Invalid user configs rejected fail-closed without consuming a slot.
+        let bad_configs = [
+            UserThreadConfig {
+                cr3_phys: 0,
+                ..base_cfg
+            },
+            UserThreadConfig {
+                cr3_phys: 0x0020_0123,
+                ..base_cfg
+            },
+            UserThreadConfig {
+                cr3_phys: TEST_KERNEL_CR3,
+                ..base_cfg
+            },
+            UserThreadConfig {
+                user_entry: 0x0FFF,
+                ..base_cfg
+            },
+            UserThreadConfig {
+                user_entry: USER_VA_MAX,
+                ..base_cfg
+            },
+            UserThreadConfig {
+                user_rsp: 0x0000_0000_0070_0008, // misaligned
+                ..base_cfg
+            },
+            UserThreadConfig {
+                user_rsp: USER_VA_MAX + 16,
+                ..base_cfg
+            },
+            UserThreadConfig {
+                fs_base: 0x0000_8000_0000_0000, // non-canonical
+                ..base_cfg
+            },
+            UserThreadConfig {
+                gs_base: 0xFFFF_8000_0000_0000, // higher-half
+                ..base_cfg
+            },
+        ];
+        for bad in bad_configs {
+            let st = slots.alloc_slot().unwrap();
+            assert_eq!(
+                sched.spawn_user(st, bad),
+                Err(SchedError::InvalidUserConfig)
+            );
+            slots.free_slot(st).unwrap();
+        }
+        assert_eq!(sched.stats().live_threads, 2);
+
+        // Spawn two distinct user threads with different CR3/FS_BASE/GS_BASE/personality.
+        let st1 = slots.alloc_slot().unwrap();
+        let (_, u1) = sched.spawn_user(st1, base_cfg).unwrap();
+
+        let cfg2 = UserThreadConfig {
+            address_space_id: 0x0002_0001,
+            cr3_phys: 0x0030_0000,
+            personality: ProcessPersonality::WindowsNt,
+            fs_base: 0x0000_0001_0000_1000,
+            gs_base: 0x0000_0001_4000_2000,
+            user_entry: 0x0000_0001_4000_0000,
+            user_rsp: USER_VA_MAX, // inclusive max allowed if 16-byte aligned
+            user_arg: 0x5678,
+        };
+        let st2 = slots.alloc_slot().unwrap();
+        let (_, u2) = sched.spawn_user(st2, cfg2).unwrap();
+        sched.check_invariants().unwrap();
+
+        // Switch boot -> u1: verify CR3, kernel_rsp0, fs_base, gs_base, personality, launch.
+        let p1 = sched.prepare_yield().unwrap();
+        assert_eq!(p1.prev_id, boot_id);
+        assert_eq!(p1.next_id, u1);
+        assert_eq!(p1.prev_cr3, TEST_KERNEL_CR3);
+        assert_eq!(p1.next_cr3, base_cfg.cr3_phys);
+        assert_eq!(p1.next_kernel_rsp0, st1.top);
+        assert_eq!(p1.next_fs_base, base_cfg.fs_base);
+        assert_eq!(p1.next_gs_base, base_cfg.gs_base);
+        assert_eq!(sched.current_personality(), ProcessPersonality::Native);
+        assert_eq!(sched.current_user_launch(), Some((base_cfg, st1.top)));
+
+        // Switch u1 -> u2: verify distinct CR3/RSP0/FS/GS and WindowsNt personality.
+        let p2 = sched.prepare_yield().unwrap();
+        assert_eq!(p2.prev_id, u1);
+        assert_eq!(p2.next_id, u2);
+        assert_eq!(p2.prev_cr3, base_cfg.cr3_phys);
+        assert_eq!(p2.next_cr3, cfg2.cr3_phys);
+        assert_eq!(p2.next_kernel_rsp0, st2.top);
+        assert_eq!(p2.next_fs_base, cfg2.fs_base);
+        assert_eq!(p2.next_gs_base, cfg2.gs_base);
+        assert_eq!(sched.current_personality(), ProcessPersonality::WindowsNt);
+        assert_eq!(sched.current_user_launch(), Some((cfg2, st2.top)));
+
+        // Switch u2 -> boot: verify restoration of kernel_cr3 and zeroed fs/gs bases.
+        let p3 = sched.prepare_yield().unwrap();
+        assert_eq!(p3.prev_id, u2);
+        assert_eq!(p3.next_id, boot_id);
+        assert_eq!(p3.prev_cr3, cfg2.cr3_phys);
+        assert_eq!(p3.next_cr3, TEST_KERNEL_CR3);
+        assert_eq!(p3.next_kernel_rsp0, 0x101_8000);
+        assert_eq!(p3.next_fs_base, 0);
+        assert_eq!(p3.next_gs_base, 0);
+        assert_eq!(sched.current_user_launch(), None);
+        sched.check_invariants().unwrap();
+    }
+
+    #[test]
+    fn exit_and_fault_status_persist_across_reap_and_wake_waiters() {
+        let (mut sched, mut slots, boot_id, _idle_id) = make_initialized();
+
+        let cfg1 = UserThreadConfig {
+            address_space_id: 0x0001_0000,
+            cr3_phys: 0x0020_0000,
+            personality: ProcessPersonality::Native,
+            fs_base: 0,
+            gs_base: 0,
+            user_entry: 0x0040_0000,
+            user_rsp: 0x0050_0000,
+            user_arg: 0,
+        };
+        let cfg2 = UserThreadConfig {
+            address_space_id: 0x0002_0001,
+            cr3_phys: 0x0030_0000,
+            personality: ProcessPersonality::Linux,
+            ..cfg1
+        };
+
+        let (_, u1) = sched.spawn_user(slots.alloc_slot().unwrap(), cfg1).unwrap();
+        let (_, u2) = sched.spawn_user(slots.alloc_slot().unwrap(), cfg2).unwrap();
+
+        // Wait key carries the reserved exit bit and differs per ThreadId.
+        let wk1 = thread_exit_wait_key(u1);
+        let wk2 = thread_exit_wait_key(u2);
+        assert_ne!(wk1 & WAIT_KEY_THREAD_EXIT_BIT, 0);
+        assert_ne!(wk1, wk2);
+        assert_eq!(sched.get_exit_status(u1), None);
+
+        // Boot blocks waiting on u1's exit -> switches to u1.
+        let p1 = sched.prepare_block(wk1).unwrap();
+        assert_eq!(p1.prev_id, boot_id);
+        assert_eq!(p1.next_id, u1);
+        assert_eq!(
+            sched.thread_state(boot_id),
+            Some(ThreadState::Blocked { wait_key: wk1 })
+        );
+
+        // u1 exits with code 42 -> records Exited(42), wakes boot, switches to u2.
+        let p2 = sched
+            .prepare_exit_with_status(ThreadExitStatus::Exited(42))
+            .unwrap();
+        assert_eq!(p2.prev_id, u1);
+        assert_eq!(p2.next_id, u2);
+        assert_eq!(sched.thread_state(boot_id), Some(ThreadState::Ready));
+        assert_eq!(
+            sched.get_exit_status(u1),
+            Some(ThreadExitStatus::Exited(42))
+        );
+
+        // u2 faults with #PF -> records Faulted(info), switches back to boot.
+        let fault = UserFaultInfo {
+            vector: 14,
+            error_code: 0x06,
+            cr2: 0xFFFF_FFFF_8000_0000,
+            rip: 0x0040_0010,
+        };
+        let p3 = sched
+            .prepare_exit_with_status(ThreadExitStatus::Faulted(fault))
+            .unwrap();
+        assert_eq!(p3.prev_id, u2);
+        assert_eq!(p3.next_id, boot_id);
+        assert_eq!(
+            sched.get_exit_status(u2),
+            Some(ThreadExitStatus::Faulted(fault))
+        );
+        sched.check_invariants().unwrap();
+
+        // Reap both u1 and u2 and reuse their slots: recorded status for exact
+        // generation-checked u1 and u2 MUST persist!
+        for _ in 0..2 {
+            let (slot, _tid, st) = sched.take_exited_for_reclaim().unwrap();
+            slots.free_slot(st).unwrap();
+            sched.finish_reclaim(slot).unwrap();
+        }
+        assert_eq!(sched.stats().live_threads, 2);
+        assert_eq!(
+            sched.get_exit_status(u1),
+            Some(ThreadExitStatus::Exited(42))
+        );
+        assert_eq!(
+            sched.get_exit_status(u2),
+            Some(ThreadExitStatus::Faulted(fault))
+        );
+
+        // Reusing slot generates a new ThreadId with no recorded status yet.
+        let (_, u3) = sched.spawn_user(slots.alloc_slot().unwrap(), cfg1).unwrap();
+        assert_ne!(u3, u1);
+        assert_eq!(sched.get_exit_status(u3), None);
+        assert_eq!(
+            sched.get_exit_status(u1),
+            Some(ThreadExitStatus::Exited(42))
+        );
         sched.check_invariants().unwrap();
     }
 }

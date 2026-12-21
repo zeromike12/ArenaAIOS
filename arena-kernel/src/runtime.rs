@@ -86,6 +86,7 @@ pub fn normal_boot(info: &BootInfo) -> ! {
     // Lower-half identity mappings are gone after `init_memory`; rebind `info`
     // to its permanent higher-half `RO + NX` mapping before any further read.
     let info = mem.boot_info();
+    crate::syscall::init();
     if mm::heap_verify_integrity().is_err() {
         fault_fail("heap-integrity-failed");
     }

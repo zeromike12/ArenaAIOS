@@ -23,10 +23,11 @@ use crate::arch;
 use crate::cpu::addr_in_stack;
 use crate::cpu_tables;
 use crate::idt::{
-    exception_name, vector_uses_cr2, TrapFrame, IDT_ENTRIES, TRAP_STUB_STRIDE,
+    exception_name, vector_uses_cr2, TrapFrame, IDT_ENTRIES, TRAP_STUB_STRIDE, VEC_DF, VEC_PF,
     VEC_PIC_SPURIOUS_MASTER, VEC_PIC_SPURIOUS_SLAVE, VEC_TIMER,
 };
 use crate::runtime;
+use crate::sched_core::UserFaultInfo;
 use crate::serial;
 use crate::timer;
 use arena_abi::marker;
@@ -105,6 +106,12 @@ arena_trap_stubs_end:
     .hidden arena_common_trap_entry
     .type arena_common_trap_entry, @function
 arena_common_trap_entry:
+    # Conditional `swapgs` iff the trap originated in Ring 3 (`(saved_cs & 3) == 3`).
+    # At this point: [rsp+0]=vector, [rsp+8]=error_code, [rsp+16]=rip, [rsp+24]=cs.
+    test qword ptr [rsp + 24], 3
+    jz 1f
+    swapgs
+1:
     push rax
     push rbx
     push rcx
@@ -141,6 +148,13 @@ arena_common_trap_entry:
     pop rbx
     pop rax
     add rsp, 16
+
+    # Conditional `swapgs` iff returning to Ring 3 (`(saved_cs & 3) == 3`).
+    # At this point: [rsp+0]=rip, [rsp+8]=cs, [rsp+16]=rflags, [rsp+24]=rsp, [rsp+32]=ss.
+    test qword ptr [rsp + 8], 3
+    jz 2f
+    swapgs
+2:
     iretq
     .size arena_common_trap_entry, . - arena_common_trap_entry
     "#
@@ -184,6 +198,10 @@ pub fn init_idt() {
 /// `IF = 0` (Interrupt Gate entry).
 #[no_mangle]
 pub unsafe extern "C" fn arena_trap_dispatch(frame: &mut TrapFrame) {
+    // Guarantee `RFLAGS.AC = 0` inside every trap/IRQ/exception handler when
+    // `CR4.SMAP` is active (even if preempted or faulted inside `usermem`).
+    crate::usermem::clac_if_smap();
+
     let vec = (frame.vector & 0xff) as u8;
 
     // 1. Hardware timer IRQ (8254 PIT Channel 0 -> PIC IRQ 0 -> vector 32).
@@ -210,7 +228,32 @@ pub unsafe extern "C" fn arena_trap_dispatch(frame: &mut TrapFrame) {
         return;
     }
 
-    // 3. Test-only recoverable exception probes (COMPLETELY ABSENT from
+    // 3. Ring 0 `usermem` `#PF` exception-fixup recovery (production path):
+    //    recovers only exact registered user-copy instructions without kernel
+    //    panic, clearing `RFLAGS.AC` in the saved frame before returning.
+    if vec == VEC_PF && (frame.cs & 3) == 0 {
+        if let Some(fixup_rip) = crate::usermem::lookup_fixup(frame.rip) {
+            frame.rip = fixup_rip;
+            frame.rflags &= !(1 << 18);
+            return;
+        }
+    }
+
+    // 4. Ring 3 user-mode fault containment (production path): terminate the
+    //    offending user thread cleanly with `ThreadExitStatus::Faulted` while
+    //    leaving the kernel and all sibling threads alive and responsive.
+    //    `#DF` (vector 8) always escalates to the fatal kernel path.
+    if vec != VEC_DF && (frame.cs & 3) == 3 {
+        let cr2 = if vec == VEC_PF { arch::read_cr2() } else { 0 };
+        crate::sched::fault_current_user_thread(UserFaultInfo {
+            vector: vec,
+            error_code: frame.error_code,
+            cr2,
+            rip: frame.rip,
+        });
+    }
+
+    // 5. Test-only recoverable exception probes (COMPLETELY ABSENT from
     //    production builds without `test-exit`).
     #[cfg(feature = "test-exit")]
     if crate::test_probes::try_handle_recoverable(frame) {

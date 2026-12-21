@@ -181,6 +181,7 @@ pub fn run_all(suite: &mut Suite, info: &BootInfo) {
     // Lower-half identity mappings are gone after `init_memory`; rebind `info`
     // to its permanent higher-half `RO + NX` mapping before any subsequent read.
     let info = mem.boot_info();
+    crate::syscall::init();
 
     // P01 live CPU, exception, and periodic timer assertions run AFTER the
     // P02 CR3 transition to prove full post-switch functionality.

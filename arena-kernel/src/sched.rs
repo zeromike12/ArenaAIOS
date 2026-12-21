@@ -21,17 +21,21 @@
 use crate::arch;
 use crate::clock;
 use crate::context;
+use crate::cpu_tables;
 use crate::mm;
+use crate::paging::PTE_ADDR_MASK;
 use crate::runtime;
 use crate::sched_core::{
-    SchedError, SchedStats, SchedulerCore, SwitchFrame, SwitchPlan, ThreadId, IDLE_THREAD_SLOT,
-    MAX_THREADS,
+    thread_exit_wait_key, validate_user_thread_config, SchedError, SchedStats, SchedulerCore,
+    SwitchFrame, SwitchPlan, ThreadExitStatus, ThreadId, UserFaultInfo, UserThreadConfig,
+    IDLE_THREAD_SLOT, MAX_THREADS,
 };
 use crate::stack::{GuardedStack, StackError};
 use crate::sync::{self, IrqGuard, IrqLock};
 use crate::timer;
 use arena_abi::elf::PAGE_SIZE;
 use arena_abi::handoff::BootInfo;
+use arena_abi::syscall::ProcessPersonality;
 use core::cell::UnsafeCell;
 #[cfg(feature = "test-exit")]
 use core::sync::atomic::AtomicBool;
@@ -134,7 +138,26 @@ fn prepare_initial_stack(stack: GuardedStack, entry: fn(u64), arg: u64) -> u64 {
     init_rsp
 }
 
-/// Perform the low-level stack switch for `plan`.
+/// Populate the initial [`SwitchFrame`] at the top of a new Ring 3 user
+/// thread's guarded Ring 0 kernel stack, targeting `arena_user_thread_trampoline`.
+#[allow(dead_code)]
+fn prepare_initial_user_stack(stack: GuardedStack) -> u64 {
+    let Some(init_rsp) = SwitchFrame::initial_rsp(stack.bottom, stack.top) else {
+        runtime::fault_fail("user-thread-stack-misaligned");
+    };
+    let frame = SwitchFrame::for_new_thread(context::user_thread_trampoline_addr(), 0, 0);
+    // SAFETY: `stack` was just exclusively allocated and mapped `RW + NX` over
+    // `[stack.bottom, stack.top)`; `init_rsp == stack.top - 64` is 16-byte
+    // aligned and completely inside the mapped stack.
+    unsafe {
+        core::ptr::write(init_rsp as *mut SwitchFrame, frame);
+    }
+    init_rsp
+}
+
+/// Perform the low-level context switch for `plan`, updating `TSS.RSP0`,
+/// `PER_CPU.current_tid`, `CR3` (when switching address spaces),
+/// `IA32_FS_BASE`, and `IA32_KERNEL_GS_BASE` before switching kernel stacks.
 ///
 /// # Safety
 ///
@@ -149,6 +172,27 @@ unsafe fn execute_switch(plan: SwitchPlan) {
     if new_rsp == 0 {
         runtime::fault_fail("sched-null-target-rsp");
     }
+
+    // 1. Update TSS.RSP0 and PER_CPU.kernel_rsp0 to incoming thread's kernel stack top.
+    cpu_tables::set_kernel_rsp0(plan.next_kernel_rsp0);
+    // 2. Record active thread identifier in PER_CPU.
+    cpu_tables::set_current_tid(plan.next_id.as_u64());
+    // 3. Switch CR3 iff the incoming thread runs in a distinct address space.
+    if plan.next_cr3 != 0 && plan.next_cr3 != plan.prev_cr3 {
+        // SAFETY: `IF = 0`, single-CPU, `plan.next_cr3` is a validated PML4
+        // sharing identical supervisor higher-half mappings.
+        unsafe { arch::write_cr3(plan.next_cr3) };
+    }
+    // 4. Restore per-thread user FS_BASE and KERNEL_GS_BASE (Ring 0 GS_BASE
+    //    stays `&PER_CPU`; KERNEL_GS_BASE becomes active GS_BASE upon `swapgs`
+    //    entering or returning to Ring 3).
+    // SAFETY: `IF = 0`, single-CPU, `next_fs_base` and `next_gs_base` were
+    // validated as canonical lower-half addresses (or 0) at thread creation.
+    unsafe {
+        arch::wrmsr(arch::MSR_IA32_FS_BASE, plan.next_fs_base);
+        arch::wrmsr(arch::MSR_IA32_KERNEL_GS_BASE, plan.next_gs_base);
+    }
+    // 5. Switch kernel execution stacks.
     // SAFETY: `IF = 0`, zero locks held, no live Rust borrows into `SCHED` or
     // `MM`, `old_ptr` targets `SAVED_RSPS[prev_slot]`, and `new_rsp` points to
     // a valid `SwitchFrame` on a mapped writable kernel stack.
@@ -168,6 +212,7 @@ pub fn init(info: &BootInfo) -> (ThreadId, ThreadId) {
     // Enforce P03 FPU/SIMD prohibition in hardware before any thread switches.
     arch::enable_fpu_trap();
 
+    let kernel_cr3 = mm::kernel_cr3();
     let boot_stack_top = info.kernel.stack_top;
     let boot_stack_bottom = boot_stack_top
         .checked_sub(info.kernel.stack_size)
@@ -181,15 +226,25 @@ pub fn init(info: &BootInfo) -> (ThreadId, ThreadId) {
     };
     let idle_init_rsp = prepare_initial_stack(idle_stack, idle_thread_entry, 0);
 
-    let mut sched = SCHED.lock();
-    let (boot_id, idle_id) = match sched.init(boot_stack_bottom, boot_stack_top, idle_stack) {
-        Ok(ids) => ids,
-        Err(e) => runtime::fault_fail(e.as_str()),
+    let (boot_id, idle_id) = {
+        let mut sched = SCHED.lock();
+        let (boot_id, idle_id) =
+            match sched.init(boot_stack_bottom, boot_stack_top, idle_stack, kernel_cr3) {
+                Ok(ids) => ids,
+                Err(e) => runtime::fault_fail(e.as_str()),
+            };
+        // SAFETY: `SCHED` lock masks interrupts (`IF = 0`), single CPU.
+        unsafe {
+            write_saved_rsp(IDLE_THREAD_SLOT, idle_init_rsp);
+        }
+        (boot_id, idle_id)
     };
-    // SAFETY: `SCHED` lock masks interrupts (`IF = 0`), single CPU.
-    unsafe {
-        write_saved_rsp(IDLE_THREAD_SLOT, idle_init_rsp);
-    }
+
+    // Synchronize TSS.RSP0 / PER_CPU metadata with the active bootstrap thread.
+    let _irq = IrqGuard::enter();
+    cpu_tables::set_kernel_rsp0(boot_stack_top);
+    cpu_tables::set_current_tid(boot_id.as_u64());
+
     (boot_id, idle_id)
 }
 
@@ -227,6 +282,45 @@ pub fn spawn(entry: fn(u64), arg: u64) -> Result<ThreadId, SpawnError> {
     }
 }
 
+/// Spawn a new preemptible Ring 3 user thread executing inside its isolated
+/// user `AddressSpace` with a dedicated guarded Ring 0 kernel stack.
+///
+/// Validates `spec` fail-closed before touching `MM` or `SCHED`, allocates the
+/// guarded kernel stack under `MM`, drops `MM`, and registers the TCB under
+/// `SCHED` (rolling back the kernel stack on any failure).
+#[allow(dead_code)]
+pub fn spawn_user(spec: UserThreadConfig) -> Result<ThreadId, SchedError> {
+    if !validate_user_thread_config(&spec) || spec.cr3_phys == mm::kernel_cr3() {
+        return Err(SchedError::InvalidUserConfig);
+    }
+
+    let _ = reap_exited_threads();
+
+    let stack = mm::alloc_kernel_stack().map_err(|_| SchedError::StackAllocationFailed)?;
+    let init_rsp = prepare_initial_user_stack(stack);
+
+    let reg = {
+        let mut sched = SCHED.lock();
+        match sched.spawn_user(stack, spec) {
+            Ok((slot, tid)) => {
+                // SAFETY: `SCHED` lock masks interrupts (`IF = 0`).
+                unsafe { write_saved_rsp(slot, init_rsp) };
+                Ok(tid)
+            }
+            Err(e) => Err(e),
+        }
+    };
+
+    match reg {
+        Ok(tid) => Ok(tid),
+        Err(e) => {
+            // Roll back guarded kernel stack outside SCHED so zero frames leak.
+            let _ = mm::free_kernel_stack(stack);
+            Err(e)
+        }
+    }
+}
+
 /// Rust entry point invoked by `arena_thread_trampoline` on a new thread's
 /// very first dispatch.
 ///
@@ -254,6 +348,45 @@ pub unsafe extern "C" fn arena_thread_entry_rust(entry_addr: u64, arg: u64) -> !
 
     entry(arg);
     exit_current();
+}
+
+/// Rust entry point invoked by `arena_user_thread_trampoline` on a new Ring 3
+/// user thread's very first dispatch. Keeps `IF = 0` throughout and transitions
+/// atomically to Ring 3 via [`context::arena_enter_usermode`].
+///
+/// # Safety
+///
+/// Called exclusively by `arena_user_thread_trampoline` with `RSP % 16 == 8`,
+/// `IF = 0`, `DF = 0`, `GS_BASE = &PER_CPU`, and zero locks held.
+#[no_mangle]
+pub unsafe extern "C" fn arena_user_thread_entry_rust() -> ! {
+    if arch::interrupts_enabled() {
+        runtime::fault_fail("user-entry-if-set");
+    }
+    if arch::direction_flag_set() {
+        runtime::fault_fail("user-entry-df-set");
+    }
+    sync::assert_can_switch();
+
+    let (cfg, kernel_rsp0) = {
+        let sched = SCHED.lock();
+        sched
+            .current_user_launch()
+            .unwrap_or_else(|| runtime::fault_fail("user-entry-not-user-thread"))
+    };
+
+    // Re-verify hardware state while still `IF = 0` and zero locks held.
+    cpu_tables::set_kernel_rsp0(kernel_rsp0);
+    // SAFETY: `IF = 0`, zero locks held, validated canonical lower-half user
+    // entry/stack/FS_BASE/GS_BASE and user PML4 `cfg.cr3_phys`.
+    unsafe {
+        if (arch::read_cr3() & PTE_ADDR_MASK) != cfg.cr3_phys {
+            arch::write_cr3(cfg.cr3_phys);
+        }
+        arch::wrmsr(arch::MSR_IA32_FS_BASE, cfg.fs_base);
+        arch::wrmsr(arch::MSR_IA32_KERNEL_GS_BASE, cfg.gs_base);
+        context::arena_enter_usermode(cfg.user_entry, cfg.user_rsp, cfg.user_arg);
+    }
 }
 
 /// Dedicated idle thread body (slot 1): reclaims exited thread stacks from a
@@ -425,16 +558,18 @@ pub fn wake_thread(tid: ThreadId) -> Result<(), SchedError> {
     sched.wake_thread(tid)
 }
 
-/// Terminate the currently executing ordinary kernel thread and switch to the
-/// next runnable thread (or `Idle`). Never returns.
+/// Terminate the currently executing ordinary thread with explicit completion
+/// `status` (`Exited` or `Faulted`), waking any threads waiting in
+/// [`wait_thread`], and switch permanently to the next runnable thread (or
+/// `Idle`). Never returns.
 ///
 /// Does NOT free the current thread's stack here; the stack is queued for
 /// deferred reclamation by [`reap_exited_threads`] on a different stack.
-pub fn exit_current() -> ! {
+pub fn exit_current_with_status(status: ThreadExitStatus) -> ! {
     let irq = IrqGuard::enter();
     let plan = {
         let mut sched = SCHED.lock();
-        match sched.prepare_exit() {
+        match sched.prepare_exit_with_status(status) {
             Ok(p) => p,
             Err(e) => runtime::fault_fail(e.as_str()),
         }
@@ -444,6 +579,20 @@ pub fn exit_current() -> ! {
     // SAFETY: `IF = 0`, `SCHED` dropped, switches permanently away from exited stack.
     unsafe { execute_switch(plan) };
     runtime::fault_fail("exited-thread-resumed");
+}
+
+/// Contain a Ring 3 user-mode hardware exception or non-canonical `SYSRETQ`
+/// return `RIP` by terminating the offending user thread with
+/// [`ThreadExitStatus::Faulted`] without crashing Ring 0 or sibling threads.
+/// Never returns.
+pub fn fault_current_user_thread(fault: UserFaultInfo) -> ! {
+    exit_current_with_status(ThreadExitStatus::Faulted(fault))
+}
+
+/// Terminate the currently executing ordinary kernel thread with exit code `0`
+/// and switch to the next runnable thread (or `Idle`). Never returns.
+pub fn exit_current() -> ! {
+    exit_current_with_status(ThreadExitStatus::Exited(0))
 }
 
 /// Reclaim all exited ordinary threads whose stacks belong to threads other
@@ -481,6 +630,48 @@ pub fn current_id() -> ThreadId {
     sched
         .current_id()
         .unwrap_or_else(|| runtime::fault_fail("sched-no-current-id"))
+}
+
+/// Current running thread's ABI personality (`Native`, `Linux`, or `WindowsNt`).
+pub fn current_personality() -> ProcessPersonality {
+    let sched = SCHED.lock();
+    sched.current_personality()
+}
+
+/// Non-blocking query for the recorded exit or fault status of `tid`
+/// (preserved across deferred stack reclamation).
+#[allow(dead_code)]
+pub fn try_get_exit_status(tid: ThreadId) -> Option<ThreadExitStatus> {
+    let sched = SCHED.lock();
+    sched.get_exit_status(tid)
+}
+
+/// Block the calling thread without lost wakeups until `tid` exits or faults,
+/// returning its recorded [`ThreadExitStatus`].
+#[allow(dead_code)]
+pub fn wait_thread(tid: ThreadId) -> ThreadExitStatus {
+    let wait_key = thread_exit_wait_key(tid);
+    loop {
+        let _irq = IrqGuard::enter();
+        let step = {
+            let mut sched = SCHED.lock();
+            if let Some(status) = sched.get_exit_status(tid) {
+                Ok(status)
+            } else {
+                match sched.prepare_block(wait_key) {
+                    Ok(plan) => Err(plan),
+                    Err(e) => runtime::fault_fail(e.as_str()),
+                }
+            }
+        };
+        match step {
+            Ok(status) => return status,
+            Err(plan) => {
+                // SAFETY: `_irq` holds `IF = 0`, `SCHED` dropped.
+                unsafe { execute_switch(plan) };
+            }
+        }
+    }
 }
 
 /// Scheduler statistics snapshot.
