@@ -18,32 +18,35 @@
 use crate::arch;
 use crate::clock;
 use crate::cpu::{
-    decode_tss64_base, decode_tss64_limit, tss64_descriptor_type, Tss64, DOUBLE_FAULT_IST_INDEX,
-    KERNEL_CS, KERNEL_DS, KERNEL_TSS_SELECTOR, TSS64_TYPE_BUSY,
+    decode_tss64_base, decode_tss64_limit, encode_code64_descriptor, encode_data_descriptor,
+    tss64_descriptor_type, Tss64, DOUBLE_FAULT_IST_INDEX, KERNEL_CS, KERNEL_DS,
+    KERNEL_TSS_SELECTOR, STAR_VALUE, TSS64_TYPE_BUSY, USER_CS, USER_DS,
 };
 use crate::cpu_tables;
 use crate::heap::HeapError;
 use crate::idt::{
     stub_address, GATE_TYPE_INTERRUPT64, IDT_ENTRIES, IDT_LIMIT, TRAP_STUB_STRIDE, VEC_BP, VEC_DF,
-    VEC_GP, VEC_PF, VEC_TIMER,
+    VEC_GP, VEC_PF, VEC_TIMER, VEC_UD,
 };
 use crate::mm::{self, MemorySummary};
 use crate::paging::{
     kernel_va_to_phys, MapError, MemoryType, PagePerms, CR0_WP, EFER_NXE, HHDM_BASE,
     KERNEL_BOOT_DATA_BASE, KERNEL_BOOT_STACK_VIRT_TOP, KERNEL_VIRT_BASE, KERNEL_VMAP_BASE,
-    MSR_IA32_EFER, PF_ERR_IFETCH, PF_ERR_PRESENT, PF_ERR_WRITE, PTE_ADDR_MASK,
+    MSR_IA32_EFER, PF_ERR_IFETCH, PF_ERR_PRESENT, PF_ERR_USER, PF_ERR_WRITE, PTE_ADDR_MASK,
 };
 use crate::phys::{FrameError, FrameState};
 use crate::runtime;
 use crate::sched::{self, WaitEvent};
-use crate::sched_core::{SchedError, ThreadState};
+use crate::sched_core::{SchedError, ThreadExitStatus, ThreadState, UserThreadConfig};
 use crate::serial;
 use crate::sha256;
 use crate::stack::{THREAD_STACK_PAGES, THREAD_STACK_VMAP_BASE};
 use crate::sync::{IrqGuard, IrqLock};
+use crate::syscall;
 use crate::test_probes::{self, PreemptGprControl};
 use crate::timer;
 use crate::traps;
+use crate::usermem;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use arena_abi::elf;
@@ -51,6 +54,10 @@ use arena_abi::handoff::{
     BootInfo, MemoryDescriptor, SegmentRecord, ABI_VERSION, BOOT_INFO_SIZE, FLAG_BOOT_VARIANT_VALID,
 };
 use arena_abi::marker;
+use arena_abi::syscall::{
+    ProcessPersonality, ERR_EFAULT, ERR_EINVAL, ERR_ENOSYS, SYSCALL_ABI_VERSION,
+    SYSCALL_FMASK_VALUE,
+};
 use arena_abi::validate::{validate, HandoffError};
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -215,6 +222,16 @@ pub fn run_all(suite: &mut Suite, info: &BootInfo) {
     sched_idle_residency(suite);
     sched_stack_guard_and_sync(suite);
     sched_stress_reclaim_accounting(suite);
+
+    // ---- P04 Ring 3 user-mode isolation, SYSCALL/SYSRET, containment -------
+    user_gdt_syscall_msr(suite);
+    user_aspace_isolation_reclaim(suite, &mem);
+    user_syscall_roundtrip(suite);
+    user_preempt_gpr_tls(suite);
+    user_fault_kernel_isolation(suite);
+    user_fault_priv_insn(suite);
+    user_syscall_adversarial_personality(suite);
+    user_sysret_canonical_guard(suite);
 
     arch::cli();
 
@@ -2244,6 +2261,1037 @@ fn sched_stress_reclaim_accounting(suite: &mut Suite) {
             "stress-48-threads-reclaim-and-accounting-verified"
         } else {
             "stress-or-accounting-check-failed"
+        },
+    );
+}
+
+// ---- P04 Ring 3 user-mode isolation & qualification suite ------------------
+
+const USER_CODE_VA: u64 = 0x0000_0000_0040_0000;
+const USER_DATA_VA: u64 = 0x0000_0000_0060_0000;
+const USER_RO_VA: u64 = 0x0000_0000_0070_0000;
+const USER_STACK_PAGE_VA: u64 = 0x0000_0000_0080_0000;
+const USER_STACK_TOP_VA: u64 = USER_STACK_PAGE_VA + elf::PAGE_SIZE;
+const USER_UNMAPPED_VA: u64 = 0x0000_0000_0090_0000;
+const USER_NONCANON_JMP_VA: u64 = 0x0000_7FFF_FFFF_E000;
+const USER_NONCANON_RIP: u64 = 0x0000_8000_0000_0000;
+const USER_ADV_WRAP_VA: u64 = 0x0000_7FFF_FFFF_EFE0;
+
+/// Reap exited threads until only bootstrap and idle threads remain live.
+fn reap_until_settled() {
+    for _ in 0..64 {
+        let _ = sched::reap_exited_threads();
+        if sched::stats().live_threads == 2 {
+            break;
+        }
+        sched::yield_now();
+    }
+}
+
+/// Snapshot of physical frames, kernel page tables, dynamic stack slots,
+/// kernel heap allocations, and live thread count for exact 0-leak verification.
+#[derive(Clone, Copy)]
+struct LeakSnapshot {
+    free_frames: u64,
+    allocated_frames: u64,
+    kernel_tables: u64,
+    stack_slots: usize,
+    heap_live_allocs: usize,
+    heap_used_bytes: usize,
+    live_threads: usize,
+}
+
+impl LeakSnapshot {
+    fn capture() -> Option<Self> {
+        reap_until_settled();
+        let phys = mm::phys_stats();
+        let heap = mm::heap_verify_integrity().ok()?;
+        Some(Self {
+            free_frames: phys.free_frames,
+            allocated_frames: phys.allocated_frames,
+            kernel_tables: mm::tables_allocated(),
+            stack_slots: mm::active_stack_slots(),
+            heap_live_allocs: heap.live_allocations,
+            heap_used_bytes: heap.used_bytes,
+            live_threads: sched::stats().live_threads,
+        })
+    }
+
+    fn verify_zero_leak(&self) -> bool {
+        let Some(after) = Self::capture() else {
+            return false;
+        };
+        after.free_frames == self.free_frames
+            && after.allocated_frames == self.allocated_frames
+            && after.kernel_tables == self.kernel_tables
+            && after.stack_slots == self.stack_slots
+            && self.heap_live_allocs == 0
+            && after.heap_live_allocs == 0
+            && after.heap_used_bytes == 0
+            && after.live_threads == self.live_threads
+            && sched::check_invariants().is_ok()
+    }
+}
+
+/// Write a `u64` into an owned physical frame via HHDM at 8-byte aligned `offset`.
+fn hhdm_write_u64(phys: u64, offset: usize, val: u64) -> bool {
+    if !offset.is_multiple_of(8) || offset + 8 > elf::PAGE_SIZE as usize {
+        return false;
+    }
+    let Some(base) = mm::phys_to_virt(phys) else {
+        return false;
+    };
+    let ptr = (base + offset as u64) as *mut u64;
+    // SAFETY: `phys` is an exclusively allocated user RW data frame mapped
+    // `RW + NX` via HHDM; `offset` is 8-byte aligned and in-bounds.
+    unsafe { core::ptr::write_volatile(ptr, val) };
+    true
+}
+
+/// Read a `u64` from an owned physical frame via HHDM at 8-byte aligned `offset`.
+fn hhdm_read_u64(phys: u64, offset: usize) -> Option<u64> {
+    if !offset.is_multiple_of(8) || offset + 8 > elf::PAGE_SIZE as usize {
+        return None;
+    }
+    let base = mm::phys_to_virt(phys)?;
+    let ptr = (base + offset as u64) as *const u64;
+    // SAFETY: `phys` is a live user data frame mapped via HHDM; `offset` is
+    // 8-byte aligned and in-bounds.
+    Some(unsafe { core::ptr::read_volatile(ptr) })
+}
+
+/// Copy `bytes` into an owned physical frame via HHDM at `offset`.
+fn hhdm_write_bytes(phys: u64, offset: usize, bytes: &[u8]) -> bool {
+    if offset.saturating_add(bytes.len()) > elf::PAGE_SIZE as usize {
+        return false;
+    }
+    let Some(base) = mm::phys_to_virt(phys) else {
+        return false;
+    };
+    let dst = (base + offset as u64) as *mut u8;
+    // SAFETY: `phys` is a freshly allocated frame mapped `RW + NX` via HHDM;
+    // `bytes` is disjoint from the target frame and range fits within 4 KiB.
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
+    true
+}
+
+/// Read live `IA32_GS_BASE` and verify it equals `&PER_CPU`.
+fn kernel_gs_base_intact() -> bool {
+    // SAFETY: `IA32_GS_BASE` is an architectural x86-64 long-mode MSR.
+    let gs = unsafe { arch::rdmsr(arch::MSR_IA32_GS_BASE) };
+    gs == cpu_tables::per_cpu_addr()
+}
+
+/// Helper to create a standard 3-page Ring 3 user address space (`USER_CODE_VA`
+/// `USER_RX`, `USER_DATA_VA` `USER_RW`, `USER_STACK_PAGE_VA` `USER_RW`),
+/// returning `(AddressSpaceId, cr3_phys, data_phys)`.
+fn setup_user_space(
+    code: &[u8],
+    initial_data: Option<&[u8]>,
+) -> Option<(mm::AddressSpaceId, u64, u64)> {
+    let (as_id, cr3) = mm::create_user_address_space().ok()?;
+    if mm::alloc_and_map_user_page(as_id, USER_CODE_VA, PagePerms::USER_RX, Some(code)).is_err() {
+        let _ = mm::destroy_user_address_space(as_id);
+        return None;
+    }
+    let Ok(data_phys) =
+        mm::alloc_and_map_user_page(as_id, USER_DATA_VA, PagePerms::USER_RW, initial_data)
+    else {
+        let _ = mm::destroy_user_address_space(as_id);
+        return None;
+    };
+    if mm::alloc_and_map_user_page(as_id, USER_STACK_PAGE_VA, PagePerms::USER_RW, None).is_err() {
+        let _ = mm::destroy_user_address_space(as_id);
+        return None;
+    }
+    Some((as_id, cr3, data_phys))
+}
+
+fn user_gdt_syscall_msr(suite: &mut Suite) {
+    suite.begin("user-gdt-syscall-msr");
+
+    let gdtr = arch::sgdt();
+    let gdtr_base = gdtr.base;
+    let gdtr_limit = gdtr.limit;
+    let expected_gdtr = cpu_tables::expected_gdtr();
+    let gdt_match = gdtr_base == expected_gdtr.base && gdtr_limit == crate::cpu::GDT_LIMIT;
+
+    // Verify Ring 3 GDT descriptors (slot 3 = USER_DS 0x18|3, slot 4 = USER_CS 0x20|3).
+    // SAFETY: `expected_gdtr.base` points to the static 7-qword `KERNEL_GDT`.
+    let (gdt_user_ds, gdt_user_cs) = unsafe {
+        let base = expected_gdtr.base as *const u64;
+        (
+            core::ptr::read_volatile(base.add(3)),
+            core::ptr::read_volatile(base.add(4)),
+        )
+    };
+    let user_descs_ok = gdt_user_ds == encode_data_descriptor(3)
+        && gdt_user_cs == encode_code64_descriptor(3)
+        && USER_DS == 0x1B
+        && USER_CS == 0x23;
+
+    let st = syscall::state();
+    let expected_lstar = syscall::syscall_entry_addr();
+    // SAFETY: `IA32_CSTAR`, `IA32_GS_BASE`, `IA32_KERNEL_GS_BASE`, `IA32_FS_BASE`
+    // are architectural x86-64 long-mode MSRs.
+    let (cstar, gs_base, kernel_gs_base, fs_base) = unsafe {
+        (
+            arch::rdmsr(arch::MSR_IA32_CSTAR),
+            arch::rdmsr(arch::MSR_IA32_GS_BASE),
+            arch::rdmsr(arch::MSR_IA32_KERNEL_GS_BASE),
+            arch::rdmsr(arch::MSR_IA32_FS_BASE),
+        )
+    };
+
+    let (max_basic, _, _, _) = arch::cpuid_subleaf(0, 0);
+    let (adv_smep, adv_smap) = if max_basic >= 7 {
+        let (_, ebx, _, _) = arch::cpuid_subleaf(7, 0);
+        ((ebx & (1 << 7)) != 0, (ebx & (1 << 20)) != 0)
+    } else {
+        (false, false)
+    };
+    let cr4 = arch::read_cr4();
+    let smep_ok = !adv_smep || (st.smep && (cr4 & arch::CR4_SMEP) != 0);
+    let smap_ok = !adv_smap
+        || (st.smap && (cr4 & arch::CR4_SMAP) != 0 && !test_probes::alignment_check_flag_set());
+
+    serial::print("# user-msr sce=");
+    serial::print_u64(st.sce_enabled as u64);
+    serial::kv_hex(" star", st.star);
+    serial::kv_hex(" lstar", st.lstar);
+    serial::kv_hex(" fmask", st.fmask);
+    serial::kv(" smep", st.smep as u64);
+    serial::kv(" smap", st.smap as u64);
+    serial::kv_hex(" gs_base", gs_base);
+    serial::print("\n");
+
+    let ok = gdt_match
+        && user_descs_ok
+        && st.sce_enabled
+        && st.star == STAR_VALUE
+        && st.lstar == expected_lstar
+        && st.lstar >= KERNEL_VIRT_BASE
+        && st.fmask == SYSCALL_FMASK_VALUE
+        && cstar == 0
+        && gs_base == cpu_tables::per_cpu_addr()
+        && kernel_gs_base == 0
+        && fs_base == 0
+        && smep_ok
+        && smap_ok;
+
+    suite.check(
+        ok,
+        if ok {
+            "ring3-gdt-syscall-msrs-smep-smap-verified"
+        } else {
+            "ring3-gdt-or-msr-state-mismatch"
+        },
+    );
+}
+
+fn user_aspace_isolation_reclaim(suite: &mut Suite, mem: &MemorySummary) {
+    suite.begin("user-aspace-isolation-reclaim");
+    let Some(before) = LeakSnapshot::capture() else {
+        suite.fail("leak-snapshot-failed");
+        return;
+    };
+
+    let Ok((as_a, cr3_a)) = mm::create_user_address_space() else {
+        suite.fail("create-as-a-failed");
+        return;
+    };
+    let Ok((as_b, cr3_b)) = mm::create_user_address_space() else {
+        let _ = mm::destroy_user_address_space(as_a);
+        suite.fail("create-as-b-failed");
+        return;
+    };
+
+    let kernel_cr3 = mm::kernel_cr3();
+    let cr3s_distinct = cr3_a != kernel_cr3 && cr3_b != kernel_cr3 && cr3_a != cr3_b;
+
+    // Map identical user VAs in two separate address spaces with distinct data.
+    let sentinel_a: u64 = 0xAAAA_1111_2222_3333;
+    let sentinel_b: u64 = 0xBBBB_4444_5555_6666;
+    let p_a_code =
+        mm::alloc_and_map_user_page(as_a, USER_CODE_VA, PagePerms::USER_RX, Some(&[0x90, 0xC3]));
+    let p_a_data = mm::alloc_and_map_user_page(
+        as_a,
+        USER_DATA_VA,
+        PagePerms::USER_RW,
+        Some(&sentinel_a.to_le_bytes()),
+    );
+    let p_a_ro =
+        mm::alloc_and_map_user_page(as_a, USER_RO_VA, PagePerms::USER_RO, Some(b"READONLY"));
+    let p_b_data = mm::alloc_and_map_user_page(
+        as_b,
+        USER_DATA_VA,
+        PagePerms::USER_RW,
+        Some(&sentinel_b.to_le_bytes()),
+    );
+
+    // Negative mapping policies: null page, boundary guard, higher-half, W+X, kernel perms.
+    let reject_null = mm::alloc_and_map_user_page(as_a, 0, PagePerms::USER_RW, None)
+        == Err(MapError::NullPageForbidden);
+    let reject_guard =
+        mm::alloc_and_map_user_page(as_a, mm::USER_VA_MAX_EXCLUSIVE, PagePerms::USER_RX, None)
+            == Err(MapError::UserMappingInHigherHalf);
+    let reject_hi = mm::alloc_and_map_user_page(as_a, KERNEL_VIRT_BASE, PagePerms::USER_RW, None)
+        == Err(MapError::UserMappingInHigherHalf);
+    let user_rwx = PagePerms {
+        writable: true,
+        executable: true,
+        user: true,
+        mem_type: MemoryType::NormalWb,
+    };
+    let reject_wx = mm::alloc_and_map_user_page(as_a, USER_DATA_VA + 0x2000, user_rwx, None)
+        == Err(MapError::WxViolation);
+    let reject_kperms =
+        mm::alloc_and_map_user_page(as_a, USER_DATA_VA + 0x2000, PagePerms::KERNEL_RW, None)
+            == Err(MapError::UserMappingInHigherHalf);
+
+    let isolation_ok = match (p_a_data, p_b_data) {
+        (Ok(pa), Ok(pb)) => {
+            let tr_a = mm::translate_user_vaddr(as_a, USER_DATA_VA);
+            let tr_b = mm::translate_user_vaddr(as_b, USER_DATA_VA);
+            let tr_k_a = mm::translate_user_vaddr(as_a, mem.boot_info_va);
+            let tr_k_b = mm::translate_user_vaddr(as_b, mem.boot_info_va);
+            pa != pb
+                && tr_a.map(|t| t.phys == pa && t.user && t.writable && !t.executable) == Some(true)
+                && tr_b.map(|t| t.phys == pb && t.user && t.writable && !t.executable) == Some(true)
+                && tr_k_a.map(|t| !t.user && !t.writable && !t.executable) == Some(true)
+                && tr_k_b.map(|t| !t.user && !t.writable && !t.executable) == Some(true)
+                && mm::translate(USER_DATA_VA).is_none()
+                && hhdm_read_u64(pa, 0) == Some(sentinel_a)
+                && hhdm_read_u64(pb, 0) == Some(sentinel_b)
+        }
+        _ => false,
+    };
+
+    // Exercise live `usermem::copy_to_user` / `copy_from_user` (positive RW,
+    // negative RO `#PF` fixup under CR0.WP + SMAP, unmapped `#PF` fixup,
+    // higher-half rejection) and active-CR3 destroy rejection.
+    let (copy_ok, ro_fixup_ok, unmapped_fixup_ok, kern_reject_ok, active_destroy_reject, ac_clean) = {
+        let _irq = IrqGuard::enter();
+        // SAFETY: `IF = 0`, `cr3_a` shares the identical kernel higher half.
+        unsafe { arch::write_cr3(cr3_a) };
+
+        let msg = b"ARENA-P04-COPY";
+        let w_ok = usermem::copy_to_user(USER_DATA_VA + 0x80, msg).is_ok();
+        let mut rbuf = [0u8; 14];
+        let r_ok = usermem::copy_from_user(&mut rbuf, USER_DATA_VA + 0x80).is_ok() && rbuf == *msg;
+        let ro_err = usermem::copy_to_user(USER_RO_VA, b"NOPE") == Err(ERR_EFAULT);
+        let unmap_err = usermem::copy_to_user(USER_UNMAPPED_VA, b"NOPE") == Err(ERR_EFAULT);
+        let kern_err = usermem::copy_to_user(KERNEL_VIRT_BASE, b"NOPE") == Err(ERR_EFAULT);
+        let active_rej = mm::destroy_user_address_space(as_a) == Err(MapError::InfrastructureFrame);
+        let ac_zero = !test_probes::alignment_check_flag_set();
+
+        // SAFETY: `IF = 0`, restore master `kernel_cr3` before dropping `IrqGuard`.
+        unsafe { arch::write_cr3(kernel_cr3) };
+        (
+            w_ok && r_ok,
+            ro_err,
+            unmap_err,
+            kern_err,
+            active_rej,
+            ac_zero,
+        )
+    };
+
+    // Verify `as_b` at the exact same VA (`USER_DATA_VA + 0x80`) was NOT touched.
+    let b_untouched = p_b_data.ok().and_then(|pb| hhdm_read_u64(pb, 0x80)) == Some(0);
+
+    let da = mm::destroy_user_address_space(as_a);
+    let db = mm::destroy_user_address_space(as_b);
+    let stale_rejected = mm::destroy_user_address_space(as_a) == Err(MapError::NotMapped)
+        && mm::address_space_cr3(as_a).is_none()
+        && mm::address_space_cr3(as_b).is_none();
+    let destroy_stats_ok = matches!(da, Ok(s) if s.leaf_frames_freed == 3 && s.table_frames_freed >= 4)
+        && matches!(db, Ok(s) if s.leaf_frames_freed == 1 && s.table_frames_freed == 4);
+    let zero_leak = before.verify_zero_leak();
+
+    serial::print("# user-aspace distinct=");
+    serial::print_u64(cr3s_distinct as u64);
+    serial::kv(" iso", isolation_ok as u64);
+    serial::kv(" copy_to", copy_ok as u64);
+    serial::kv(" ro_efault", ro_fixup_ok as u64);
+    serial::kv(" active_rej", active_destroy_reject as u64);
+    serial::kv(" b_clean", b_untouched as u64);
+    serial::kv(" zero_leak", zero_leak as u64);
+    serial::print("\n");
+
+    let ok = cr3s_distinct
+        && p_a_code.is_ok()
+        && p_a_data.is_ok()
+        && p_a_ro.is_ok()
+        && p_b_data.is_ok()
+        && reject_null
+        && reject_guard
+        && reject_hi
+        && reject_wx
+        && reject_kperms
+        && isolation_ok
+        && copy_ok
+        && ro_fixup_ok
+        && unmapped_fixup_ok
+        && kern_reject_ok
+        && active_destroy_reject
+        && ac_clean
+        && b_untouched
+        && destroy_stats_ok
+        && stale_rejected
+        && zero_leak;
+
+    suite.check(
+        ok,
+        if ok {
+            "user-aspace-isolation-usermem-and-0leak-reclaim-verified"
+        } else {
+            "user-aspace-isolation-or-reclaim-failed"
+        },
+    );
+}
+
+fn user_syscall_roundtrip(suite: &mut Suite) {
+    suite.begin("user-syscall-roundtrip");
+    let Some(before) = LeakSnapshot::capture() else {
+        suite.fail("leak-snapshot-failed");
+        return;
+    };
+
+    let Some((as_id, cr3, data_phys)) =
+        setup_user_space(test_probes::PAYLOAD_SYSCALL_ROUNDTRIP, None)
+    else {
+        suite.fail("setup-user-space-failed");
+        return;
+    };
+
+    let secret: u64 = 0x1122_3344_5566_7788;
+    let sleep_ns: u64 = 30_000_000; // 30 ms
+    let msg = b"ring3-hello-p04!";
+    let init_ok = hhdm_write_u64(data_phys, 0x00, secret)
+        && hhdm_write_u64(data_phys, 0x08, sleep_ns)
+        && hhdm_write_u64(data_phys, 0x10, msg.len() as u64)
+        && hhdm_write_bytes(data_phys, 0x18, msg);
+
+    let cfg = UserThreadConfig {
+        address_space_id: as_id.as_u64(),
+        cr3_phys: cr3,
+        personality: ProcessPersonality::Native,
+        fs_base: 0,
+        gs_base: 0,
+        user_entry: USER_CODE_VA,
+        user_rsp: USER_STACK_TOP_VA,
+        user_arg: USER_DATA_VA,
+    };
+
+    let mut exit_ok = false;
+    let mut abi_ver = 0u64;
+    let mut t0_ns = 0u64;
+    let mut t1_ns = 0u64;
+    let mut log_ret = u64::MAX;
+    let mut yield_ret = u64::MAX;
+    let mut sleep_ret = u64::MAX;
+    let mut xor_out = 0u64;
+
+    if init_ok {
+        if let Ok(tid) = sched::spawn_user(cfg) {
+            let status = sched::wait_thread(tid);
+            exit_ok = status == ThreadExitStatus::Exited(42);
+            reap_until_settled();
+            abi_ver = hhdm_read_u64(data_phys, 0x40).unwrap_or(0);
+            t0_ns = hhdm_read_u64(data_phys, 0x48).unwrap_or(0);
+            t1_ns = hhdm_read_u64(data_phys, 0x50).unwrap_or(0);
+            log_ret = hhdm_read_u64(data_phys, 0x58).unwrap_or(u64::MAX);
+            yield_ret = hhdm_read_u64(data_phys, 0x60).unwrap_or(u64::MAX);
+            sleep_ret = hhdm_read_u64(data_phys, 0x68).unwrap_or(u64::MAX);
+            xor_out = hhdm_read_u64(data_phys, 0x70).unwrap_or(0);
+        }
+    }
+
+    let destroyed = mm::destroy_user_address_space(as_id).is_ok();
+    let zero_leak = before.verify_zero_leak();
+    let gs_ok = kernel_gs_base_intact();
+    let dt_ns = t1_ns.saturating_sub(t0_ns);
+    let expected_xor = secret ^ 0x5A5A_5A5A_5A5A_5A5A;
+
+    serial::print("# user-syscall exit_ok=");
+    serial::print_u64(exit_ok as u64);
+    serial::kv(" abi", abi_ver);
+    serial::kv(" dt_ns", dt_ns);
+    serial::kv(" log_ret", log_ret);
+    serial::kv(" yield_ret", yield_ret);
+    serial::kv(" sleep_ret", sleep_ret);
+    serial::kv(" xor_ok", (xor_out == expected_xor) as u64);
+    serial::kv(" zero_leak", zero_leak as u64);
+    serial::print("\n");
+
+    let ok = init_ok
+        && exit_ok
+        && abi_ver == SYSCALL_ABI_VERSION
+        && t0_ns > 0
+        && t1_ns >= t0_ns.saturating_add(sleep_ns)
+        && log_ret == msg.len() as u64
+        && yield_ret == 0
+        && sleep_ret == 0
+        && xor_out == expected_xor
+        && destroyed
+        && zero_leak
+        && gs_ok;
+
+    suite.check(
+        ok,
+        if ok {
+            "ring3-syscall-roundtrip-all-6-syscalls-verified"
+        } else {
+            "ring3-syscall-roundtrip-failed"
+        },
+    );
+}
+
+fn seed_user_preempt_ctrl(
+    data_phys: u64,
+    seed: u64,
+    fs_off: usize,
+    gs_off: usize,
+    fs_val: u64,
+    gs_val: u64,
+) -> bool {
+    let mut ok = hhdm_write_u64(data_phys, 0x00, 0)
+        && hhdm_write_u64(data_phys, 0x08, 0)
+        && hhdm_write_u64(data_phys, 0x10, USER_DATA_VA)
+        && hhdm_write_u64(data_phys, 0x18, 0);
+    for i in 0..14usize {
+        let k = (i as u64) + 1;
+        let val = seed ^ k.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        ok &= hhdm_write_u64(data_phys, 0x20 + i * 8, val);
+    }
+    ok &= hhdm_write_u64(data_phys, fs_off, fs_val);
+    ok &= hhdm_write_u64(data_phys, gs_off, gs_val);
+    ok &= hhdm_write_u64(data_phys, 0x110, fs_val);
+    ok &= hhdm_write_u64(data_phys, 0x118, gs_val);
+    ok
+}
+
+fn user_preempt_gpr_tls(suite: &mut Suite) {
+    suite.begin("user-preempt-gpr-tls");
+    let Some(before) = LeakSnapshot::capture() else {
+        suite.fail("leak-snapshot-failed");
+        return;
+    };
+
+    let Some((as_1, cr3_1, p1)) = setup_user_space(test_probes::PAYLOAD_PREEMPT_GPR_TLS, None)
+    else {
+        suite.fail("setup-preempt-as1-failed");
+        return;
+    };
+    let Some((as_2, cr3_2, p2)) = setup_user_space(test_probes::PAYLOAD_PREEMPT_GPR_TLS, None)
+    else {
+        let _ = mm::destroy_user_address_space(as_1);
+        suite.fail("setup-preempt-as2-failed");
+        return;
+    };
+
+    let fs1_off = 0x100usize;
+    let gs1_off = 0x108usize;
+    let fs2_off = 0x120usize;
+    let gs2_off = 0x128usize;
+
+    let seed_ok = seed_user_preempt_ctrl(
+        p1,
+        0xA1A1_0000_1111_2222,
+        fs1_off,
+        gs1_off,
+        0xF501_1111_2222_3333,
+        0x6501_4444_5555_6666,
+    ) && seed_user_preempt_ctrl(
+        p2,
+        0xB2B2_7777_8888_9999,
+        fs2_off,
+        gs2_off,
+        0xF502_AAAA_BBBB_CCCC,
+        0x6502_DDDD_EEEE_FFFF,
+    );
+
+    let cfg1 = UserThreadConfig {
+        address_space_id: as_1.as_u64(),
+        cr3_phys: cr3_1,
+        personality: ProcessPersonality::Native,
+        fs_base: USER_DATA_VA + fs1_off as u64,
+        gs_base: USER_DATA_VA + gs1_off as u64,
+        user_entry: USER_CODE_VA,
+        user_rsp: USER_STACK_TOP_VA,
+        user_arg: USER_DATA_VA,
+    };
+    let cfg2 = UserThreadConfig {
+        address_space_id: as_2.as_u64(),
+        cr3_phys: cr3_2,
+        personality: ProcessPersonality::Native,
+        fs_base: USER_DATA_VA + fs2_off as u64,
+        gs_base: USER_DATA_VA + gs2_off as u64,
+        user_entry: USER_CODE_VA,
+        user_rsp: USER_STACK_TOP_VA,
+        user_arg: USER_DATA_VA,
+    };
+
+    let switches_before = sched::stats().context_switches;
+    let mut exit1_ok = false;
+    let mut exit2_ok = false;
+    let mut it1 = 0u64;
+    let mut it2 = 0u64;
+    let mut corr1 = u64::MAX;
+    let mut corr2 = u64::MAX;
+
+    if seed_ok {
+        match (sched::spawn_user(cfg1), sched::spawn_user(cfg2)) {
+            (Ok(tid1), Ok(tid2)) => {
+                // Allow multiple hardware timer preemption quanta across both
+                // zero-yield Ring 3 threads in separate CR3s.
+                sched::sleep_ticks(12);
+                for _ in 0..20 {
+                    let c1 = hhdm_read_u64(p1, 0x00).unwrap_or(0);
+                    let c2 = hhdm_read_u64(p2, 0x00).unwrap_or(0);
+                    if c1 > 0 && c2 > 0 {
+                        break;
+                    }
+                    sched::sleep_ticks(2);
+                }
+                let _ = hhdm_write_u64(p1, 0x08, 1);
+                let _ = hhdm_write_u64(p2, 0x08, 1);
+                exit1_ok = sched::wait_thread(tid1) == ThreadExitStatus::Exited(0);
+                exit2_ok = sched::wait_thread(tid2) == ThreadExitStatus::Exited(0);
+                reap_until_settled();
+                it1 = hhdm_read_u64(p1, 0x00).unwrap_or(0);
+                corr1 = hhdm_read_u64(p1, 0x18).unwrap_or(u64::MAX);
+                it2 = hhdm_read_u64(p2, 0x00).unwrap_or(0);
+                corr2 = hhdm_read_u64(p2, 0x18).unwrap_or(u64::MAX);
+            }
+            (Ok(tid1), Err(_)) => {
+                let _ = hhdm_write_u64(p1, 0x08, 1);
+                let _ = sched::wait_thread(tid1);
+            }
+            (Err(_), Ok(tid2)) => {
+                let _ = hhdm_write_u64(p2, 0x08, 1);
+                let _ = sched::wait_thread(tid2);
+            }
+            (Err(_), Err(_)) => {}
+        }
+    }
+
+    let switches_delta = sched::stats()
+        .context_switches
+        .saturating_sub(switches_before);
+    let destroyed = mm::destroy_user_address_space(as_1).is_ok()
+        && mm::destroy_user_address_space(as_2).is_ok();
+    let zero_leak = before.verify_zero_leak();
+    let gs_ok = kernel_gs_base_intact();
+
+    serial::print("# user-preempt it1=");
+    serial::print_u64(it1);
+    serial::kv(" it2", it2);
+    serial::kv(" corr1", corr1);
+    serial::kv(" corr2", corr2);
+    serial::kv(" switches", switches_delta);
+    serial::kv(" zero_leak", zero_leak as u64);
+    serial::print("\n");
+
+    let ok = seed_ok
+        && exit1_ok
+        && exit2_ok
+        && it1 > 0
+        && it2 > 0
+        && corr1 == 0
+        && corr2 == 0
+        && switches_delta >= 4
+        && destroyed
+        && zero_leak
+        && gs_ok;
+
+    suite.check(
+        ok,
+        if ok {
+            "ring3-preempt-15gprs-fs-gs-dual-cr3-verified"
+        } else {
+            "ring3-preempt-gpr-or-tls-mismatch"
+        },
+    );
+}
+
+fn run_single_fault_case(
+    payload: &[u8],
+    user_arg: u64,
+    initial_data: Option<&[u8]>,
+) -> Option<ThreadExitStatus> {
+    let (as_id, cr3, _data_phys) = setup_user_space(payload, initial_data)?;
+    let cfg = UserThreadConfig {
+        address_space_id: as_id.as_u64(),
+        cr3_phys: cr3,
+        personality: ProcessPersonality::Native,
+        fs_base: 0,
+        gs_base: 0,
+        user_entry: USER_CODE_VA,
+        user_rsp: USER_STACK_TOP_VA,
+        user_arg,
+    };
+    let status = match sched::spawn_user(cfg) {
+        Ok(tid) => {
+            let st = sched::wait_thread(tid);
+            reap_until_settled();
+            Some(st)
+        }
+        Err(_) => None,
+    };
+    let destroyed = mm::destroy_user_address_space(as_id).is_ok();
+    if destroyed {
+        status
+    } else {
+        None
+    }
+}
+
+fn user_fault_kernel_isolation(suite: &mut Suite) {
+    suite.begin("user-fault-kernel-isolation");
+    let Some(before) = LeakSnapshot::capture() else {
+        suite.fail("leak-snapshot-failed");
+        return;
+    };
+
+    let kernel_va = &mm::RODATA_SENTINEL as *const u64 as u64;
+
+    // 3a: Ring 3 read of supervisor-only higher-half kernel address -> #PF(P|U = 0x5).
+    let st_kread = run_single_fault_case(test_probes::PAYLOAD_FAULT_READ, kernel_va, None);
+    let kread_ok = matches!(
+        st_kread,
+        Some(ThreadExitStatus::Faulted(f))
+            if f.vector == VEC_PF
+                && f.error_code == (PF_ERR_PRESENT | PF_ERR_USER)
+                && f.cr2 == kernel_va
+                && f.rip == USER_CODE_VA
+    );
+
+    // 3b: Ring 3 write to USER_RX code page -> #PF(P|W|U = 0x7).
+    let st_wx = run_single_fault_case(test_probes::PAYLOAD_FAULT_WRITE, USER_CODE_VA, None);
+    let wx_ok = matches!(
+        st_wx,
+        Some(ThreadExitStatus::Faulted(f))
+            if f.vector == VEC_PF
+                && f.error_code == (PF_ERR_PRESENT | PF_ERR_WRITE | PF_ERR_USER)
+                && f.cr2 == USER_CODE_VA
+                && f.rip == USER_CODE_VA
+    );
+
+    // 3c: Ring 3 instruction fetch on USER_RW (NX) data page -> #PF(P|U|I/D = 0x15).
+    let st_nx = run_single_fault_case(
+        test_probes::PAYLOAD_FAULT_EXEC_NX,
+        USER_DATA_VA,
+        Some(&[0xC3]),
+    );
+    let nx_ok = matches!(
+        st_nx,
+        Some(ThreadExitStatus::Faulted(f))
+            if f.vector == VEC_PF
+                && f.error_code == (PF_ERR_PRESENT | PF_ERR_USER | PF_ERR_IFETCH)
+                && f.cr2 == USER_DATA_VA
+                && f.rip == USER_DATA_VA
+    );
+
+    let zero_leak = before.verify_zero_leak();
+    let gs_ok = kernel_gs_base_intact();
+
+    serial::print("# user-fault kread=");
+    serial::print_u64(kread_ok as u64);
+    serial::kv(" wx", wx_ok as u64);
+    serial::kv(" nx", nx_ok as u64);
+    serial::kv(" gs_ok", gs_ok as u64);
+    serial::kv(" zero_leak", zero_leak as u64);
+    serial::print("\n");
+
+    let ok = kread_ok && wx_ok && nx_ok && zero_leak && gs_ok && arch::interrupts_enabled();
+    suite.check(
+        ok,
+        if ok {
+            "ring3-pf-kernel-read-wx-and-nx-contained"
+        } else {
+            "ring3-pf-isolation-check-failed"
+        },
+    );
+}
+
+fn user_fault_priv_insn(suite: &mut Suite) {
+    suite.begin("user-fault-priv-insn");
+    let Some(before) = LeakSnapshot::capture() else {
+        suite.fail("leak-snapshot-failed");
+        return;
+    };
+
+    // Ring 3 `cli` must raise #GP(0) and terminate only the offending user thread.
+    let st_priv = run_single_fault_case(test_probes::PAYLOAD_PRIV_CLI_GP, 0, None);
+    let priv_ok = matches!(
+        st_priv,
+        Some(ThreadExitStatus::Faulted(f))
+            if f.vector == VEC_GP && f.error_code == 0 && f.rip == USER_CODE_VA
+    );
+    let if_still_enabled = arch::interrupts_enabled();
+    let gs_after_fault = kernel_gs_base_intact();
+
+    // Prove Ring 0 and Ring 3 scheduler remain completely healthy afterwards by
+    // launching a clean Ring 3 survivor thread and confirming `Exited(42)`.
+    let mut survivor_ok = false;
+    if let Some((as_s, cr3_s, _data_phys)) =
+        setup_user_space(test_probes::PAYLOAD_SYSCALL_ROUNDTRIP, None)
+    {
+        let cfg = UserThreadConfig {
+            address_space_id: as_s.as_u64(),
+            cr3_phys: cr3_s,
+            personality: ProcessPersonality::Native,
+            fs_base: 0,
+            gs_base: 0,
+            user_entry: USER_CODE_VA,
+            user_rsp: USER_STACK_TOP_VA,
+            user_arg: USER_DATA_VA,
+        };
+        if let Ok(tid) = sched::spawn_user(cfg) {
+            survivor_ok = sched::wait_thread(tid) == ThreadExitStatus::Exited(42);
+            reap_until_settled();
+        }
+        survivor_ok &= mm::destroy_user_address_space(as_s).is_ok();
+    }
+
+    let zero_leak = before.verify_zero_leak();
+
+    serial::print("# user-fault priv_ok=");
+    serial::print_u64(priv_ok as u64);
+    serial::kv(" if_on", if_still_enabled as u64);
+    serial::kv(" gs_ok", gs_after_fault as u64);
+    serial::kv(" survivor", survivor_ok as u64);
+    serial::kv(" zero_leak", zero_leak as u64);
+    serial::print("\n");
+
+    let ok = priv_ok && if_still_enabled && gs_after_fault && survivor_ok && zero_leak;
+    suite.check(
+        ok,
+        if ok {
+            "ring3-priv-cli-gp-contained-and-survivor-ok"
+        } else {
+            "ring3-priv-insn-containment-failed"
+        },
+    );
+}
+
+fn run_personality_enosys_case(personality: ProcessPersonality) -> bool {
+    let Some((as_id, cr3, data_phys)) =
+        setup_user_space(test_probes::PAYLOAD_PERSONALITY_ENOSYS, None)
+    else {
+        return false;
+    };
+    let cfg = UserThreadConfig {
+        address_space_id: as_id.as_u64(),
+        cr3_phys: cr3,
+        personality,
+        fs_base: 0,
+        gs_base: 0,
+        user_entry: USER_CODE_VA,
+        user_rsp: USER_STACK_TOP_VA,
+        user_arg: USER_DATA_VA,
+    };
+    let mut ok = false;
+    if let Ok(tid) = sched::spawn_user(cfg) {
+        let status = sched::wait_thread(tid);
+        reap_until_settled();
+        let r0 = hhdm_read_u64(data_phys, 0x00).unwrap_or(0);
+        let r1 = hhdm_read_u64(data_phys, 0x08).unwrap_or(0);
+        ok = matches!(
+            status,
+            ThreadExitStatus::Faulted(f)
+                if f.vector == VEC_UD && f.rip == USER_CODE_VA + 0x19
+        ) && r0 == ERR_ENOSYS as u64
+            && r1 == ERR_ENOSYS as u64;
+    }
+    ok && mm::destroy_user_address_space(as_id).is_ok()
+}
+
+fn user_syscall_adversarial_personality(suite: &mut Suite) {
+    suite.begin("user-syscall-adversarial-personality");
+    let Some(before) = LeakSnapshot::capture() else {
+        suite.fail("leak-snapshot-failed");
+        return;
+    };
+
+    let Some((as_id, cr3, data_phys)) =
+        setup_user_space(test_probes::PAYLOAD_SYSCALL_ADVERSARIAL, None)
+    else {
+        suite.fail("setup-adv-user-space-failed");
+        return;
+    };
+
+    let kernel_va = &mm::RODATA_SENTINEL as *const u64 as u64;
+    let init_ok = hhdm_write_u64(data_phys, 0x00, kernel_va)
+        && hhdm_write_u64(data_phys, 0x08, USER_UNMAPPED_VA)
+        && hhdm_write_u64(data_phys, 0x10, USER_NONCANON_RIP)
+        && hhdm_write_u64(data_phys, 0x18, USER_ADV_WRAP_VA);
+
+    let cfg = UserThreadConfig {
+        address_space_id: as_id.as_u64(),
+        cr3_phys: cr3,
+        personality: ProcessPersonality::Native,
+        fs_base: 0,
+        gs_base: 0,
+        user_entry: USER_CODE_VA,
+        user_rsp: USER_STACK_TOP_VA,
+        user_arg: USER_DATA_VA,
+    };
+
+    let mut adv_exit_ok = false;
+    let mut results = [0u64; 7];
+    if init_ok {
+        if let Ok(tid) = sched::spawn_user(cfg) {
+            adv_exit_ok = sched::wait_thread(tid) == ThreadExitStatus::Exited(0);
+            reap_until_settled();
+            for (i, slot) in results.iter_mut().enumerate() {
+                *slot = hhdm_read_u64(data_phys, 0x40 + i * 8).unwrap_or(0);
+            }
+        }
+    }
+    let adv_destroyed = mm::destroy_user_address_space(as_id).is_ok();
+
+    let efault_ok = results[0] == ERR_EFAULT as u64
+        && results[1] == ERR_EFAULT as u64
+        && results[2] == ERR_EFAULT as u64
+        && results[3] == ERR_EFAULT as u64
+        && results[4] == ERR_EFAULT as u64;
+    let einval_ok = results[5] == ERR_EINVAL as u64;
+    let enosys_ok = results[6] == ERR_ENOSYS as u64;
+
+    let linux_ok = run_personality_enosys_case(ProcessPersonality::Linux);
+    let win_ok = run_personality_enosys_case(ProcessPersonality::WindowsNt);
+
+    let ac_clean = !test_probes::alignment_check_flag_set();
+    let gs_ok = kernel_gs_base_intact();
+    let zero_leak = before.verify_zero_leak();
+
+    serial::print("# user-adv efault=");
+    serial::print_u64(efault_ok as u64);
+    serial::kv(" einval", einval_ok as u64);
+    serial::kv(" enosys", enosys_ok as u64);
+    serial::kv(" linux", linux_ok as u64);
+    serial::kv(" winnt", win_ok as u64);
+    serial::kv(" ac_clean", ac_clean as u64);
+    serial::kv(" zero_leak", zero_leak as u64);
+    serial::print("\n");
+
+    let ok = init_ok
+        && adv_exit_ok
+        && adv_destroyed
+        && efault_ok
+        && einval_ok
+        && enosys_ok
+        && linux_ok
+        && win_ok
+        && ac_clean
+        && gs_ok
+        && zero_leak;
+
+    suite.check(
+        ok,
+        if ok {
+            "ring3-adversarial-syscalls-and-non-native-enosys-verified"
+        } else {
+            "ring3-adversarial-or-personality-check-failed"
+        },
+    );
+}
+
+fn user_sysret_canonical_guard(suite: &mut Suite) {
+    suite.begin("user-sysret-canonical-guard");
+    let Some(before) = LeakSnapshot::capture() else {
+        suite.fail("leak-snapshot-failed");
+        return;
+    };
+
+    let Ok((as_id, cr3)) = mm::create_user_address_space() else {
+        suite.fail("create-sysret-as-failed");
+        return;
+    };
+
+    let jmp_mapped = mm::alloc_and_map_user_page(
+        as_id,
+        USER_NONCANON_JMP_VA,
+        PagePerms::USER_RX,
+        Some(test_probes::PAYLOAD_NONCANON_JMP),
+    )
+    .is_ok();
+    let stack_mapped =
+        mm::alloc_and_map_user_page(as_id, USER_STACK_PAGE_VA, PagePerms::USER_RW, None).is_ok();
+
+    let mut boundary_mapped = false;
+    if jmp_mapped && stack_mapped {
+        if let Ok(boundary_phys) = mm::alloc_frame() {
+            let copied =
+                hhdm_write_bytes(boundary_phys, 0xFF9, test_probes::PAYLOAD_NONCANON_SYSCALL);
+            if copied && mm::arena_test_map_user_boundary_page(as_id, boundary_phys).is_ok() {
+                boundary_mapped = true;
+            } else {
+                let _ = mm::free_frame(boundary_phys);
+            }
+        }
+    }
+
+    let cfg = UserThreadConfig {
+        address_space_id: as_id.as_u64(),
+        cr3_phys: cr3,
+        personality: ProcessPersonality::Native,
+        fs_base: 0,
+        gs_base: 0,
+        user_entry: USER_NONCANON_JMP_VA,
+        user_rsp: USER_STACK_TOP_VA,
+        user_arg: 0,
+    };
+
+    let mut fault_vec = 0u64;
+    let mut fault_err = u64::MAX;
+    let mut fault_rip = 0u64;
+    let mut fault_ok = false;
+
+    if boundary_mapped {
+        if let Ok(tid) = sched::spawn_user(cfg) {
+            let status = sched::wait_thread(tid);
+            reap_until_settled();
+            if let ThreadExitStatus::Faulted(f) = status {
+                fault_vec = f.vector as u64;
+                fault_err = f.error_code;
+                fault_rip = f.rip;
+                fault_ok = f.vector == VEC_GP && f.error_code == 0 && f.rip == USER_NONCANON_RIP;
+            }
+        }
+    }
+
+    let gs_ok = kernel_gs_base_intact();
+    let if_ok = arch::interrupts_enabled();
+    let destroyed = mm::destroy_user_address_space(as_id).is_ok();
+    let zero_leak = before.verify_zero_leak();
+
+    serial::print("# user-sysret vec=");
+    serial::print_u64(fault_vec);
+    serial::kv(" err", fault_err);
+    serial::kv_hex(" rip", fault_rip);
+    serial::kv(" gs_ok", gs_ok as u64);
+    serial::kv(" zero_leak", zero_leak as u64);
+    serial::print("\n");
+
+    let ok = jmp_mapped
+        && stack_mapped
+        && boundary_mapped
+        && fault_ok
+        && gs_ok
+        && if_ok
+        && destroyed
+        && zero_leak;
+
+    suite.check(
+        ok,
+        if ok {
+            "ring3-noncanonical-sysret-rcx-guarded-without-ring0-gp"
+        } else {
+            "ring3-sysret-canonical-guard-failed"
         },
     );
 }
