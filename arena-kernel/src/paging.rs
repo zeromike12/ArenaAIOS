@@ -112,6 +112,37 @@ pub const KERNEL_VMAP_BASE: u64 = 0xFFFF_A000_0000_0000;
 /// Exclusive upper bound of the dynamic kernel `vmap` region.
 pub const KERNEL_VMAP_LIMIT: u64 = 0xFFFF_A080_0000_0000;
 
+/// Start virtual address of permanent higher-half boot-data mappings
+/// (`BootInfo`, memory map descriptors, segment records, ACPI RSDP, GOP
+/// framebuffer; PML4 index 352).
+pub const KERNEL_BOOT_DATA_BASE: u64 = 0xFFFF_B000_0000_0000;
+
+/// Re-exported Boot ABI v2 higher-half kernel image base and initial boot
+/// stack top (`PML4[511]`).
+pub use arena_abi::handoff::{KERNEL_BOOT_STACK_VIRT_TOP, KERNEL_VIRT_BASE};
+
+/// Translate a higher-half kernel virtual address inside
+/// `[virt_base, virt_base + size)` back to its corresponding physical address
+/// inside `[phys_base, phys_base + size)`.
+///
+/// Returns `None` if `size == 0`, if either range overflows `u64`, or if `va`
+/// lies outside `[virt_base, virt_base + size)`.
+pub const fn kernel_va_to_phys(va: u64, virt_base: u64, phys_base: u64, size: u64) -> Option<u64> {
+    if size == 0 {
+        return None;
+    }
+    let Some(virt_end) = virt_base.checked_add(size) else {
+        return None;
+    };
+    if phys_base.checked_add(size).is_none() {
+        return None;
+    }
+    if va < virt_base || va >= virt_end {
+        return None;
+    }
+    phys_base.checked_add(va - virt_base)
+}
+
 /// CPU paging capabilities inspected via CPUID and control registers before
 /// constructing or activating kernel page tables.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -809,8 +840,9 @@ impl PageTableRoot {
         Ok(pages)
     }
 
-    /// Map a validated ELF `SegmentRecord` at its identity address with strict
-    /// W^X derived from `seg.flags` (privileged bootstrap path).
+    /// Map a validated ELF `SegmentRecord` at its higher-half virtual address
+    /// (`seg.virtual_start -> seg.physical_start`) with strict W^X derived from
+    /// `seg.flags` (privileged bootstrap path).
     pub fn map_elf_segment<M: PageTableMemory>(
         &mut self,
         mem: &mut M,
@@ -827,6 +859,17 @@ impl PageTableRoot {
             seg.mem_size,
             perms,
         )
+    }
+
+    /// Return `true` iff every lower-half PML4 entry (`0..256`) is zero,
+    /// proving that no legacy identity or user mappings exist in the root.
+    pub fn lower_half_is_empty<M: PageTableMemory>(&self, mem: &M) -> bool {
+        for idx in 0..256usize {
+            if mem.read_entry(self.pml4_phys, idx) != 0 {
+                return false;
+            }
+        }
+        true
     }
 
     /// Unmap one mapped non-HHDM 4 KiB page at `vaddr`, returning its physical
@@ -1995,5 +2038,73 @@ mod tests {
 
         let nx_fault = PageFaultError::decode(0x11);
         assert!(nx_fault.present && !nx_fault.write && nx_fault.instruction_fetch);
+    }
+
+    #[test]
+    fn higher_half_layout_and_kernel_va_to_phys_rules() {
+        assert_eq!(table_indices(KERNEL_BOOT_DATA_BASE), (352, 0, 0, 0));
+        assert_eq!(table_indices(KERNEL_VIRT_BASE), (511, 510, 0, 0));
+        assert_eq!(table_indices(KERNEL_BOOT_STACK_VIRT_TOP), (511, 510, 16, 0));
+
+        let phys_base = 0x0200_0000;
+        let size = 0x4_0000;
+        assert_eq!(
+            kernel_va_to_phys(KERNEL_VIRT_BASE, KERNEL_VIRT_BASE, phys_base, size),
+            Some(phys_base)
+        );
+        assert_eq!(
+            kernel_va_to_phys(KERNEL_VIRT_BASE + 0x1234, KERNEL_VIRT_BASE, phys_base, size),
+            Some(phys_base + 0x1234)
+        );
+        assert_eq!(
+            kernel_va_to_phys(
+                KERNEL_VIRT_BASE + size - 1,
+                KERNEL_VIRT_BASE,
+                phys_base,
+                size
+            ),
+            Some(phys_base + size - 1)
+        );
+        // Out-of-bounds, empty, and overflow inputs must return None.
+        assert_eq!(
+            kernel_va_to_phys(KERNEL_VIRT_BASE - 1, KERNEL_VIRT_BASE, phys_base, size),
+            None
+        );
+        assert_eq!(
+            kernel_va_to_phys(KERNEL_VIRT_BASE + size, KERNEL_VIRT_BASE, phys_base, size),
+            None
+        );
+        assert_eq!(
+            kernel_va_to_phys(KERNEL_VIRT_BASE, KERNEL_VIRT_BASE, phys_base, 0),
+            None
+        );
+        assert_eq!(
+            kernel_va_to_phys(u64::MAX, u64::MAX - 0x100, phys_base, 0x200),
+            None
+        );
+    }
+
+    #[test]
+    fn lower_half_is_empty_detects_lower_half_entries() {
+        let mut mem = MockTableMem::new(32);
+        let mut root = PageTableRoot::new(0x10_0000, 1u64 << 40).unwrap();
+        assert!(root.lower_half_is_empty(&mem));
+
+        // Higher-half mapping keeps lower half completely empty.
+        root.map_bootstrap_page(&mut mem, KERNEL_VIRT_BASE, 0x20_0000, PagePerms::KERNEL_RX)
+            .unwrap();
+        root.map_bootstrap_page(
+            &mut mem,
+            KERNEL_BOOT_DATA_BASE,
+            0x21_0000,
+            PagePerms::KERNEL_RO,
+        )
+        .unwrap();
+        assert!(root.lower_half_is_empty(&mem));
+
+        // Any lower-half mapping flips lower_half_is_empty to false.
+        root.map_bootstrap_page(&mut mem, 0x40_0000, 0x40_0000, PagePerms::KERNEL_RO)
+            .unwrap();
+        assert!(!root.lower_half_is_empty(&mem));
     }
 }

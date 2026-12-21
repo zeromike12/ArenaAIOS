@@ -29,8 +29,9 @@ use crate::idt::{
 };
 use crate::mm::{self, MemorySummary};
 use crate::paging::{
-    MapError, MemoryType, PagePerms, CR0_WP, EFER_NXE, HHDM_BASE, KERNEL_VMAP_BASE, MSR_IA32_EFER,
-    PF_ERR_IFETCH, PF_ERR_PRESENT, PF_ERR_WRITE, PTE_ADDR_MASK,
+    kernel_va_to_phys, MapError, MemoryType, PagePerms, CR0_WP, EFER_NXE, HHDM_BASE,
+    KERNEL_BOOT_DATA_BASE, KERNEL_BOOT_STACK_VIRT_TOP, KERNEL_VIRT_BASE, KERNEL_VMAP_BASE,
+    MSR_IA32_EFER, PF_ERR_IFETCH, PF_ERR_PRESENT, PF_ERR_WRITE, PTE_ADDR_MASK,
 };
 use crate::phys::{FrameError, FrameState};
 use crate::runtime;
@@ -159,6 +160,8 @@ impl Default for Suite {
 
 /// Run the complete suite against the live handoff.
 pub fn run_all(suite: &mut Suite, info: &BootInfo) {
+    let old_handoff_phys = info as *const BootInfo as u64;
+
     // ---- P00 regression suite (runs BEFORE mutable CPU tables modify .bss) -
     post_exit_execution(suite);
     // `handoff_identity` recomputes SHA-256 over the pristine loaded image
@@ -175,6 +178,9 @@ pub fn run_all(suite: &mut Suite, info: &BootInfo) {
     // ---- P01 CPU tables & P02 kernel-owned physical/virtual memory ---------
     runtime::init_cpu_and_interrupts();
     let mem = mm::init_memory(info);
+    // Lower-half identity mappings are gone after `init_memory`; rebind `info`
+    // to its permanent higher-half `RO + NX` mapping before any subsequent read.
+    let info = mem.boot_info();
 
     // P01 live CPU, exception, and periodic timer assertions run AFTER the
     // P02 CR3 transition to prove full post-switch functionality.
@@ -185,7 +191,7 @@ pub fn run_all(suite: &mut Suite, info: &BootInfo) {
     timer_periodic_ticks(suite);
 
     // ---- P02 physical allocator, 4-level paging, W^X/NX/guard, heap --------
-    mm_cr3_activated(suite, info, &mem);
+    mm_cr3_activated(suite, info, &mem, old_handoff_phys);
     mm_phys_alloc_zero_reuse(suite, info, &mem);
     mm_vmap_unmap_tlb(suite);
     mm_fault_guard_page(suite, &mem);
@@ -246,21 +252,22 @@ fn handoff_identity(suite: &mut Suite, info: &BootInfo) {
     );
 
     suite.begin("handoff-image-identity");
-    // Recompute SHA-256 over the loaded image window and compare with the
-    // digest the loader recorded: proves the bytes executing now are the
-    // bytes the loader validated, not merely that both sides agree on a field.
-    // SAFETY: the loader handed the kernel this window; `validate` confirms it
-    // is identity-mapped, reserved and described by the handoff. Read-only.
+    // Recompute SHA-256 over the higher-half relocated image window and compare
+    // with the digest the loader recorded: proves the bytes executing now in
+    // the higher half are the exact relocated bytes the loader validated.
+    // SAFETY: the loader mapped `[virtual_base, virtual_base + image_size)`
+    // over the validated `EfiLoaderData` image window in the bootstrap PML4.
     let image = unsafe {
         core::slice::from_raw_parts(
-            info.kernel.load_address as *const u8,
+            info.kernel.virtual_base as *const u8,
             info.kernel.image_size as usize,
         )
     };
     let recomputed = sha256::digest(image);
+    let ok = info.kernel.virtual_base == KERNEL_VIRT_BASE && recomputed == info.kernel.image_sha256;
     suite.check(
-        recomputed == info.kernel.image_sha256,
-        if recomputed == info.kernel.image_sha256 {
+        ok,
+        if ok {
             "image-hash-matches"
         } else {
             "image-hash-mismatch"
@@ -288,13 +295,12 @@ fn memory_map(suite: &mut Suite, info: &BootInfo) {
         }
         previous_end = end;
     }
-    let stack_bottom = info.kernel.stack_top - info.kernel.stack_size;
     let handoff_addr = info as *const BootInfo as u64;
     let map_bytes = mm.count * mm.descriptor_size;
     let seg_bytes = (elf::LOADER_MAX_SEGMENTS * core::mem::size_of::<SegmentRecord>()) as u64;
     // SAFETY: `validate` already bounds-checked the memory-map descriptor array.
     let all_loader_owned = unsafe {
-        arena_abi::validate::range_is_owned(mm, stack_bottom, info.kernel.stack_size)
+        arena_abi::validate::range_is_owned(mm, info.stack_phys_base, info.kernel.stack_size)
             && arena_abi::validate::range_is_owned(
                 mm,
                 info.kernel.load_address,
@@ -320,6 +326,7 @@ fn segment_layout(suite: &mut Suite, info: &BootInfo) {
     let k = &info.kernel;
     let mut n = 0u64;
     let mut executable_entry = false;
+    let mut all_higher_half = k.virtual_base == KERNEL_VIRT_BASE && k.entry >= KERNEL_VIRT_BASE;
     let mut total = 0u64;
     let mut cursor = k.segments as usize;
     for _ in 0..elf::LOADER_MAX_SEGMENTS {
@@ -331,16 +338,26 @@ fn segment_layout(suite: &mut Suite, info: &BootInfo) {
         }
         n += 1;
         total += s.mem_size;
-        if s.physical_start == s.virtual_start
-            && s.virtual_start <= k.entry
+        let expected_virt = k
+            .virtual_base
+            .checked_add(s.physical_start.saturating_sub(k.load_address));
+        if s.physical_start < k.load_address || expected_virt != Some(s.virtual_start) {
+            all_higher_half = false;
+        }
+        if s.virtual_start <= k.entry
             && k.entry < s.virtual_start + s.mem_size
+            && s.physical_start <= k.entry_phys
+            && k.entry_phys < s.physical_start + s.mem_size
             && s.flags & 1 == 1
         {
             executable_entry = true;
         }
     }
-    let ok =
-        n >= 1 && n <= elf::LOADER_MAX_SEGMENTS as u64 && executable_entry && total <= k.image_size;
+    let ok = n >= 1
+        && n <= elf::LOADER_MAX_SEGMENTS as u64
+        && all_higher_half
+        && executable_entry
+        && total <= k.image_size;
     suite.check(
         ok,
         if ok {
@@ -356,7 +373,7 @@ fn stack_layout(suite: &mut Suite, info: &BootInfo) {
     let rsp = arch::read_rsp();
     let k = &info.kernel;
     let in_range = rsp > k.stack_top.saturating_sub(k.stack_size) && rsp <= k.stack_top;
-    let aligned = k.stack_top.is_multiple_of(16);
+    let aligned = k.stack_top == KERNEL_BOOT_STACK_VIRT_TOP && k.stack_top.is_multiple_of(16);
     suite.check(
         in_range && aligned && k.stack_size >= 16 * 1024,
         if in_range && aligned {
@@ -407,7 +424,7 @@ fn acpi(suite: &mut Suite, info: &BootInfo) {
         return;
     }
     // SAFETY: RSDP is a 36-byte ACPI structure at the physical address recorded
-    // by firmware; identity-mapped in ABI 1 (`u8` read has alignment 1).
+    // by firmware; identity-mapped in bootstrap PML4[0..256] (`u8` read has alignment 1).
     let sig = unsafe { core::slice::from_raw_parts(info.acpi_rsdp as *const u8, 8) };
     suite.check(
         sig == b"RSD PTR ",
@@ -449,9 +466,20 @@ fn malformed_rejection(suite: &mut Suite, info: &BootInfo) {
     suite.check_reject(&copy, HandoffError::BadMagic);
 
     suite.begin("malformed-reject-version");
-    let mut copy = pristine;
-    copy.abi_version = ABI_VERSION + 1;
-    suite.check_reject(&copy, HandoffError::BadVersion);
+    let mut copy_v1 = pristine;
+    copy_v1.abi_version = 1;
+    let mut copy_future = pristine;
+    copy_future.abi_version = ABI_VERSION + 1;
+    let v1_rej = validate(&copy_v1).err() == Some(HandoffError::BadVersion);
+    let fut_rej = validate(&copy_future).err() == Some(HandoffError::BadVersion);
+    suite.check(
+        v1_rej && fut_rej,
+        if v1_rej && fut_rej {
+            "bad-version"
+        } else {
+            "version-rejection-mismatch"
+        },
+    );
 
     suite.begin("malformed-reject-size");
     let mut copy = pristine;
@@ -700,7 +728,12 @@ fn timer_periodic_ticks(suite: &mut Suite) {
     );
 }
 
-fn mm_cr3_activated(suite: &mut Suite, info: &BootInfo, mem: &MemorySummary) {
+fn mm_cr3_activated(
+    suite: &mut Suite,
+    info: &BootInfo,
+    mem: &MemorySummary,
+    old_handoff_phys: u64,
+) {
     suite.begin("mm-cr3-activated");
     let live_cr3 = arch::read_cr3() & PTE_ADDR_MASK;
     let cr0_wp = (arch::read_cr0() & CR0_WP) != 0;
@@ -712,24 +745,62 @@ fn mm_cr3_activated(suite: &mut Suite, info: &BootInfo, mem: &MemorySummary) {
     let code_va = mm_cr3_activated as *const () as u64;
     let ro_va = &mm::RODATA_SENTINEL as *const u64 as u64;
     let rsp_va = arch::read_rsp();
+    let stack_virt_bottom = info.kernel.stack_top - info.kernel.stack_size;
 
-    let code_ok = mm::translate(code_va)
-        .map(|t| t.phys == code_va && !t.writable && t.executable && !t.user)
+    let expected_code_pa = kernel_va_to_phys(
+        code_va,
+        info.kernel.virtual_base,
+        info.kernel.load_address,
+        info.kernel.image_size,
+    );
+    let expected_ro_pa = kernel_va_to_phys(
+        ro_va,
+        info.kernel.virtual_base,
+        info.kernel.load_address,
+        info.kernel.image_size,
+    );
+    let expected_rsp_pa = kernel_va_to_phys(
+        rsp_va,
+        stack_virt_bottom,
+        info.stack_phys_base,
+        info.kernel.stack_size,
+    );
+
+    let higher_half_addrs = code_va >= KERNEL_VIRT_BASE
+        && ro_va >= KERNEL_VIRT_BASE
+        && rsp_va >= KERNEL_VIRT_BASE
+        && mem.boot_info_va >= KERNEL_BOOT_DATA_BASE;
+
+    let code_ok = expected_code_pa
+        .and_then(|pa| {
+            mm::translate(code_va).map(|t| t.phys == pa && !t.writable && t.executable && !t.user)
+        })
         .unwrap_or(false)
         && mm::verify_no_writable_hhdm_alias(code_va) == Ok(true);
-    let ro_ok = mm::translate(ro_va)
-        .map(|t| t.phys == ro_va && !t.writable && !t.executable && !t.user)
+    let ro_ok = expected_ro_pa
+        .and_then(|pa| {
+            mm::translate(ro_va).map(|t| t.phys == pa && !t.writable && !t.executable && !t.user)
+        })
         .unwrap_or(false)
         && mm::verify_no_writable_hhdm_alias(ro_va) == Ok(true);
-    let stack_ok = mm::translate(rsp_va)
-        .map(|t| t.phys == rsp_va && t.writable && !t.executable && !t.user)
+    let stack_ok = expected_rsp_pa
+        .and_then(|pa| {
+            mm::translate(rsp_va).map(|t| t.phys == pa && t.writable && !t.executable && !t.user)
+        })
         .unwrap_or(false);
+    let boot_info_ok = mm::translate(mem.boot_info_va)
+        .map(|t| t.phys == old_handoff_phys && !t.writable && !t.executable && !t.user)
+        .unwrap_or(false);
+    let lower_half_unmapped = mem.lower_half_empty
+        && mm::translate(old_handoff_phys).is_none()
+        && mm::translate(info.kernel.load_address).is_none();
     let guards_unmapped = mm::translate(0).is_none()
-        && mm::translate(mem.stack_guard_addr).is_none()
+        && mm::translate(mem.stack_guard_va).is_none()
         && mm::translate(mem.heap_guard_low).is_none()
         && mm::translate(mem.heap_guard_high).is_none();
     let fb_ok = if info.framebuffer_present == 1 {
-        mm::translate(info.framebuffer.address)
+        mem.framebuffer_va
+            .and_then(mm::translate)
             .map(|t| {
                 t.phys == info.framebuffer.address
                     && t.writable
@@ -739,7 +810,7 @@ fn mm_cr3_activated(suite: &mut Suite, info: &BootInfo, mem: &MemorySummary) {
             })
             .unwrap_or(false)
     } else {
-        true
+        mem.framebuffer_va.is_none()
     };
 
     serial::print("# mm-cr3 live=");
@@ -749,6 +820,7 @@ fn mm_cr3_activated(suite: &mut Suite, info: &BootInfo, mem: &MemorySummary) {
     serial::kv(" efer_nxe", efer_nxe as u64);
     serial::kv(" inherited_pt", mem.inherited_pt_frames);
     serial::kv(" kernel_pt", mem.kernel_pt_frames);
+    serial::kv(" lower_empty", mem.lower_half_empty as u64);
     serial::print("\n");
 
     let ok = live_cr3 == mem.new_cr3
@@ -758,9 +830,12 @@ fn mm_cr3_activated(suite: &mut Suite, info: &BootInfo, mem: &MemorySummary) {
         && cr3_owned
         && old_cr3_reserved
         && mem.inherited_pt_frames >= 1
+        && higher_half_addrs
         && code_ok
         && ro_ok
         && stack_ok
+        && boot_info_ok
+        && lower_half_unmapped
         && guards_unmapped
         && fb_ok;
 
@@ -832,7 +907,7 @@ fn mm_phys_alloc_zero_reuse(suite: &mut Suite, info: &BootInfo, mem: &MemorySumm
         let res_img = mm::free_frame(info.kernel.load_address);
         let res_old_cr3 = mm::free_frame(mem.old_cr3);
         let res_meta = mm::free_frame(mem.meta_phys);
-        let res_guard = mm::free_frame(mem.stack_guard_addr);
+        let res_guard = mm::free_frame(mem.stack_guard_phys);
         let unaligned = mm::free_frame(f0 + 7);
         invalid_frees_ok = free0.is_ok()
             && dbl == Err(FrameError::DoubleFree)
@@ -980,7 +1055,7 @@ fn mm_vmap_unmap_tlb(suite: &mut Suite) {
 
 fn mm_fault_guard_page(suite: &mut Suite, mem: &MemorySummary) {
     suite.begin("mm-fault-guard-page");
-    let stack_pf = test_probes::run_pf_write_probe(mem.stack_guard_addr, 0x1122_3344);
+    let stack_pf = test_probes::run_pf_write_probe(mem.stack_guard_va, 0x1122_3344);
     let heap_pf = test_probes::run_pf_read_probe(mem.heap_guard_low);
 
     serial::print("# pf-probe kind=guard-pages stack_cr2=");
@@ -992,7 +1067,7 @@ fn mm_fault_guard_page(suite: &mut Suite, mem: &MemorySummary) {
 
     let stack_ok = stack_pf.fired_count == 1
         && stack_pf.vector == VEC_PF as u64
-        && stack_pf.cr2 == mem.stack_guard_addr
+        && stack_pf.cr2 == mem.stack_guard_va
         && stack_pf.error_code == PF_ERR_WRITE
         && stack_pf.observed_rip == stack_pf.expected_fault_rip;
     let heap_ok = heap_pf.fired_count == 1

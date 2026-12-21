@@ -44,8 +44,9 @@
 //! 0x0d2     2   kernel.reserved0
 //! 0x0d4     4   kernel.reserved1
 //! 0x0d8     8   kernel.segments
-//! 0x0e0     8   kernel.reserved2
-//! 0x0e8    24   reserved
+//! 0x0e0     8   kernel.virtual_base
+//! 0x0e8     8   stack_phys_base
+//! 0x0f0    16   reserved
 //! ```
 //!
 //! All integers are little endian on x86-64.
@@ -55,11 +56,20 @@ use crate::elf::LOADER_MAX_SEGMENTS;
 /// Handoff magic: ASCII `ARNA` in little-endian byte order.
 pub const BOOT_INFO_MAGIC: u32 = u32::from_le_bytes(*b"ARNA");
 
-/// Current ABI version produced by the loader.
-pub const ABI_VERSION: u32 = 1;
+/// Current ABI version produced by the loader (v2: higher-half kernel relocation).
+pub const ABI_VERSION: u32 = 2;
 
-/// Oldest ABI version the kernel accepts.
-pub const MIN_ACCEPTED_VERSION: u32 = 1;
+/// Oldest ABI version the kernel accepts (v1 identity handoffs are rejected).
+pub const MIN_ACCEPTED_VERSION: u32 = 2;
+
+/// Canonical higher-half virtual base address where `arena-boot` relocates and
+/// maps the static-PIE kernel image (`PML4[511]`, `-2 GiB`).
+pub const KERNEL_VIRT_BASE: u64 = 0xFFFF_FFFF_8000_0000;
+
+/// Canonical higher-half virtual top of the initial kernel boot stack
+/// (`32 MiB` above [`KERNEL_VIRT_BASE`], leaving headroom above the 16 MiB
+/// [`crate::elf::KERNEL_WINDOW_SIZE`]).
+pub const KERNEL_BOOT_STACK_VIRT_TOP: u64 = 0xFFFF_FFFF_8200_0000;
 
 /// Exact size of [`BootInfo`] in bytes; pinned by a compile-time assertion.
 pub const BOOT_INFO_SIZE: usize = 0x100;
@@ -76,7 +86,7 @@ pub const MAX_MEMORY_MAP_ENTRIES: u64 = 1024;
 pub const MAX_MAPPED_PAGES: u16 = 8192;
 
 /// Bit flag: `boot_variant` is valid (`crate::BOOT_VARIANT_NORMAL` or
-/// `crate::BOOT_VARIANT_TEST`). Always set by ABI version 1.
+/// `crate::BOOT_VARIANT_TEST`). Always set by ABI version 2.
 pub const FLAG_BOOT_VARIANT_VALID: u32 = 1 << 0;
 
 /// UEFI `EFI_MEMORY_DESCRIPTOR` (UEFI specification: 40 bytes).
@@ -184,9 +194,9 @@ impl FramebufferInfo {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SegmentRecord {
-    /// Physical load address (equals `virtual_start`: identity mapping).
+    /// Physical load address inside `[kernel.load_address, kernel.load_address + image_size)`.
     pub physical_start: u64,
-    /// Page-aligned start of the mapped region.
+    /// Page-aligned higher-half virtual start (`kernel.virtual_base + (physical_start - load_address)`).
     pub virtual_start: u64,
     /// Byte size of the mapped region (page aligned).
     pub mem_size: u64,
@@ -212,7 +222,11 @@ impl SegmentRecord {
     }
 }
 
-/// Kernel image description. Addresses are physical and identity-mapped.
+/// Kernel image description.
+///
+/// In ABI version 2, `load_address`, `entry_phys`, and `segments` are physical
+/// addresses, while `virtual_base`, `entry`, and `stack_top` are canonical
+/// higher-half virtual addresses mapped by the loader's bootstrap page tables.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KernelImageInfo {
@@ -223,27 +237,27 @@ pub struct KernelImageInfo {
     /// SHA-256 of the **whole loaded window**, byte for byte.
     ///
     /// The window is `[load_address, load_address + image_size)` *after*
-    /// loading: every segment's file bytes in place, and every byte the
-    /// segments do not cover zero (inter-segment alignment padding and `.bss`),
-    /// because the loader zeroes the window before copying.
+    /// loading and higher-half relocation: every segment's file bytes in place
+    /// with `R_X86_64_RELATIVE` slots resolved against [`KERNEL_VIRT_BASE`],
+    /// and every byte the segments do not cover zero (inter-segment alignment
+    /// padding and `.bss`), because the loader zeroes the window before
+    /// copying.
     ///
     /// This is stronger than a digest of the segments alone: it also pins the
     /// padding and the zero-filled BSS, so a kernel that alters its own BSS
     /// before checking — or a loader that forgets to zero it — is detected. The
-    /// kernel recomputes it over the same range, so producer and consumer must
-    /// hash the same bytes and nothing else. An earlier loader hashed only the
-    /// segment file bytes, which never matched, and the qualification image
-    /// failed `handoff-image-identity` on every boot.
+    /// kernel recomputes it over `[virtual_base, virtual_base + image_size)`,
+    /// so producer and consumer hash the exact same relocated bytes.
     pub image_sha256: [u8; SHA256_SIZE],
-    /// Kernel virtual entry point (equals `entry_phys` in ABI version 1).
+    /// Kernel higher-half virtual entry point (`virtual_base + (entry_phys - load_address)`).
     pub entry: u64,
-    /// Kernel physical entry point.
+    /// Kernel physical entry point (`load_address + e_entry_offset`).
     pub entry_phys: u64,
-    /// Initial `rsp` value (physical, identity-mapped).
+    /// Initial higher-half virtual `rsp` value ([`KERNEL_BOOT_STACK_VIRT_TOP`]).
     pub stack_top: u64,
     /// Bytes of stack below `stack_top` owned by the kernel.
     pub stack_size: u64,
-    /// Identity-mapped pages the loader created: the image window
+    /// Higher-half pages the loader mapped: the image window
     /// (`image_size / 4096`) plus the stack region
     /// (`stack_size / 4096`).
     pub mapped_pages: u16,
@@ -254,8 +268,8 @@ pub struct KernelImageInfo {
     /// Physical address of the [`SegmentRecord`] array
     /// ([`LOADER_MAX_SEGMENTS`] entries).
     pub segments: u64,
-    /// Must be zero.
-    pub reserved2: u64,
+    /// Canonical higher-half virtual load base ([`KERNEL_VIRT_BASE`]).
+    pub virtual_base: u64,
 }
 
 impl KernelImageInfo {
@@ -272,7 +286,7 @@ impl KernelImageInfo {
         reserved0: 0,
         reserved1: 0,
         segments: 0,
-        reserved2: 0,
+        virtual_base: 0,
     };
 }
 
@@ -308,8 +322,12 @@ pub struct BootInfo {
     pub framebuffer: FramebufferInfo,
     /// Loaded kernel image description.
     pub kernel: KernelImageInfo,
+    /// Page-aligned physical base of the kernel boot stack (`EfiLoaderData`,
+    /// length `kernel.stack_size`), mapped to
+    /// `[kernel.stack_top - kernel.stack_size, kernel.stack_top)`.
+    pub stack_phys_base: u64,
     /// Must be zero (forward compatibility).
-    pub reserved: [u64; 3],
+    pub reserved: [u64; 2],
 }
 
 impl BootInfo {
@@ -327,7 +345,8 @@ impl BootInfo {
         acpi_rsdp: 0,
         framebuffer: FramebufferInfo::NONE,
         kernel: KernelImageInfo::ZERO,
-        reserved: [0; 3],
+        stack_phys_base: 0,
+        reserved: [0; 2],
     };
 }
 
@@ -336,3 +355,10 @@ const _: () = assert!(core::mem::size_of::<BootInfo>() == BOOT_INFO_SIZE);
 const _: () = assert!(core::mem::size_of::<MemoryDescriptor>() == 40);
 const _: () = assert!(core::mem::align_of::<BootInfo>() == 8);
 const _: () = assert!(LOADER_MAX_SEGMENTS <= 16);
+const _: () = assert!(core::mem::offset_of!(BootInfo, kernel) == 0x080);
+const _: () = assert!(
+    core::mem::offset_of!(BootInfo, kernel) + core::mem::offset_of!(KernelImageInfo, virtual_base)
+        == 0x0e0
+);
+const _: () = assert!(core::mem::offset_of!(BootInfo, stack_phys_base) == 0x0e8);
+const _: () = assert!(core::mem::offset_of!(BootInfo, reserved) == 0x0f0);

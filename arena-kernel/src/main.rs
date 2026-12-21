@@ -2,13 +2,18 @@
 //!
 //! # Contract
 //!
-//! Entered by `arena-boot` after `ExitBootServices` with:
+//! Entered by `arena-boot` after `ExitBootServices` (Boot ABI v2) with:
+//! * `cr3` = bootstrap 4-level PML4 mapping the kernel image at
+//!   `KERNEL_VIRT_BASE` (`0xFFFF_FFFF_8000_0000`) and boot stack below
+//!   `KERNEL_BOOT_STACK_VIRT_TOP` (`0xFFFF_FFFF_8200_0000`) in `PML4[511]`,
+//!   while temporarily preserving OVMF's lower-half identity map in
+//!   `PML4[0..256]` for `BootInfo` and loader metadata until `mm::init_memory`
+//!   activates the pure higher-half kernel `CR3`;
 //! * `rdi` = physical address of a filled, pre-validated `BootInfo`;
-//! * `rsp` = `BootInfo::kernel.stack_top` (16-byte aligned, owned, zeroed);
+//! * `rsp` = `BootInfo::kernel.stack_top` (`KERNEL_BOOT_STACK_VIRT_TOP`,
+//!   16-byte aligned, owned, zeroed);
 //! * interrupts disabled, direction flag clear (the entry stub also clears it
-//!   defensively), all other GPRs zero, no return address expected;
-//! * identity-mapped physical memory (no kernel page tables yet — see
-//!   `docs/LIMITATIONS.md`).
+//!   defensively), all other GPRs zero, no return address expected.
 //!
 //! The kernel never returns: a normal image installs kernel-owned CPU tables,
 //! PIC/PIT timer interrupts, and idles with interrupts enabled; qualification

@@ -85,6 +85,18 @@ pub fn read_cr3() -> u64 {
     value
 }
 
+/// Read `cr4` to verify 4-level paging (`CR4.LA57 == 0`) before loading the
+/// 4-level bootstrap page tables.
+pub fn read_cr4() -> u64 {
+    let value: u64;
+    // SAFETY: `mov` from cr4 is a privileged read available at CPL0; it has no
+    // side effects on memory or control flow.
+    unsafe {
+        core::arch::asm!("mov {}, cr4", out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
 /// Read `rsp`.
 pub fn read_rsp() -> u64 {
     let value: u64;
@@ -95,38 +107,44 @@ pub fn read_rsp() -> u64 {
     value
 }
 
-/// Jump to the kernel with the documented calling convention.
+/// Load the bootstrap 4-level page-table root (`boot_cr3`) and jump to the
+/// higher-half kernel with the Boot ABI v2 calling convention.
 ///
 /// Guarantees at the target instruction:
+/// * `cr3` = `boot_cr3` (4-level PML4 preserving OVMF lower-half identity
+///   mappings in `PML4[0..256]` and mapping the kernel image + boot stack in
+///   `PML4[511]`);
 /// * `rdi` = physical address of the validated `BootInfo`;
-/// * `rsp` = `stack_top` (16-byte aligned, `BootInfo::kernel.stack_size` bytes
-///   owned, present and zeroed by the loader);
-/// * every other general-purpose register is zeroed except `rdi`, so the
-///   kernel cannot accidentally depend on loader state;
-/// * interrupts are disabled (`cli`) and no `ret`-address is required;
-/// * `BootInfo::kernel.image_sha256`/`segments` describe exactly what is loaded.
+/// * `rsp` = `stack_top` (`KERNEL_BOOT_STACK_VIRT_TOP`, 16-byte aligned,
+///   `BootInfo::kernel.stack_size` bytes owned, mapped and zeroed);
+/// * every other general-purpose register is zeroed except `rdi` (and `rax`,
+///   which holds `entry` for the indirect jump), so the kernel cannot
+///   accidentally depend on loader state;
+/// * interrupts are disabled (`cli`) and no `ret`-address is required.
 ///
 /// # Safety
 ///
-/// `entry` must be the validated kernel entry point inside an executable,
-/// identity-mapped segment; `handoff` must be the physical address of the
-/// filled, validated `BootInfo`; `stack_top` must satisfy the ABI. The caller
-/// must have completed `ExitBootServices` successfully: after this call the
-/// loader must never touch firmware services again.
-pub unsafe fn jump_to_kernel(entry: u64, handoff: u64, stack_top: u64) -> ! {
+/// `boot_cr3` must be a valid 4 KiB-aligned 4-level PML4 physical address that
+/// identity-maps the currently executing loader code (so the instructions after
+/// `mov cr3, rax` keep fetching cleanly) AND maps `entry` (executable) and
+/// `[stack_top - stack_size, stack_top)` (writable) in the higher half;
+/// `CR4.LA57` must be 0; `handoff` must be the physical address of the filled,
+/// validated `BootInfo`; `ExitBootServices` must have already succeeded.
+pub unsafe fn jump_to_kernel(boot_cr3: u64, entry: u64, handoff: u64, stack_top: u64) -> ! {
     // Registers are pinned because every instruction below clears a set of
     // them: with `in(reg)` the allocator may put an input in a register that
-    // is cleared before it is read, turning the jump target (or the stack
-    // pointer, or the handoff address) into zero.
+    // is cleared before it is read.
     //
-    // * `rsi` carries the stack top and is read *first*, before `esi` is
-    //   cleared;
-    // * `rdi` already holds the handoff in the SysV argument position, so it
-    //   is constrained rather than moved;
-    // * `r9` carries the entry and is never cleared;
-    // * `rax` is loaded from `r9` immediately before the indirect jump.
+    // * `rax` carries `boot_cr3` and is loaded into `cr3` first;
+    // * `rsi` carries `stack_top` and is loaded into `rsp` immediately after
+    //   `cr3` activates the higher-half boot stack mapping;
+    // * `rdi` already holds `handoff` in the SysV argument position;
+    // * `r9` carries `entry`, is moved to `rax` right before `jmp rax`, and is
+    //   then zeroed.
     unsafe {
         core::arch::asm!(
+            "cli",
+            "mov cr3, rax",
             "mov rsp, rsi",
             "xor ebx, ebx",
             "xor ecx, ecx",
@@ -141,7 +159,9 @@ pub unsafe fn jump_to_kernel(entry: u64, handoff: u64, stack_top: u64) -> ! {
             "xor r14, r14",
             "xor r15, r15",
             "mov rax, r9",
+            "xor r9, r9",
             "jmp rax",
+            in("rax") boot_cr3,
             in("rsi") stack_top,
             in("rdi") handoff,
             in("r9") entry,

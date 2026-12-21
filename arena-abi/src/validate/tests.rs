@@ -168,7 +168,7 @@ fn valid_boot_info(arena: &mut Arena) -> BootInfo {
     arena.write_slice(MAP_OFFSET, &map);
     let seg = SegmentRecord {
         physical_start: TEST_KERNEL_BASE,
-        virtual_start: TEST_KERNEL_BASE,
+        virtual_start: KERNEL_VIRT_BASE,
         mem_size: 2 * elf::PAGE_SIZE,
         flags: 5,
         reserved: 0,
@@ -192,12 +192,14 @@ fn valid_boot_info(arena: &mut Arena) -> BootInfo {
     info.kernel.load_address = TEST_KERNEL_BASE;
     info.kernel.image_size = image_size;
     info.kernel.image_sha256 = [0xAB; SHA256_SIZE];
-    info.kernel.entry = TEST_KERNEL_BASE + 0x1000;
-    info.kernel.entry_phys = info.kernel.entry;
-    info.kernel.stack_top = TEST_STACK_TOP;
+    info.kernel.virtual_base = KERNEL_VIRT_BASE;
+    info.kernel.entry_phys = TEST_KERNEL_BASE + 0x1000;
+    info.kernel.entry = KERNEL_VIRT_BASE + 0x1000;
+    info.kernel.stack_top = KERNEL_BOOT_STACK_VIRT_TOP;
     info.kernel.stack_size = elf::KERNEL_STACK_SIZE;
     info.kernel.mapped_pages = (image_size / elf::PAGE_SIZE + stack_pages) as u16;
     info.kernel.segments = arena.base + SEG_OFFSET;
+    info.stack_phys_base = TEST_STACK_BASE;
     info
 }
 
@@ -267,7 +269,8 @@ fn rejects_bad_magic() {
 #[test]
 fn rejects_bad_version() {
     expect_err(|i| i.abi_version = 0, HandoffError::BadVersion);
-    expect_err(|i| i.abi_version = 2, HandoffError::BadVersion);
+    expect_err(|i| i.abi_version = 1, HandoffError::BadVersion);
+    expect_err(|i| i.abi_version = 3, HandoffError::BadVersion);
 }
 
 #[test]
@@ -444,7 +447,7 @@ fn production_validate_checks_handoff_arena_and_non_overlap() {
     ];
     let seg = SegmentRecord {
         physical_start: TEST_KERNEL_BASE,
-        virtual_start: TEST_KERNEL_BASE,
+        virtual_start: KERNEL_VIRT_BASE,
         mem_size: 2 * elf::PAGE_SIZE,
         flags: 5,
         reserved: 0,
@@ -473,12 +476,14 @@ fn production_validate_checks_handoff_arena_and_non_overlap() {
     info.kernel.load_address = TEST_KERNEL_BASE;
     info.kernel.image_size = 2 * elf::PAGE_SIZE;
     info.kernel.image_sha256 = [0xAB; SHA256_SIZE];
-    info.kernel.entry = TEST_KERNEL_BASE + 0x1000;
-    info.kernel.entry_phys = info.kernel.entry;
-    info.kernel.stack_top = TEST_STACK_TOP;
+    info.kernel.virtual_base = KERNEL_VIRT_BASE;
+    info.kernel.entry_phys = TEST_KERNEL_BASE + 0x1000;
+    info.kernel.entry = KERNEL_VIRT_BASE + 0x1000;
+    info.kernel.stack_top = KERNEL_BOOT_STACK_VIRT_TOP;
     info.kernel.stack_size = elf::KERNEL_STACK_SIZE;
     info.kernel.mapped_pages = (2 + elf::KERNEL_STACK_SIZE / elf::PAGE_SIZE) as u16;
     info.kernel.segments = seg_addr;
+    info.stack_phys_base = TEST_STACK_BASE;
 
     // SAFETY: `handoff_page` is page-aligned and exclusive.
     let info_ref = unsafe {
@@ -649,7 +654,15 @@ fn rejects_unusable_framebuffer() {
 fn rejects_bad_kernel_image_descriptions() {
     expect_err(|i| i.kernel.image_size = 0, HandoffError::BadKernelImage);
     expect_err(|i| i.kernel.load_address += 1, HandoffError::BadKernelImage);
-    expect_err(|i| i.kernel.entry_phys += 1, HandoffError::BadKernelImage);
+    expect_err(|i| i.kernel.virtual_base = 0, HandoffError::BadKernelImage);
+    expect_err(
+        |i| i.kernel.virtual_base = TEST_KERNEL_BASE,
+        HandoffError::BadKernelImage,
+    );
+    expect_err(
+        |i| i.kernel.virtual_base = KERNEL_VIRT_BASE + elf::PAGE_SIZE,
+        HandoffError::BadKernelImage,
+    );
     expect_err(|i| i.kernel.reserved1 = 1, HandoffError::BadKernelImage);
     expect_err(
         |i| i.kernel.image_size = elf::KERNEL_WINDOW_SIZE + elf::PAGE_SIZE,
@@ -676,25 +689,40 @@ fn rejects_entry_outside_image() {
     );
     expect_err(
         |i| {
-            i.kernel.entry = TEST_KERNEL_BASE + elf::PAGE_SIZE * 3;
-            i.kernel.entry_phys = i.kernel.entry;
+            i.kernel.entry_phys = TEST_KERNEL_BASE + elf::PAGE_SIZE * 3;
+            i.kernel.entry = KERNEL_VIRT_BASE + elf::PAGE_SIZE * 3;
         },
+        HandoffError::BadEntry,
+    );
+    // Mismatched virtual vs physical entry point must be rejected.
+    expect_err(|i| i.kernel.entry_phys += 1, HandoffError::BadEntry);
+    expect_err(|i| i.kernel.entry += 1, HandoffError::BadEntry);
+    expect_err(
+        |i| i.kernel.entry = i.kernel.entry_phys,
         HandoffError::BadEntry,
     );
 }
 
 #[test]
 fn rejects_bad_stack() {
+    // Wrong virtual stack_top (including v1 physical identity stack_top).
     expect_err(
-        |i| i.kernel.stack_top = TEST_STACK_TOP + 16,
+        |i| i.kernel.stack_top = TEST_STACK_TOP,
         HandoffError::BadStack,
     );
-    expect_err(|i| i.kernel.stack_size = 4096, HandoffError::BadStack);
+    expect_err(
+        |i| i.kernel.stack_top = KERNEL_BOOT_STACK_VIRT_TOP + 16,
+        HandoffError::BadStack,
+    );
     expect_err(|i| i.kernel.stack_top += 8, HandoffError::BadStack);
-    // Overlapping stack and kernel image must be rejected.
+    expect_err(|i| i.kernel.stack_size = 4096, HandoffError::BadStack);
+    // Unaligned, zero, or out-of-range physical stack base.
+    expect_err(|i| i.stack_phys_base = 0, HandoffError::BadStack);
+    expect_err(|i| i.stack_phys_base += 16, HandoffError::BadStack);
+    // Overlapping physical stack and kernel image must be rejected.
     expect_err(
         |i| {
-            i.kernel.stack_top = TEST_KERNEL_BASE + elf::KERNEL_STACK_SIZE;
+            i.stack_phys_base = TEST_KERNEL_BASE;
         },
         HandoffError::BadStack,
     );
@@ -706,7 +734,10 @@ fn rejects_underflowing_stack_without_panic() {
     let mut info = valid_boot_info(&mut arena);
     info.kernel.stack_top = 0x10;
     info.kernel.stack_size = 0x1000;
-    assert!(validate_arena(&arena, &info).is_err());
+    assert_eq!(
+        validate_arena(&arena, &info).err(),
+        Some(HandoffError::BadStack)
+    );
 }
 
 #[test]
@@ -720,6 +751,19 @@ fn rejects_bad_segments() {
     expect_err(
         |i| i.kernel.mapped_pages = i.kernel.mapped_pages.wrapping_add(1),
         HandoffError::BadSegments,
+    );
+}
+
+#[test]
+fn rejects_mismatched_segment_virtual_start() {
+    let mut arena = Arena::new(ARENA_SIZE);
+    let info = valid_boot_info(&mut arena);
+    let seg = (arena.base + SEG_OFFSET) as *mut SegmentRecord;
+    // SAFETY: test-owned array; only this test aliases it.
+    unsafe { (*seg).virtual_start = TEST_KERNEL_BASE };
+    assert_eq!(
+        validate_arena(&arena, &info).err(),
+        Some(HandoffError::BadSegments)
     );
 }
 
@@ -745,7 +789,7 @@ fn rejects_overlapping_segment_records() {
     unsafe {
         *seg.add(1) = SegmentRecord {
             physical_start: TEST_KERNEL_BASE + elf::PAGE_SIZE,
-            virtual_start: TEST_KERNEL_BASE + elf::PAGE_SIZE,
+            virtual_start: KERNEL_VIRT_BASE + elf::PAGE_SIZE,
             mem_size: elf::PAGE_SIZE,
             flags: 5,
             reserved: 0,

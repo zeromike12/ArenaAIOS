@@ -55,8 +55,10 @@ pub unsafe fn corrupt(info: *mut arena_abi::handoff::BootInfo) -> Option<&'stati
             Some("magic-corrupted")
         }
         "bad-version" => {
+            // Inject retired ABI v1 (< MIN_ACCEPTED_VERSION == 2) to prove the
+            // kernel rejects legacy v1 handoffs on real hardware.
             // SAFETY: as above.
-            unsafe { (*info).abi_version = arena_abi::handoff::ABI_VERSION + 1 };
+            unsafe { (*info).abi_version = 1 };
             Some("version-corrupted")
         }
         "bad-size" => {

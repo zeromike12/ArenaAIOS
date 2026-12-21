@@ -37,10 +37,11 @@ use crate::heap::{BoundedHeap, HeapError, HeapMemory, HeapStats};
 #[cfg(feature = "test-exit")]
 use crate::paging::Translation;
 use crate::paging::{
-    phys_to_hhdm, pte_is_huge, pte_is_present, pte_phys_addr, validate_cpu_paging_caps, MapError,
-    PagePerms, PageTableMemory, PageTableRoot, TlbInvalidations, CR0_WP, EFER_NXE, HHDM_BASE,
-    KERNEL_HEAP_BASE, KERNEL_HEAP_DEFAULT_SIZE, KERNEL_HEAP_GUARD_LOW, KERNEL_HEAP_MIN_SIZE,
-    MSR_IA32_EFER, PTE_ADDR_MASK, PT_ENTRIES,
+    kernel_va_to_phys, phys_to_hhdm, pte_is_huge, pte_is_present, pte_phys_addr,
+    validate_cpu_paging_caps, MapError, PagePerms, PageTableMemory, PageTableRoot,
+    TlbInvalidations, CR0_WP, EFER_NXE, HHDM_BASE, KERNEL_BOOT_DATA_BASE,
+    KERNEL_BOOT_STACK_VIRT_TOP, KERNEL_HEAP_BASE, KERNEL_HEAP_DEFAULT_SIZE, KERNEL_HEAP_GUARD_LOW,
+    KERNEL_HEAP_MIN_SIZE, KERNEL_VIRT_BASE, MSR_IA32_EFER, PTE_ADDR_MASK, PT_ENTRIES,
 };
 #[cfg(feature = "test-exit")]
 use crate::phys::FrameStats;
@@ -66,16 +67,17 @@ pub static RODATA_SENTINEL: u64 = 0x524F_4441_5441_5345; // "RODATASE"
 /// re-walking `old_cr3` so there is no arbitrary firmware PT cap.
 const INHERITED_PT_CACHE_CAP: usize = 128;
 
-/// Snapshot of initialized P02 memory subsystem state for diagnostics and tests.
+/// Snapshot of initialized kernel memory subsystem state for diagnostics,
+/// higher-half boot-data access, and guest qualification tests.
 #[derive(Clone, Copy, Debug)]
 pub struct MemorySummary {
     /// Physical address width in bits reported by CPUID `0x8000_0008`.
     pub phys_bits: u8,
-    /// Inherited UEFI `CR3` physical PML4 address (preserved, never freed).
+    /// Inherited bootstrap `CR3` physical PML4 address (preserved, never freed).
     pub old_cr3: u64,
-    /// Active kernel-owned `CR3` physical PML4 address.
+    /// Active kernel-owned `CR3` physical PML4 address (zero lower-half mappings).
     pub new_cr3: u64,
-    /// Number of active inherited firmware PT frames discovered and locked.
+    /// Number of active inherited PT frames discovered and locked.
     pub inherited_pt_frames: u64,
     /// Number of 4 KiB page-table frames allocated for the kernel address space.
     pub kernel_pt_frames: u64,
@@ -83,8 +85,18 @@ pub struct MemorySummary {
     pub meta_phys: u64,
     /// Metadata size in bytes (page-aligned).
     pub meta_bytes: u64,
-    /// Virtual/physical address of the unmapped kernel stack guard page.
-    pub stack_guard_addr: u64,
+    /// Permanent higher-half virtual address of the `RO + NX` [`BootInfo`] page.
+    pub boot_info_va: u64,
+    /// Permanent higher-half virtual address of the GOP framebuffer (`DEVICE_RW`), if present.
+    pub framebuffer_va: Option<u64>,
+    /// Permanent higher-half virtual address of the ACPI RSDP (`RO + NX`), if present.
+    pub acpi_rsdp_va: Option<u64>,
+    /// Higher-half virtual address of the unmapped kernel boot stack guard page.
+    pub stack_guard_va: u64,
+    /// Physical address of the reserved kernel boot stack guard frame.
+    pub stack_guard_phys: u64,
+    /// True iff all 256 lower-half PML4 entries (`0..256`) in `new_cr3` are zero.
+    pub lower_half_empty: bool,
     /// Virtual base address of the bounded kernel heap.
     pub heap_base: u64,
     /// Mapped byte span of the bounded kernel heap.
@@ -95,6 +107,22 @@ pub struct MemorySummary {
     /// Virtual address of the unmapped upper heap guard page.
     #[cfg(feature = "test-exit")]
     pub heap_guard_high: u64,
+}
+
+impl MemorySummary {
+    /// Borrow the validated [`BootInfo`] through its permanent higher-half
+    /// `RO + NX` mapping in `new_cr3`.
+    ///
+    /// Callers MUST switch to this reference after [`init_memory`] returns,
+    /// because the loader's original lower-half identity mapping is unmapped
+    /// once `new_cr3` is activated.
+    pub fn boot_info(&self) -> &'static BootInfo {
+        // SAFETY: `init_memory` validated `BootInfo`, mapped `self.boot_info_va`
+        // permanently `RO + NX` over the reserved `EfiLoaderData` handoff page
+        // in `new_cr3`, and activated `new_cr3` before returning `self`. The
+        // backing page is never unmapped, mutated, or freed.
+        unsafe { &*(self.boot_info_va as *const BootInfo) }
+    }
 }
 
 /// Range-scoped raw-pointer [`HeapMemory`] over the mapped higher-half kernel
@@ -174,7 +202,7 @@ struct MmState {
     meta_phys: u64,
     meta_vaddr: u64,
     meta_words: usize,
-    stack_guard_addr: u64,
+    stack_guard_va: u64,
     heap_ptr: *mut u8,
     heap_size: u64,
     tracker: Option<FrameTracker>,
@@ -199,7 +227,7 @@ impl MmState {
         meta_phys: 0,
         meta_vaddr: 0,
         meta_words: 0,
-        stack_guard_addr: 0,
+        stack_guard_va: 0,
         heap_ptr: core::ptr::null_mut(),
         heap_size: 0,
         tracker: None,
@@ -584,15 +612,24 @@ pub fn init_memory(info: &BootInfo) -> MemorySummary {
     let k = &info.kernel;
     let mm_info = &info.memory_map;
     let handoff_phys = info as *const BootInfo as u64;
-    let stack_bottom = k
-        .stack_top
+    if k.virtual_base != KERNEL_VIRT_BASE || k.stack_top != KERNEL_BOOT_STACK_VIRT_TOP {
+        runtime::fault_fail("bad-higher-half-handoff");
+    }
+    let stack_virt_top = k.stack_top;
+    let stack_virt_bottom = stack_virt_top
         .checked_sub(k.stack_size)
         .unwrap_or_else(|| runtime::fault_fail("bad-stack-bounds"));
+    let stack_phys_base = info.stack_phys_base;
+    if stack_phys_base.checked_add(k.stack_size).is_none() {
+        runtime::fault_fail("bad-stack-phys-bounds");
+    }
     if k.stack_size < 2 * PAGE_SIZE {
         runtime::fault_fail("stack-too-small-for-guard");
     }
+    let stack_guard_va = stack_virt_bottom;
+    let stack_guard_phys = stack_phys_base;
     let cur_rsp = arch::read_rsp();
-    if cur_rsp < stack_bottom + 2 * PAGE_SIZE || cur_rsp > k.stack_top {
+    if cur_rsp < stack_virt_bottom + 2 * PAGE_SIZE || cur_rsp > stack_virt_top {
         runtime::fault_fail("rsp-too-close-to-guard");
     }
 
@@ -617,10 +654,11 @@ pub fn init_memory(info: &BootInfo) -> MemorySummary {
         res_n += 1;
     };
 
-    // Page zero, kernel image window, stack (incl. guard page), BootInfo, loader arena.
+    // Page zero, kernel image window, physical boot stack (incl. guard frame),
+    // BootInfo, and loader arena.
     push_res(0, PAGE_SIZE);
     push_res(k.load_address, k.image_size);
-    push_res(stack_bottom, k.stack_size);
+    push_res(stack_phys_base, k.stack_size);
     push_res(handoff_phys, PAGE_SIZE);
     push_res(mm_info.entries, mm_bytes);
     push_res(k.segments, seg_bytes);
@@ -629,9 +667,19 @@ pub fn init_memory(info: &BootInfo) -> MemorySummary {
     if unsafe { arena_abi::validate::range_is_owned(mm_info, mm_info.entries, LOADER_ARENA_SIZE) } {
         push_res(mm_info.entries, LOADER_ARENA_SIZE);
     }
-    // Explicit GDT, TSS, IDT, IST1 stack reservations (defense-in-depth).
-    for (s, e) in cpu_tables::table_byte_ranges() {
-        push_res(s, e.saturating_sub(s));
+    // Explicit GDT, TSS, IDT, IST1 stack reservations (defense-in-depth):
+    // static tables live in higher-half `.bss`, so translate VA -> PA first.
+    for (va_start, va_end) in cpu_tables::table_byte_ranges() {
+        let len = va_end.saturating_sub(va_start);
+        if len == 0 {
+            continue;
+        }
+        let pa_start = kernel_va_to_phys(va_start, k.virtual_base, k.load_address, k.image_size)
+            .unwrap_or_else(|| runtime::fault_fail("cpu-table-va-out-of-image"));
+        if kernel_va_to_phys(va_end - 1, k.virtual_base, k.load_address, k.image_size).is_none() {
+            runtime::fault_fail("cpu-table-va-out-of-image");
+        }
+        push_res(pa_start, len);
     }
     // ACPI RSDP and GOP framebuffer (when present).
     if info.acpi_rsdp_present == 1 {
@@ -755,7 +803,8 @@ pub fn init_memory(info: &BootInfo) -> MemorySummary {
             }
         }
 
-        // 6b. Kernel ELF PT_LOAD segments at identity addresses with strict W^X.
+        // 6b. Kernel ELF PT_LOAD segments at higher-half virtual addresses
+        //     (`0xFFFF_FFFF_8000_0000+`) with strict W^X.
         for i in 0..LOADER_MAX_SEGMENTS {
             let seg_ptr = (k.segments as usize + i * core::mem::size_of::<SegmentRecord>())
                 as *const SegmentRecord;
@@ -769,76 +818,91 @@ pub fn init_memory(info: &BootInfo) -> MemorySummary {
             }
         }
 
-        // 6c. Active kernel stack `[stack_bottom + PAGE_SIZE, stack_top)` as
-        //     `RW + NX`; `[stack_bottom, stack_bottom + PAGE_SIZE)` remains
-        //     explicitly UNMAPPED as the stack guard page.
-        let live_stack_start = stack_bottom + PAGE_SIZE;
+        // 6c. Active higher-half kernel boot stack
+        //     `[stack_virt_bottom + PAGE_SIZE, stack_virt_top)` ->
+        //     `[stack_phys_base + PAGE_SIZE, stack_phys_base + stack_size)` as
+        //     `RW + NX`; `stack_guard_va = stack_virt_bottom` remains UNMAPPED.
+        let live_stack_va = stack_virt_bottom + PAGE_SIZE;
+        let live_stack_pa = stack_phys_base + PAGE_SIZE;
         let live_stack_len = k.stack_size - PAGE_SIZE;
         if let Err(e) = root.map_bootstrap_range(
             &mut table_mem,
-            live_stack_start,
-            live_stack_start,
+            live_stack_va,
+            live_stack_pa,
             live_stack_len,
             PagePerms::KERNEL_RW,
         ) {
             runtime::fault_fail(e.as_str());
         }
-
-        // 6d. BootInfo page (`RO + NX`).
-        if let Err(e) = root.map_bootstrap_page(
-            &mut table_mem,
-            handoff_phys,
-            handoff_phys,
-            PagePerms::KERNEL_RO,
-        ) {
-            runtime::fault_fail(e.as_str());
-        }
-
-        // 6e. Loader metadata slices: memory map descriptors + segment records (`RO + NX`).
-        map_ro_idempotent(
-            &mut root,
-            &mut table_mem,
-            align_down(mm_info.entries),
-            page_align_up(mm_info.entries + mm_bytes),
-        );
-        map_ro_idempotent(
-            &mut root,
-            &mut table_mem,
-            align_down(k.segments),
-            page_align_up(k.segments + seg_bytes),
-        );
-
-        // 6f. ACPI RSDP page(s) (`RO + NX`, if present).
-        if info.acpi_rsdp_present == 1 {
-            let acpi_start = align_down(info.acpi_rsdp);
-            let acpi_end = page_align_up(
-                info.acpi_rsdp
-                    .checked_add(64)
-                    .unwrap_or_else(|| runtime::fault_fail("acpi-range-overflow")),
-            );
-            map_ro_idempotent(&mut root, &mut table_mem, acpi_start, acpi_end);
-        }
-
-        // 6g. GOP framebuffer (`RW + NX + PCD + PWT`, if present).
-        if info.framebuffer_present == 1 {
-            let fb_start = align_down(info.framebuffer.address);
-            let fb_end = page_align_up(
-                info.framebuffer
-                    .address
-                    .checked_add(info.framebuffer.size)
-                    .unwrap_or_else(|| runtime::fault_fail("fb-range-overflow")),
-            );
-            if let Err(e) = root.map_bootstrap_range(
-                &mut table_mem,
-                fb_start,
-                fb_start,
-                fb_end - fb_start,
-                PagePerms::DEVICE_RW,
-            ) {
-                runtime::fault_fail(e.as_str());
-            }
-        }
     }
+
+    // 6d–6g. Map BootInfo, memory_map, segments, ACPI RSDP, and GOP framebuffer
+    //        into non-overlapping higher-half slots under `KERNEL_BOOT_DATA_BASE`
+    //        (PML4[352]), leaving `PML4[0..256]` completely zeroed.
+    let (boot_info_va, mm_entries_va, segments_va, acpi_rsdp_va, framebuffer_va) = {
+        let mut table_mem = KernelTableMem {
+            tracker: &mut tracker,
+            bitmap,
+            phys_offset: 0,
+        };
+        let mut cursor = KERNEL_BOOT_DATA_BASE;
+
+        let boot_info_va = map_boot_data_region(
+            &mut root,
+            &mut table_mem,
+            &mut cursor,
+            handoff_phys,
+            PAGE_SIZE,
+            PagePerms::KERNEL_RO,
+        );
+        let mm_entries_va = map_boot_data_region(
+            &mut root,
+            &mut table_mem,
+            &mut cursor,
+            mm_info.entries,
+            mm_bytes,
+            PagePerms::KERNEL_RO,
+        );
+        let segments_va = map_boot_data_region(
+            &mut root,
+            &mut table_mem,
+            &mut cursor,
+            k.segments,
+            seg_bytes,
+            PagePerms::KERNEL_RO,
+        );
+        let acpi_rsdp_va = if info.acpi_rsdp_present == 1 {
+            Some(map_boot_data_region(
+                &mut root,
+                &mut table_mem,
+                &mut cursor,
+                info.acpi_rsdp,
+                64,
+                PagePerms::KERNEL_RO,
+            ))
+        } else {
+            None
+        };
+        let framebuffer_va = if info.framebuffer_present == 1 {
+            Some(map_boot_data_region(
+                &mut root,
+                &mut table_mem,
+                &mut cursor,
+                info.framebuffer.address,
+                info.framebuffer.size,
+                PagePerms::DEVICE_RW,
+            ))
+        } else {
+            None
+        };
+        (
+            boot_info_va,
+            mm_entries_va,
+            segments_va,
+            acpi_rsdp_va,
+            framebuffer_va,
+        )
+    };
 
     // 7. Pre-CR3 validation BEFORE activating the new page tables!
     if new_cr3 == old_cr3 {
@@ -852,15 +916,23 @@ pub fn init_memory(info: &BootInfo) -> MemorySummary {
         bitmap,
         phys_offset: 0,
     };
-    validate_pre_cr3_mappings(
+    let boot_data = BootDataMappings {
+        boot_info_va,
+        mm_entries_va,
+        segments_va,
+        acpi_rsdp_va,
+        framebuffer_va,
+    };
+    let lower_half_empty = validate_pre_cr3_mappings(
         &root,
         &ro_mem,
         info,
         handoff_phys,
-        stack_bottom,
+        stack_guard_va,
         meta_phys,
         new_cr3,
         max_phys_addr,
+        &boot_data,
     );
 
     // 8. Commit state and switch CR3 (with IF = 0)!
@@ -877,14 +949,15 @@ pub fn init_memory(info: &BootInfo) -> MemorySummary {
         mm.meta_phys = meta_phys;
         mm.meta_vaddr = meta_hhdm;
         mm.meta_words = meta_words;
-        mm.stack_guard_addr = stack_bottom;
+        mm.stack_guard_va = stack_guard_va;
         mm.tracker = Some(tracker);
         mm.root = Some(root);
     });
 
     // SAFETY: `IF = 0`, `new_cr3` points to a kernel-owned 4 KiB-aligned PML4,
-    // and `validate_pre_cr3_mappings` proved every active code/stack/table/
-    // handoff/HHDM mapping is present with exact permissions.
+    // and `validate_pre_cr3_mappings` proved every active higher-half code,
+    // stack, CPU table, boot-data, and HHDM mapping is present with exact
+    // permissions and `PML4[0..256]` is completely zeroed.
     unsafe { arch::write_cr3(new_cr3) };
 
     let live_cr3 = arch::read_cr3() & PTE_ADDR_MASK;
@@ -905,7 +978,12 @@ pub fn init_memory(info: &BootInfo) -> MemorySummary {
         kernel_pt_frames,
         meta_phys,
         meta_bytes,
-        stack_guard_addr: stack_bottom,
+        boot_info_va,
+        framebuffer_va,
+        acpi_rsdp_va,
+        stack_guard_va,
+        stack_guard_phys,
+        lower_half_empty,
         heap_base: KERNEL_HEAP_BASE,
         heap_size,
         #[cfg(feature = "test-exit")]
@@ -922,7 +1000,16 @@ pub fn init_memory(info: &BootInfo) -> MemorySummary {
     serial::kv(" kernel_pt", summary.kernel_pt_frames);
     serial::kv_hex(" meta_phys", summary.meta_phys);
     serial::kv(" meta_bytes", summary.meta_bytes);
-    serial::kv_hex(" stack_guard", summary.stack_guard_addr);
+    serial::kv_hex(" boot_info_va", summary.boot_info_va);
+    serial::kv_hex(" stack_guard_va", summary.stack_guard_va);
+    serial::kv_hex(" stack_guard_phys", summary.stack_guard_phys);
+    serial::kv(" lower_half_empty", summary.lower_half_empty as u64);
+    if let Some(fb_va) = summary.framebuffer_va {
+        serial::kv_hex(" fb_va", fb_va);
+    }
+    if let Some(acpi_va) = summary.acpi_rsdp_va {
+        serial::kv_hex(" acpi_va", acpi_va);
+    }
     serial::kv_hex(" heap_base", summary.heap_base);
     serial::kv(" heap_bytes", summary.heap_size);
     serial::print("\n");
@@ -930,21 +1017,52 @@ pub fn init_memory(info: &BootInfo) -> MemorySummary {
     summary
 }
 
-/// Map `[start, end)` read-only + non-executable (`RO + NX`), allowing a page
-/// that is already mapped `RO + NX` to the same physical address (for shared
-/// pages between loader structures) while failing closed on any conflict.
-fn map_ro_idempotent(root: &mut PageTableRoot, mem: &mut KernelTableMem<'_>, start: u64, end: u64) {
-    let mut addr = start;
-    while addr < end {
-        if let Some(t) = root.translate(mem, addr) {
-            if (t.phys & !(PAGE_SIZE - 1)) != addr || t.writable || t.executable || t.user {
-                runtime::fault_fail("ro-mapping-conflict");
-            }
-        } else if let Err(e) = root.map_bootstrap_page(mem, addr, addr, PagePerms::KERNEL_RO) {
-            runtime::fault_fail(e.as_str());
-        }
-        addr += PAGE_SIZE;
+/// Higher-half virtual addresses assigned to boot metadata and device regions
+/// under [`KERNEL_BOOT_DATA_BASE`].
+struct BootDataMappings {
+    boot_info_va: u64,
+    mm_entries_va: u64,
+    segments_va: u64,
+    acpi_rsdp_va: Option<u64>,
+    framebuffer_va: Option<u64>,
+}
+
+/// Map a physical boot-data range `[phys_addr, phys_addr + byte_len)` into a
+/// fresh, non-overlapping page-aligned higher-half slot starting at `*cursor`,
+/// preserving any sub-page offset (e.g., unaligned UEFI ACPI RSDP) and leaving
+/// one unmapped guard page between consecutive slots.
+fn map_boot_data_region(
+    root: &mut PageTableRoot,
+    mem: &mut KernelTableMem<'_>,
+    cursor: &mut u64,
+    phys_addr: u64,
+    byte_len: u64,
+    perms: PagePerms,
+) -> u64 {
+    let phys_page_start = align_down(phys_addr);
+    let sub_page_off = phys_addr - phys_page_start;
+    let phys_end = phys_addr
+        .checked_add(byte_len)
+        .unwrap_or_else(|| runtime::fault_fail("boot-data-range-overflow"));
+    let phys_page_end = page_align_up(phys_end);
+    let mapped_len = phys_page_end
+        .checked_sub(phys_page_start)
+        .unwrap_or_else(|| runtime::fault_fail("boot-data-len-underflow"));
+    let va_page_start = *cursor;
+    let next_cursor = va_page_start
+        .checked_add(mapped_len)
+        .and_then(|end| end.checked_add(PAGE_SIZE))
+        .unwrap_or_else(|| runtime::fault_fail("boot-data-va-overflow"));
+    // Stay strictly within PML4[352] (512 GiB boot-data window).
+    if next_cursor > KERNEL_BOOT_DATA_BASE + (512u64 << 30) {
+        runtime::fault_fail("boot-data-window-exhausted");
     }
+    if let Err(e) = root.map_bootstrap_range(mem, va_page_start, phys_page_start, mapped_len, perms)
+    {
+        runtime::fault_fail(e.as_str());
+    }
+    *cursor = next_cursor;
+    va_page_start + sub_page_off
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -953,27 +1071,49 @@ fn validate_pre_cr3_mappings(
     mem: &ReadOnlyTableMem<'_>,
     info: &BootInfo,
     handoff_phys: u64,
-    stack_guard: u64,
+    stack_guard_va: u64,
     meta_phys: u64,
     new_cr3: u64,
     max_phys_addr: u64,
-) {
-    let require_rx = |va: u64, tag: &'static str| {
+    boot_data: &BootDataMappings,
+) -> bool {
+    // 1. Assert ZERO lower-half mappings (`PML4[0..256]` completely zeroed).
+    let lower_half_empty = root.lower_half_is_empty(mem);
+    if !lower_half_empty {
+        runtime::fault_fail("precr3-lower-half-not-empty");
+    }
+
+    let k = &info.kernel;
+    let stack_virt_bottom = k
+        .stack_top
+        .checked_sub(k.stack_size)
+        .unwrap_or_else(|| runtime::fault_fail("precr3-bad-stack"));
+
+    let img_pa = |va: u64| -> u64 {
+        kernel_va_to_phys(va, k.virtual_base, k.load_address, k.image_size)
+            .unwrap_or_else(|| runtime::fault_fail("precr3-va-out-of-image"))
+    };
+    let stack_pa = |va: u64| -> u64 {
+        kernel_va_to_phys(va, stack_virt_bottom, info.stack_phys_base, k.stack_size)
+            .unwrap_or_else(|| runtime::fault_fail("precr3-rsp-out-of-stack"))
+    };
+
+    let require_rx = |va: u64, expect_phys: u64, tag: &'static str| {
         let Some(t) = root.translate(mem, va) else {
             runtime::fault_fail(tag);
         };
-        if t.phys != va || t.writable || !t.executable || t.user {
+        if t.phys != expect_phys || t.writable || !t.executable || t.user {
             runtime::fault_fail(tag);
         }
         if root.verify_no_writable_hhdm_alias(mem, va) != Ok(true) {
             runtime::fault_fail("wx-alias-violation-rx");
         }
     };
-    let require_ro = |va: u64, tag: &'static str| {
+    let require_ro = |va: u64, expect_phys: u64, tag: &'static str| {
         let Some(t) = root.translate(mem, va) else {
             runtime::fault_fail(tag);
         };
-        if t.phys != va || t.writable || t.executable || t.user {
+        if t.phys != expect_phys || t.writable || t.executable || t.user {
             runtime::fault_fail(tag);
         }
         if root.verify_no_writable_hhdm_alias(mem, va) != Ok(true) {
@@ -989,36 +1129,59 @@ fn validate_pre_cr3_mappings(
         }
     };
 
-    // Unmapped guards: page 0 and stack guard page.
+    // Unmapped guards and retired lower-half addresses.
     if root.translate(mem, 0).is_some() {
         runtime::fault_fail("page-zero-mapped");
     }
-    if root.translate(mem, stack_guard).is_some() {
+    if root.translate(mem, stack_guard_va).is_some() {
         runtime::fault_fail("stack-guard-mapped");
     }
-
-    // Active code, trap stubs, and .rodata sentinel.
-    require_rx(init_memory as *const () as u64, "precr3-code-missing");
-    let (stubs_start, stubs_end) = traps::stub_table_bounds();
-    require_rx(stubs_start, "precr3-stubs-start-missing");
-    require_rx(stubs_end - 1, "precr3-stubs-end-missing");
-    require_ro(
-        &RODATA_SENTINEL as *const u64 as u64,
-        "precr3-rodata-missing",
-    );
-
-    // Active stack and CPU tables (GDT, TSS, IDT, IST1 stack).
-    let rsp = arch::read_rsp();
-    require_rw(rsp, rsp, "precr3-stack-missing");
-    for (s, e) in cpu_tables::table_byte_ranges() {
-        require_rw(s, s, "precr3-cpu-table-start-missing");
-        require_rw(e - 1, e - 1, "precr3-cpu-table-end-missing");
+    if root.translate(mem, handoff_phys).is_some() || root.translate(mem, k.load_address).is_some()
+    {
+        runtime::fault_fail("precr3-lower-half-addr-mapped");
     }
 
-    // BootInfo and loader metadata.
-    require_ro(handoff_phys, "precr3-handoff-missing");
-    require_ro(info.memory_map.entries, "precr3-mmap-missing");
-    require_ro(info.kernel.segments, "precr3-segments-missing");
+    // Active higher-half code, trap stubs, and .rodata sentinel.
+    let code_va = init_memory as *const () as u64;
+    require_rx(code_va, img_pa(code_va), "precr3-code-missing");
+    let (stubs_start, stubs_end) = traps::stub_table_bounds();
+    require_rx(
+        stubs_start,
+        img_pa(stubs_start),
+        "precr3-stubs-start-missing",
+    );
+    require_rx(
+        stubs_end - 1,
+        img_pa(stubs_end - 1),
+        "precr3-stubs-end-missing",
+    );
+    let ro_va = &RODATA_SENTINEL as *const u64 as u64;
+    require_ro(ro_va, img_pa(ro_va), "precr3-rodata-missing");
+
+    // Active higher-half boot stack and CPU tables (GDT, TSS, IDT, IST1 stack).
+    let rsp = arch::read_rsp();
+    require_rw(rsp, stack_pa(rsp), "precr3-stack-missing");
+    for (s, e) in cpu_tables::table_byte_ranges() {
+        require_rw(s, img_pa(s), "precr3-cpu-table-start-missing");
+        require_rw(e - 1, img_pa(e - 1), "precr3-cpu-table-end-missing");
+    }
+
+    // Higher-half BootInfo and loader metadata.
+    require_ro(
+        boot_data.boot_info_va,
+        handoff_phys,
+        "precr3-handoff-missing",
+    );
+    require_ro(
+        boot_data.mm_entries_va,
+        info.memory_map.entries,
+        "precr3-mmap-missing",
+    );
+    require_ro(
+        boot_data.segments_va,
+        info.kernel.segments,
+        "precr3-segments-missing",
+    );
 
     // Allocator metadata and new PML4 through HHDM.
     let meta_hhdm = phys_to_hhdm(meta_phys, max_phys_addr)
@@ -1028,12 +1191,12 @@ fn validate_pre_cr3_mappings(
     require_rw(meta_hhdm, meta_phys, "precr3-meta-missing");
     require_rw(cr3_hhdm, new_cr3, "precr3-pml4-missing");
 
-    // ACPI and framebuffer (if present).
-    if info.acpi_rsdp_present == 1 {
-        require_ro(info.acpi_rsdp, "precr3-acpi-missing");
+    // Higher-half ACPI and framebuffer (if present).
+    if let Some(acpi_va) = boot_data.acpi_rsdp_va {
+        require_ro(acpi_va, info.acpi_rsdp, "precr3-acpi-missing");
     }
-    if info.framebuffer_present == 1 {
-        let Some(t) = root.translate(mem, info.framebuffer.address) else {
+    if let Some(fb_va) = boot_data.framebuffer_va {
+        let Some(t) = root.translate(mem, fb_va) else {
             runtime::fault_fail("precr3-fb-missing");
         };
         if t.phys != info.framebuffer.address
@@ -1045,6 +1208,8 @@ fn validate_pre_cr3_mappings(
             runtime::fault_fail("precr3-fb-bad-perms");
         }
     }
+
+    lower_half_empty
 }
 
 fn init_kernel_heap() -> (u64, u64) {
