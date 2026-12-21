@@ -1,13 +1,21 @@
-# Project state — P03 Clock, Execution, and Scheduler
+# Project state — P04 User-Mode Isolation, Higher-Half Kernel, and Multi-Personality Syscall Foundation
 
-Date: 2026-12-14
-Status: READY_FOR_REVIEW (P03 Clock, Execution, and Scheduler — C reviews independently, M accepts; P04 not started)
-Accepted phase: P02 Physical and Virtual Memory (authoritative mainline `main` @ `318ea7b8508cd006a7be78d36a6f9ab6b01f0d20`, PR [#7](https://github.com/zeromike12/ArenaAIOS/pull/7) merged, CI run [49312835591](https://github.com/zeromike12/ArenaAIOS/actions/runs/49312835591))
-Accepted source SHA: `318ea7b8508cd006a7be78d36a6f9ab6b01f0d20`
-Current candidate branch: `arena/p03-clock-execution-scheduler`
-Proposed next phase: P04 — User mode, per-process address spaces, and syscalls (only after C review and M acceptance; see `docs/P04-HANDOFF.md`)
+Date: 2026-12-21
+Status: IN_PROGRESS (P04 — User-Mode Isolation, Higher-Half Kernel, and Multi-Personality Syscall Foundation)
+Accepted phase: P03 Clock, Execution, and Scheduler — **ACCEPTED** by M (authoritative mainline `main` @ `d6d34c6828da37da9c2b5c69b916ffb0ebb87b9e`, PR [#8](https://github.com/zeromike12/ArenaAIOS/pull/8) merged, tested source SHA `679ca7212f6ff56f92b10cd38f24110e3b3dff73`)
+Accepted mainline SHA: `d6d34c6828da37da9c2b5c69b916ffb0ebb87b9e`
+Active branch: `arena/p04-user-mode-isolation` (based on accepted `main` `d6d34c6828da37da9c2b5c69b916ffb0ebb87b9e`)
 
-## Summary of P03 implementation
+## Active P04 Slice 0 Authorization (Architecture & Roadmap Alignment)
+
+Authorized by M (2026-12-21) via `docs/decisions/ADR-0010-multi-personality-and-ai-extensibility.md`:
+
+- **Multi-personality core foundation (starting P04):** Boot ABI v2 higher-half kernel image relocation keeping the full canonical lower half free for user address spaces (`0x400000` Linux, `0x140000000` Windows PE32+), per-process `Personality` enum (`Native`, `Linux`, `WindowsNt`), and per-thread `FS_BASE`/`GS_BASE` hooks. Native capabilities remain authoritative across every personality.
+- **Workspace-native compositor (from P11):** First-class `WorkspaceId` virtual desktops and instant human Tab-switching built into the initial user-mode compositor rather than retrofitted later.
+- **OS-level AI extensibility ("Arena Caplets", P30):** Ring 3 capability-isolated services built against Arena IDL v1 and discovered via the live Service Broker, with sandboxed build, automated positive/negative verification, attestation, human/policy grant, live hot-registration, and atomic rollback — explicitly forbidding Ring 0 AI patching.
+- **Prioritized P00–P36 roadmap:** Updated `docs/ROADMAP.md`, `docs/ARCHITECTURE.md`, `docs/AI-WORKSPACES.md`, `docs/WINDOWS-PERSONALITY.md`, and `docs/AI-EXTENSIBILITY.md` to establish the unified engineering baseline before P04 kernel code slices begin.
+
+## Summary of accepted P03 implementation (`main` @ `d6d34c6`, tested source `679ca72`)
 
 1. **Memory integration prerequisite & guarded stack lifecycle (`arena-kernel/src/phys.rs`, `paging.rs`, `stack.rs`, `mm.rs`, ADR-0009):**
    - Added `FrameMapState::Infrastructure` (`0xFE`, `MAX_PROTECTED_ALIASES = 253`) tagging all active kernel page-table frames (`new_cr3` PML4 and every dynamically allocated child table) so they cannot be mapped as ordinary memory (`MapError::InfrastructureFrame`) or freed (`FrameError::FrameStillMapped`) while retaining `FrameState::Allocated`.
@@ -30,12 +38,11 @@ Proposed next phase: P04 — User mode, per-process address spaces, and syscalls
 
 5. **Production execution & full verification (`arena-kernel/src/runtime.rs`, `guest.rs`, `test_probes.rs`, `arena-abi/src/marker.rs`, `xtask/src/*`, `.github/workflows/product.yml`):**
    - Production `normal_boot` (`arenaos.img`) initializes the scheduler and dedicated idle thread, spawns permanent `kernel_heartbeat_thread` on its own guarded stack, sleeps via monotonic deadlines, emits `ARENAOS-KERNEL-IDLE` (`scheduler=rr-preemptive`, `mono_ns`, `threads`, `switches`) and periodic `ARENAOS-KERNEL-HEARTBEAT` lines (`ticks`, `mono_ns`, `tid`, `switches`, `if=1`), and preserves complete `xtask::purity` separation.
-   - Expanded workspace host tests to 146 tests (covering dynamic ownership, stack rollback, clock math/wraparound, sync model, scheduler fairness/exhaustion/reclaim, ELF disassembly audit, and P03 normal-boot classifier negatives).
-   - Expanded guest qualification suite from 25 to **34/34** guest assertions across both 256 MiB (`q`) and 512 MiB (`q512`), including true zero-yield CPU-bound hardware preemption with 15-GPR verification, thread-stack guard `#PF`, nested IRQ sync + concurrent heap allocations, and 48-thread stress/reclamation with exact 0-frame/0-PT/0-heap leak accounting, while preserving all 13 boot cases (`q`, `q512`, `n`, `h`, `p`, `x0`, `x1`, `x2`, `f0`..`f4`).
+   - Expanded workspace host tests to 146 tests and guest qualification suite to **34/34** guest assertions across both 256 MiB (`q`) and 512 MiB (`q512`), while preserving all 13 boot cases (`q`, `q512`, `n`, `h`, `p`, `x0`, `x1`, `x2`, `f0`..`f4`).
 
 ## Open decisions
 
-- License selection (pending M).
-- Reference physical hardware and KVM/hardware qualification cadence for later phases (current evidence is TCG-only).
-- Higher-half kernel image relocation (Boot ABI v2) design for P04 user-mode lower-half address spaces.
-- Access/merge policy for `main` (M retains merge authority; C retains independent review authority; PR opened from `arena/p03-clock-execution-scheduler`, not self-merged).
+- License selection for original ArenaOS kernel/native code (pending M).
+- Physical hardware reference platform selection for P32–P36.
+- KVM and physical-hardware qualification cadence for later phases (current qualification evidence is TCG-only).
+- Access/merge policy for `main` (M retains merge authority; C retains independent review authority; short-lived phase branches opened via PR, not self-merged).
