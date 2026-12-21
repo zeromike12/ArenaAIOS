@@ -34,12 +34,10 @@
 use crate::arch;
 use crate::cpu_tables;
 use crate::heap::{BoundedHeap, HeapError, HeapMemory, HeapStats};
-#[cfg(feature = "test-exit")]
-use crate::paging::Translation;
 use crate::paging::{
-    kernel_va_to_phys, phys_to_hhdm, pte_is_huge, pte_is_present, pte_phys_addr,
-    validate_cpu_paging_caps, MapError, PagePerms, PageTableMemory, PageTableRoot,
-    TlbInvalidations, CR0_WP, EFER_NXE, HHDM_BASE, KERNEL_BOOT_DATA_BASE,
+    is_canonical_48, kernel_va_to_phys, phys_to_hhdm, pte_is_huge, pte_is_present, pte_phys_addr,
+    validate_cpu_paging_caps, DestroyStats, MapError, PagePerms, PageTableMemory, PageTableRoot,
+    TlbInvalidations, Translation, CR0_WP, EFER_NXE, HHDM_BASE, KERNEL_BOOT_DATA_BASE,
     KERNEL_BOOT_STACK_VIRT_TOP, KERNEL_HEAP_BASE, KERNEL_HEAP_DEFAULT_SIZE, KERNEL_HEAP_GUARD_LOW,
     KERNEL_HEAP_MIN_SIZE, KERNEL_VIRT_BASE, MSR_IA32_EFER, PTE_ADDR_MASK, PT_ENTRIES,
 };
@@ -192,6 +190,60 @@ impl HeapMemory for RawHeapMemory {
     }
 }
 
+/// Maximum number of concurrent per-process user address spaces managed by
+/// [`MmState`].
+pub const MAX_ADDRESS_SPACES: usize = 32;
+
+/// Lowest permitted ordinary user-space virtual address (page 0 is forbidden).
+pub const USER_VA_MIN: u64 = PAGE_SIZE;
+
+/// Exclusive upper bound for ordinary user-space virtual mappings (leaves the
+/// top canonical user page `0x0000_7FFF_FFFF_F000` unmapped as a `SYSRETQ`
+/// non-canonical boundary guard).
+pub const USER_VA_MAX_EXCLUSIVE: u64 = 0x0000_7FFF_FFFF_F000;
+
+/// Generation-checked opaque identifier for a kernel-managed user address
+/// space (`CR3` / lower-half page-table tree).
+///
+/// Packs the slot index in bits `0..16` and a non-zero monotonic generation
+/// counter in bits `16..64` so stale handles after destruction cannot alias a
+/// reused slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AddressSpaceId(u64);
+
+impl AddressSpaceId {
+    const fn new(slot: usize, generation: u64) -> Self {
+        Self((generation << 16) | ((slot as u64) & 0xFFFF))
+    }
+
+    const fn slot(self) -> usize {
+        (self.0 & 0xFFFF) as usize
+    }
+
+    const fn generation(self) -> u64 {
+        self.0 >> 16
+    }
+
+    /// Raw packed 64-bit representation for diagnostics and logging.
+    #[allow(dead_code)]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy)]
+struct AddressSpaceSlot {
+    generation: u64,
+    root: Option<PageTableRoot>,
+}
+
+impl AddressSpaceSlot {
+    const EMPTY: Self = Self {
+        generation: 0,
+        root: None,
+    };
+}
+
 struct MmState {
     initialized: bool,
     hhdm_active: bool,
@@ -209,6 +261,8 @@ struct MmState {
     root: Option<PageTableRoot>,
     heap: Option<BoundedHeap>,
     stack_slots: StackSlotAllocator,
+    address_spaces: [AddressSpaceSlot; MAX_ADDRESS_SPACES],
+    next_as_generation: u64,
 }
 
 // SAFETY: `MmState` is accessed exclusively through `MM: IrqLock<MmState>` on a
@@ -234,7 +288,29 @@ impl MmState {
         root: None,
         heap: None,
         stack_slots: StackSlotAllocator::new(),
+        address_spaces: [AddressSpaceSlot::EMPTY; MAX_ADDRESS_SPACES],
+        next_as_generation: 1,
     };
+
+    fn lookup_address_space(&self, id: AddressSpaceId) -> Option<&PageTableRoot> {
+        let gen = id.generation();
+        let slot_idx = id.slot();
+        if gen == 0 || slot_idx >= MAX_ADDRESS_SPACES {
+            return None;
+        }
+        let slot = &self.address_spaces[slot_idx];
+        if slot.generation != gen {
+            return None;
+        }
+        slot.root.as_ref()
+    }
+
+    fn alloc_generation(&mut self) -> u64 {
+        let g = self.next_as_generation;
+        let next = g.wrapping_add(1) & 0x0000_FFFF_FFFF_FFFF;
+        self.next_as_generation = if next == 0 { 1 } else { next };
+        g
+    }
 
     fn phys_to_access(&self, phys: u64) -> u64 {
         if self.hhdm_active {
@@ -372,6 +448,50 @@ impl PageTableMemory for KernelTableMem<'_> {
         if let Err(e) = self.tracker.set_frame_map_state(self.bitmap, paddr, state) {
             runtime::fault_fail(e.as_str());
         }
+    }
+
+    fn free_leaf_frame(&mut self, paddr: u64) -> Result<(), MapError> {
+        if self.tracker.frame_state(self.bitmap, paddr) != FrameState::Allocated {
+            return Err(MapError::UnownedFrame);
+        }
+        if self.tracker.frame_map_state(self.bitmap, paddr) != Some(FrameMapState::Unmapped) {
+            return Err(MapError::AliasWxConflict);
+        }
+        let dst = (self.phys_offset + paddr) as *mut u8;
+        // SAFETY: `paddr` is an exclusively allocated, unmapped managed frame
+        // whose HHDM mapping has already been restored to `RW + NX` and TLB-
+        // invalidated. Zeroing before free satisfies AGENTS.md #8.
+        unsafe {
+            core::ptr::write_bytes(dst, 0, PAGE_SIZE as usize);
+        }
+        self.tracker
+            .free_frame(self.bitmap, paddr)
+            .map_err(|_| MapError::AliasWxConflict)
+    }
+
+    fn free_table_frame(&mut self, table_phys: u64) -> Result<(), MapError> {
+        if self.tracker.frame_state(self.bitmap, table_phys) != FrameState::Allocated {
+            return Err(MapError::UnownedFrame);
+        }
+        if self.tracker.frame_map_state(self.bitmap, table_phys)
+            != Some(FrameMapState::Infrastructure)
+        {
+            return Err(MapError::InfrastructureFrame);
+        }
+        let dst = (self.phys_offset + table_phys) as *mut u8;
+        // SAFETY: `table_phys` is a detached, exclusively owned paging-
+        // structure frame mapped `RW + NX` via `phys_offset`. Zeroing before
+        // returning to the allocator prevents stale PTE disclosure (AGENTS.md #8).
+        unsafe {
+            core::ptr::write_bytes(dst, 0, PAGE_SIZE as usize);
+        }
+        self.tracker
+            .free_infrastructure_frame(self.bitmap, table_phys)
+            .map_err(|_| MapError::InfrastructureFrame)
+    }
+
+    fn invalidate_tlb_page(&mut self, vaddr: u64) {
+        arch::invlpg(vaddr);
     }
 }
 
@@ -895,6 +1015,15 @@ pub fn init_memory(info: &BootInfo) -> MemorySummary {
         } else {
             None
         };
+        // 6h. Pre-populate supervisor-only higher-half PML4 slots (HHDM, heap,
+        //     vmap/thread stacks, boot data, kernel image) BEFORE activating
+        //     `new_cr3` so cloned user PML4s automatically share all dynamic
+        //     kernel subtrees without runtime PML4 synchronization.
+        if let Err(e) =
+            root.ensure_higher_half_pml4_slots(&mut table_mem, &[256, 288, 320, 352, 511])
+        {
+            runtime::fault_fail(e.as_str());
+        }
         (
             boot_info_va,
             mm_entries_va,
@@ -1421,6 +1550,334 @@ pub fn tables_allocated() -> u64 {
             .as_ref()
             .map(PageTableRoot::tables_allocated)
             .unwrap_or(0)
+    })
+}
+
+// ---- Per-process user AddressSpace lifecycle (P04) -------------------------
+
+fn validate_user_map_args(vaddr: u64, perms: PagePerms) -> Result<(), MapError> {
+    if !perms.user {
+        return Err(MapError::UserMappingInHigherHalf);
+    }
+    let _ = perms.to_pte_flags()?;
+    if vaddr == 0 {
+        return Err(MapError::NullPageForbidden);
+    }
+    if !is_canonical_48(vaddr) {
+        return Err(MapError::NonCanonical);
+    }
+    if !vaddr.is_multiple_of(PAGE_SIZE) {
+        return Err(MapError::UnalignedVirt);
+    }
+    if !(USER_VA_MIN..USER_VA_MAX_EXCLUSIVE).contains(&vaddr) {
+        return Err(MapError::UserMappingInHigherHalf);
+    }
+    Ok(())
+}
+
+fn flush_user_tlb(target_cr3: u64, inv: TlbInvalidations) {
+    if let Some(alias) = inv.hhdm_alias {
+        arch::invlpg(alias);
+    }
+    if (arch::read_cr3() & PTE_ADDR_MASK) == target_cr3 {
+        arch::invlpg(inv.primary);
+    }
+}
+
+/// Physical address of the master kernel-only `CR3` PML4 (zero lower-half mappings).
+#[allow(dead_code)]
+pub fn kernel_cr3() -> u64 {
+    with_mm(|mm| {
+        mm.root
+            .as_ref()
+            .unwrap_or_else(|| runtime::fault_fail("mm-not-initialized"))
+            .pml4_phys()
+    })
+}
+
+/// Create a new isolated per-process user address space sharing the kernel's
+/// supervisor-only higher-half PML4 entries (`256..512`) with an empty lower
+/// half (`0..256`).
+///
+/// Returns `(AddressSpaceId, cr3_phys)` on success; rolls back the allocated
+/// PML4 frame on any error.
+#[allow(dead_code)]
+pub fn create_user_address_space() -> Result<(AddressSpaceId, u64), MapError> {
+    with_mm(|mm| {
+        if !mm.initialized {
+            return Err(MapError::NotMapped);
+        }
+        let slot_idx = mm
+            .address_spaces
+            .iter()
+            .position(|s| s.root.is_none())
+            .ok_or(MapError::OutOfMemory)?;
+        let max_phys_addr = mm.max_phys_addr;
+        let phys_offset = mm.phys_to_access(0);
+        // SAFETY: exclusive `with_mm` critical section.
+        let bitmap = unsafe { mm.bitmap_mut() };
+        let tracker = mm.tracker.as_mut().ok_or(MapError::OutOfMemory)?;
+        let kernel_root = mm.root.as_ref().ok_or(MapError::NotMapped)?;
+        let mut table_mem = KernelTableMem {
+            tracker,
+            bitmap,
+            phys_offset,
+        };
+        let pml4_phys = table_mem.alloc_zeroed_table()?;
+        let mut user_root = match PageTableRoot::new(pml4_phys, max_phys_addr) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = table_mem.free_table_frame(pml4_phys);
+                return Err(e);
+            }
+        };
+        if let Err(e) = user_root.clone_higher_half_from(&mut table_mem, kernel_root) {
+            let _ = table_mem.free_table_frame(pml4_phys);
+            return Err(e);
+        }
+        let gen = mm.alloc_generation();
+        mm.address_spaces[slot_idx] = AddressSpaceSlot {
+            generation: gen,
+            root: Some(user_root),
+        };
+        Ok((AddressSpaceId::new(slot_idx, gen), pml4_phys))
+    })
+}
+
+/// Query the physical `CR3` (PML4) address of a live user address space.
+#[allow(dead_code)]
+pub fn address_space_cr3(id: AddressSpaceId) -> Option<u64> {
+    with_mm(|mm| mm.lookup_address_space(id).map(PageTableRoot::pml4_phys))
+}
+
+/// Map an already-allocated managed physical frame `paddr` at user virtual
+/// address `vaddr` inside user address space `id`.
+///
+/// Enforces `perms.user`, strict W^X, `USER_VA_MIN <= vaddr < USER_VA_MAX_EXCLUSIVE`,
+/// and cross-alias HHDM demotion. Flushes any demoted HHDM alias TLB entry and
+/// `vaddr` if `id`'s `CR3` is currently active.
+#[allow(dead_code)]
+pub fn map_user_page(
+    id: AddressSpaceId,
+    vaddr: u64,
+    paddr: u64,
+    perms: PagePerms,
+) -> Result<(), MapError> {
+    validate_user_map_args(vaddr, perms)?;
+    with_mm(|mm| {
+        if !mm.initialized {
+            return Err(MapError::NotMapped);
+        }
+        let gen = id.generation();
+        let slot_idx = id.slot();
+        if gen == 0 || slot_idx >= MAX_ADDRESS_SPACES {
+            return Err(MapError::NotMapped);
+        }
+        let phys_offset = mm.phys_to_access(0);
+        // SAFETY: exclusive `with_mm` critical section.
+        let bitmap = unsafe { mm.bitmap_mut() };
+        let tracker = mm.tracker.as_mut().ok_or(MapError::OutOfMemory)?;
+        let slot = &mut mm.address_spaces[slot_idx];
+        if slot.generation != gen {
+            return Err(MapError::NotMapped);
+        }
+        let user_root = slot.root.as_mut().ok_or(MapError::NotMapped)?;
+        let target_cr3 = user_root.pml4_phys();
+        let mut table_mem = KernelTableMem {
+            tracker,
+            bitmap,
+            phys_offset,
+        };
+        let inv = user_root.map_page(&mut table_mem, vaddr, paddr, perms)?;
+        flush_user_tlb(target_cr3, inv);
+        Ok(())
+    })
+}
+
+/// Allocate a zero-filled 4 KiB managed physical frame, optionally copy
+/// `initial_data` (`len <= 4096`) into it via HHDM while `RW + NX`, and map it
+/// at `vaddr` in user address space `id` with `perms`.
+///
+/// On any mapping failure, zeroes and releases the allocated frame before
+/// returning the error so zero frames leak.
+#[allow(dead_code)]
+pub fn alloc_and_map_user_page(
+    id: AddressSpaceId,
+    vaddr: u64,
+    perms: PagePerms,
+    initial_data: Option<&[u8]>,
+) -> Result<u64, MapError> {
+    validate_user_map_args(vaddr, perms)?;
+    if let Some(data) = initial_data {
+        if data.len() > PAGE_SIZE as usize {
+            return Err(MapError::RangeOverflow);
+        }
+    }
+    with_mm(|mm| {
+        if !mm.initialized {
+            return Err(MapError::NotMapped);
+        }
+        let gen = id.generation();
+        let slot_idx = id.slot();
+        if gen == 0
+            || slot_idx >= MAX_ADDRESS_SPACES
+            || mm.address_spaces[slot_idx].generation != gen
+            || mm.address_spaces[slot_idx].root.is_none()
+        {
+            return Err(MapError::NotMapped);
+        }
+        let phys_offset = mm.phys_to_access(0);
+        let paddr = mm
+            .alloc_zeroed_frame_inner()
+            .map_err(|_| MapError::OutOfMemory)?;
+        if let Some(data) = initial_data {
+            let dst = (phys_offset + paddr) as *mut u8;
+            // SAFETY: `paddr` was just exclusively allocated and zeroed inside
+            // `with_mm`, is mapped `RW + NX` via `phys_offset`, and
+            // `data.len() <= PAGE_SIZE` was verified above. `data` cannot alias
+            // the freshly allocated frame.
+            unsafe {
+                core::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
+            }
+        }
+        // SAFETY: exclusive `with_mm` critical section.
+        let bitmap = unsafe { mm.bitmap_mut() };
+        let tracker = mm.tracker.as_mut().ok_or(MapError::OutOfMemory)?;
+        let user_root = mm.address_spaces[slot_idx]
+            .root
+            .as_mut()
+            .ok_or(MapError::NotMapped)?;
+        let target_cr3 = user_root.pml4_phys();
+        let mut table_mem = KernelTableMem {
+            tracker,
+            bitmap,
+            phys_offset,
+        };
+        match user_root.map_page(&mut table_mem, vaddr, paddr, perms) {
+            Ok(inv) => {
+                flush_user_tlb(target_cr3, inv);
+                Ok(paddr)
+            }
+            Err(e) => {
+                // Roll back: zero initial data before returning frame to pool.
+                let dst = (phys_offset + paddr) as *mut u8;
+                // SAFETY: `paddr` is exclusively owned, unmapped, and `RW + NX`.
+                unsafe {
+                    core::ptr::write_bytes(dst, 0, PAGE_SIZE as usize);
+                }
+                let _ = tracker.free_frame(bitmap, paddr);
+                Err(e)
+            }
+        }
+    })
+}
+
+/// Translate virtual address `vaddr` through user address space `id`.
+#[allow(dead_code)]
+pub fn translate_user_vaddr(id: AddressSpaceId, vaddr: u64) -> Option<Translation> {
+    with_mm(|mm| {
+        let user_root = mm.lookup_address_space(id)?;
+        let phys_offset = mm.phys_to_access(0);
+        // SAFETY: exclusive `with_mm` critical section.
+        let bitmap = unsafe { mm.bitmap() };
+        let tracker = mm.tracker.as_ref()?;
+        let ro_mem = ReadOnlyTableMem {
+            tracker,
+            bitmap,
+            phys_offset,
+        };
+        user_root.translate(&ro_mem, vaddr)
+    })
+}
+
+/// Destroy user address space `id`, reclaiming every lower-half user leaf frame
+/// (once unshared) and every lower-half page-table frame plus its PML4 after
+/// zeroing each freed frame.
+///
+/// Fails closed with [`MapError::InfrastructureFrame`] if `id` refers to the
+/// master kernel `CR3` or the CPU's currently active `CR3`.
+#[allow(dead_code)]
+pub fn destroy_user_address_space(id: AddressSpaceId) -> Result<DestroyStats, MapError> {
+    with_mm(|mm| {
+        if !mm.initialized {
+            return Err(MapError::NotMapped);
+        }
+        let gen = id.generation();
+        let slot_idx = id.slot();
+        if gen == 0 || slot_idx >= MAX_ADDRESS_SPACES {
+            return Err(MapError::NotMapped);
+        }
+        let k_cr3 = mm.root.as_ref().map(PageTableRoot::pml4_phys).unwrap_or(0);
+        let active_cr3 = arch::read_cr3() & PTE_ADDR_MASK;
+        {
+            let slot = &mm.address_spaces[slot_idx];
+            if slot.generation != gen {
+                return Err(MapError::NotMapped);
+            }
+            let Some(root) = slot.root.as_ref() else {
+                return Err(MapError::NotMapped);
+            };
+            let target_cr3 = root.pml4_phys();
+            if target_cr3 == k_cr3 || target_cr3 == active_cr3 {
+                return Err(MapError::InfrastructureFrame);
+            }
+        }
+        let mut user_root = mm.address_spaces[slot_idx]
+            .root
+            .take()
+            .ok_or(MapError::NotMapped)?;
+        let phys_offset = mm.phys_to_access(0);
+        // SAFETY: exclusive `with_mm` critical section.
+        let bitmap = unsafe { mm.bitmap_mut() };
+        let tracker = mm.tracker.as_mut().ok_or(MapError::OutOfMemory)?;
+        let mut table_mem = KernelTableMem {
+            tracker,
+            bitmap,
+            phys_offset,
+        };
+        user_root.destroy_lower_half(&mut table_mem)
+    })
+}
+
+/// Test-only helper (compiled ONLY with `test-exit`) that maps the top
+/// canonical user boundary page `0x0000_7FFF_FFFF_F000` as `USER_RX` solely to
+/// exercise the P04 non-canonical `SYSRETQ` `RCX` guard in guest qualification.
+#[cfg(feature = "test-exit")]
+#[no_mangle]
+#[allow(dead_code)]
+pub fn arena_test_map_user_boundary_page(id: AddressSpaceId, paddr: u64) -> Result<(), MapError> {
+    with_mm(|mm| {
+        if !mm.initialized {
+            return Err(MapError::NotMapped);
+        }
+        let gen = id.generation();
+        let slot_idx = id.slot();
+        if gen == 0 || slot_idx >= MAX_ADDRESS_SPACES {
+            return Err(MapError::NotMapped);
+        }
+        let phys_offset = mm.phys_to_access(0);
+        // SAFETY: exclusive `with_mm` critical section.
+        let bitmap = unsafe { mm.bitmap_mut() };
+        let tracker = mm.tracker.as_mut().ok_or(MapError::OutOfMemory)?;
+        let slot = &mut mm.address_spaces[slot_idx];
+        if slot.generation != gen {
+            return Err(MapError::NotMapped);
+        }
+        let user_root = slot.root.as_mut().ok_or(MapError::NotMapped)?;
+        let target_cr3 = user_root.pml4_phys();
+        let mut table_mem = KernelTableMem {
+            tracker,
+            bitmap,
+            phys_offset,
+        };
+        let inv = user_root.map_page(
+            &mut table_mem,
+            USER_VA_MAX_EXCLUSIVE,
+            paddr,
+            PagePerms::USER_RX,
+        )?;
+        flush_user_tlb(target_cr3, inv);
+        Ok(())
     })
 }
 

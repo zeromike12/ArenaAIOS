@@ -14,9 +14,9 @@ use core::sync::atomic::{AtomicU8, Ordering};
 /// onto `TSS.IST1`.
 pub const NON_CANONICAL_TEST_RSP: u64 = 0x0100_8000_dead_0000;
 
-/// Invalid GDT selector beyond `GDT_LIMIT = 0x27` (index 5, GDT, RPL 0),
-/// causing the CPU to raise `#GP` with hardware-pushed error code `0x28`.
-pub const INVALID_GDT_SELECTOR: u16 = 0x28;
+/// Invalid GDT selector beyond `GDT_LIMIT = 0x37` (index 9, GDT, RPL 0),
+/// causing the CPU to raise `#GP` with hardware-pushed error code `0x48`.
+pub const INVALID_GDT_SELECTOR: u16 = 0x48;
 
 const PROBE_NONE: u8 = 0;
 const PROBE_BP: u8 = 1;
@@ -230,7 +230,7 @@ core::arch::global_asm!(
     .hidden arena_test_trigger_gp_asm
     .type arena_test_trigger_gp_asm, @function
 arena_test_trigger_gp_asm:
-    mov ax, 0x28
+    mov ax, 0x48
 arena_test_gp_fault_rip:
     mov ds, ax
 arena_test_gp_resume_rip:
@@ -438,8 +438,8 @@ pub fn run_bp_probe() -> BpProbeResult {
     }
 }
 
-/// Execute a genuine invalid segment load (`mov ds, 0x28`), triggering a
-/// hardware `#GP` (vector 13) with CPU-pushed error code `0x28`, then resume
+/// Execute a genuine invalid segment load (`mov ds, 0x48`), triggering a
+/// hardware `#GP` (vector 13) with CPU-pushed error code `0x48`, then resume
 /// cleanly after the faulting instruction.
 #[no_mangle]
 pub fn run_gp_error_code_probe() -> GpProbeResult {
@@ -465,8 +465,8 @@ pub fn run_gp_error_code_probe() -> GpProbeResult {
     }
     ARMED_PROBE.store(PROBE_GP, Ordering::Release);
 
-    // SAFETY: `arena_test_trigger_gp_asm` executes `mov ds, 0x28`, which raises
-    // `#GP(0x28)` caught by `try_handle_recoverable` and resumed at `ret`.
+    // SAFETY: `arena_test_trigger_gp_asm` executes `mov ds, 0x48`, which raises
+    // `#GP(0x48)` caught by `try_handle_recoverable` and resumed at `ret`.
     unsafe {
         arena_test_trigger_gp_asm();
     }

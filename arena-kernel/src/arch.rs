@@ -163,6 +163,43 @@ pub fn read_cr3() -> u64 {
     v
 }
 
+/// Control register `CR4` bit 20: Supervisor Mode Execution Prevention (`SMEP`).
+#[allow(dead_code)]
+pub const CR4_SMEP: u64 = 1 << 20;
+
+/// Control register `CR4` bit 21: Supervisor Mode Access Prevention (`SMAP`).
+#[allow(dead_code)]
+pub const CR4_SMAP: u64 = 1 << 21;
+
+/// Architectural MSR address for `IA32_STAR` (`SYSCALL`/`SYSRET` segment bases).
+#[allow(dead_code)]
+pub const MSR_IA32_STAR: u32 = 0xC000_0081;
+
+/// Architectural MSR address for `IA32_LSTAR` (64-bit `SYSCALL` target `RIP`).
+#[allow(dead_code)]
+pub const MSR_IA32_LSTAR: u32 = 0xC000_0082;
+
+/// Architectural MSR address for `IA32_CSTAR` (compatibility-mode `SYSCALL` target, unused).
+#[allow(dead_code)]
+pub const MSR_IA32_CSTAR: u32 = 0xC000_0083;
+
+/// Architectural MSR address for `IA32_FMASK` (`RFLAGS` mask cleared on `SYSCALL`).
+#[allow(dead_code)]
+pub const MSR_IA32_FMASK: u32 = 0xC000_0084;
+
+/// Architectural MSR address for `IA32_FS_BASE` (64-bit `FS` segment base).
+pub const MSR_IA32_FS_BASE: u32 = 0xC000_0100;
+
+/// Architectural MSR address for `IA32_GS_BASE` (active 64-bit `GS` segment base).
+pub const MSR_IA32_GS_BASE: u32 = 0xC000_0101;
+
+/// Architectural MSR address for `IA32_KERNEL_GS_BASE` (swapped with `IA32_GS_BASE` by `SWAPGS`).
+pub const MSR_IA32_KERNEL_GS_BASE: u32 = 0xC000_0102;
+
+/// `IA32_EFER` bit 0: System Call Extensions (`SCE`, enables `SYSCALL`/`SYSRET`).
+#[allow(dead_code)]
+pub const EFER_SCE: u64 = 1 << 0;
+
 /// Read `cr4`.
 pub fn read_cr4() -> u64 {
     let v: u64;
@@ -171,6 +208,49 @@ pub fn read_cr4() -> u64 {
         core::arch::asm!("mov {}, cr4", out(reg) v, options(nomem, nostack, preserves_flags))
     };
     v
+}
+
+/// Write `cr4` (for example to enable `CR4.SMEP` or `CR4.SMAP`).
+///
+/// # Safety
+///
+/// Caller must preserve required long-mode control bits (`PAE`, etc.) and only
+/// enable features verified as supported via `CPUID` at CPL 0.
+#[allow(dead_code)]
+pub unsafe fn write_cr4(val: u64) {
+    // SAFETY: delegated to caller at CPL 0.
+    unsafe {
+        core::arch::asm!("mov cr4, {}", in(reg) val, options(nostack, preserves_flags));
+    }
+}
+
+/// Set `RFLAGS.AC = 1` (`stac`) to temporarily permit explicit supervisor
+/// accesses to user-mode pages when `CR4.SMAP` is enabled.
+///
+/// # Safety
+///
+/// * Must only be invoked on a CPU where `SMAP` support was verified via CPUID
+///   (otherwise `stac` raises `#UD`).
+/// * Must be paired promptly with [`clac`] on every exit path and never left
+///   set across scheduling, general kernel code, or untrusted operations.
+#[inline]
+#[allow(dead_code)]
+pub unsafe fn stac() {
+    // SAFETY: delegated to caller; modifies RFLAGS.AC only.
+    unsafe { core::arch::asm!("stac", options(nomem, nostack)) };
+}
+
+/// Clear `RFLAGS.AC = 0` (`clac`) to re-enable `CR4.SMAP` enforcement.
+///
+/// # Safety
+///
+/// Must only be invoked on a CPU where `SMAP` support was verified via CPUID
+/// (otherwise `clac` raises `#UD`).
+#[inline]
+#[allow(dead_code)]
+pub unsafe fn clac() {
+    // SAFETY: delegated to caller; modifies RFLAGS.AC only.
+    unsafe { core::arch::asm!("clac", options(nomem, nostack)) };
 }
 
 /// Write `cr0` (for example to enable `CR0.WP`).
@@ -212,8 +292,9 @@ pub fn invlpg(vaddr: u64) {
     }
 }
 
-/// Execute `cpuid` for `leaf` (with subleaf `ecx = 0`), returning `(eax, ebx, ecx, edx)`.
-pub fn cpuid(leaf: u32) -> (u32, u32, u32, u32) {
+/// Execute `cpuid` for `leaf` and `subleaf` (`eax = leaf`, `ecx = subleaf`),
+/// returning `(eax, ebx, ecx, edx)`.
+pub fn cpuid_subleaf(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
     let eax: u32;
     let ebx: u32;
     let ecx: u32;
@@ -227,13 +308,18 @@ pub fn cpuid(leaf: u32) -> (u32, u32, u32, u32) {
             "mov {ebx_out:e}, ebx",
             "pop rbx",
             inout("eax") leaf => eax,
-            inout("ecx") 0u32 => ecx,
+            inout("ecx") subleaf => ecx,
             ebx_out = out(reg) ebx,
             lateout("edx") edx,
             options(preserves_flags)
         );
     }
     (eax, ebx, ecx, edx)
+}
+
+/// Execute `cpuid` for `leaf` (with subleaf `ecx = 0`), returning `(eax, ebx, ecx, edx)`.
+pub fn cpuid(leaf: u32) -> (u32, u32, u32, u32) {
+    cpuid_subleaf(leaf, 0)
 }
 
 /// Read a 64-bit Model-Specific Register (`rdmsr`).

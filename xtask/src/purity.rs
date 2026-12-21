@@ -95,7 +95,7 @@ pub const FORBIDDEN_KERNEL_LINES: [&str; 6] = [
 
 /// Symbols that must never exist in the production kernel ELF (test exits,
 /// test boot paths, and test-only exception triggers/recovery hooks).
-pub const FORBIDDEN_KERNEL_SYMBOLS: [&str; 21] = [
+pub const FORBIDDEN_KERNEL_SYMBOLS: [&str; 22] = [
     "test_exit",
     "qualification_boot",
     "hang_boot",
@@ -117,6 +117,7 @@ pub const FORBIDDEN_KERNEL_SYMBOLS: [&str; 21] = [
     "arena_test_pf_write_asm",
     "arena_test_pf_exec_asm",
     "arena_test_preempt_gpr_asm",
+    "arena_test_map_user_boundary_page",
 ];
 
 /// Result of a purity check.

@@ -513,6 +513,16 @@ fn cpu_gdt_tss_installed(suite: &mut Suite) {
     let (ist1_bottom, ist1_top) = cpu_tables::ist1_bounds();
     let ist1 = tss.get_ist(DOUBLE_FAULT_IST_INDEX).unwrap_or(0);
     let if_masked = !arch::interrupts_enabled();
+    let per_cpu = cpu_tables::per_cpu_addr();
+    // SAFETY: `IA32_GS_BASE`, `IA32_KERNEL_GS_BASE`, and `IA32_FS_BASE` are
+    // architectural x86-64 long-mode MSRs initialized by `init_gdt_and_tss`.
+    let (gs_base, kernel_gs_base, fs_base) = unsafe {
+        (
+            arch::rdmsr(arch::MSR_IA32_GS_BASE),
+            arch::rdmsr(arch::MSR_IA32_KERNEL_GS_BASE),
+            arch::rdmsr(arch::MSR_IA32_FS_BASE),
+        )
+    };
 
     serial::print("# cpu-gdt base=");
     serial::print_hex(gdtr_base);
@@ -524,10 +534,12 @@ fn cpu_gdt_tss_installed(suite: &mut Suite) {
     serial::kv_hex(" tss_base", tss_base);
     serial::kv_hex(" tss_type", tss_type as u64);
     serial::kv_hex(" ist1", ist1);
+    serial::kv_hex(" gs_base", gs_base);
     serial::print("\n");
 
     let ok = gdtr_base == exp_base
         && gdtr_limit == exp_limit
+        && gdtr_limit == crate::cpu::GDT_LIMIT
         && cs == KERNEL_CS
         && ds == KERNEL_DS
         && ss == KERNEL_DS
@@ -537,6 +549,9 @@ fn cpu_gdt_tss_installed(suite: &mut Suite) {
         && ist1 == ist1_top
         && ist1 > ist1_bottom
         && ist1.is_multiple_of(16)
+        && gs_base == per_cpu
+        && kernel_gs_base == 0
+        && fs_base == 0
         && if_masked;
 
     suite.check(
@@ -659,7 +674,7 @@ fn exception_error_code_gp(suite: &mut Suite) {
     suite.check(
         ok,
         if ok {
-            "gp-error-code-0x28-captured-and-returned"
+            "gp-error-code-0x48-captured-and-returned"
         } else {
             "gp-probe-mismatch"
         },
@@ -980,6 +995,7 @@ fn mm_vmap_unmap_tlb(suite: &mut Suite) {
         PagePerms {
             writable: true,
             executable: true,
+            user: false,
             mem_type: MemoryType::NormalWb,
         },
     ) == Err(MapError::WxViolation);
@@ -1415,6 +1431,51 @@ fn mm_dynamic_ownership(suite: &mut Suite, info: &BootInfo, mem: &MemorySummary)
         }
     }
 
+    // Exercise per-process user AddressSpace creation, USER_RX/USER_RW mapping,
+    // higher-half sharing, boundary rejection, and exact 0-leak teardown.
+    let mut user_as_ok = false;
+    let as_before = mm::phys_stats();
+    if let Ok((as_id, as_cr3)) = mm::create_user_address_space() {
+        let cr3_distinct =
+            as_cr3 != mm::kernel_cr3() && mm::address_space_cr3(as_id) == Some(as_cr3);
+        let rx_ok =
+            mm::alloc_and_map_user_page(as_id, 0x40_0000, PagePerms::USER_RX, Some(&[0x90, 0xC3]));
+        let rw_ok = mm::alloc_and_map_user_page(as_id, 0x40_1000, PagePerms::USER_RW, None);
+        let reject_boundary =
+            mm::alloc_and_map_user_page(as_id, mm::USER_VA_MAX_EXCLUSIVE, PagePerms::USER_RX, None)
+                == Err(MapError::UserMappingInHigherHalf);
+        let reject_hi =
+            mm::alloc_and_map_user_page(as_id, KERNEL_VMAP_BASE, PagePerms::USER_RW, None)
+                == Err(MapError::UserMappingInHigherHalf);
+        let tr_rx = mm::translate_user_vaddr(as_id, 0x40_0000)
+            .map(|t| t.user && !t.writable && t.executable)
+            .unwrap_or(false);
+        let tr_rw = mm::translate_user_vaddr(as_id, 0x40_1000)
+            .map(|t| t.user && t.writable && !t.executable)
+            .unwrap_or(false);
+        let tr_kern = mm::translate_user_vaddr(as_id, mem.boot_info_va)
+            .map(|t| !t.user && !t.writable && !t.executable)
+            .unwrap_or(false);
+        let destroyed = mm::destroy_user_address_space(as_id);
+        let stale_gone = mm::address_space_cr3(as_id).is_none()
+            && mm::destroy_user_address_space(as_id) == Err(MapError::NotMapped);
+        let as_after = mm::phys_stats();
+        user_as_ok = cr3_distinct
+            && rx_ok.is_ok()
+            && rw_ok.is_ok()
+            && reject_boundary
+            && reject_hi
+            && tr_rx
+            && tr_rw
+            && tr_kern
+            && matches!(
+                destroyed,
+                Ok(s) if s.leaf_frames_freed == 2 && s.table_frames_freed == 4
+            )
+            && stale_gone
+            && as_after.free_frames == as_before.free_frames;
+    }
+
     serial::print("# mm-own free=");
     serial::print_u64(reject_free as u64);
     serial::kv(" meta", reject_meta as u64);
@@ -1424,6 +1485,7 @@ fn mm_dynamic_ownership(suite: &mut Suite, info: &BootInfo, mem: &MemorySummary)
     serial::kv(" cr3_free", reject_new_cr3_free as u64);
     serial::kv(" hhdm", reject_hhdm_direct as u64);
     serial::kv(" stack", stack_ok as u64);
+    serial::kv(" user_as", user_as_ok as u64);
     serial::print("\n");
 
     let ok = freed_ok
@@ -1434,7 +1496,8 @@ fn mm_dynamic_ownership(suite: &mut Suite, info: &BootInfo, mem: &MemorySummary)
         && reject_new_cr3_map
         && reject_new_cr3_free
         && reject_hhdm_direct
-        && stack_ok;
+        && stack_ok
+        && user_as_ok;
     suite.check(
         ok,
         if ok {

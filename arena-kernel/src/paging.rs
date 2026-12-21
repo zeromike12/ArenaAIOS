@@ -247,13 +247,15 @@ pub enum MemoryType {
     DeviceUc,
 }
 
-/// Validated supervisor-only page permissions enforcing strict W^X.
+/// Validated page permissions enforcing strict W^X and Ring 0/Ring 3 separation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PagePerms {
     /// True if writes are permitted (`PTE_WRITABLE`).
     pub writable: bool,
     /// True if instruction fetches are permitted (`PTE_NO_EXECUTE == 0`).
     pub executable: bool,
+    /// True if Ring 3 user-mode access is permitted (`PTE_USER`).
+    pub user: bool,
     /// Memory cache attribute.
     pub mem_type: MemoryType,
 }
@@ -263,6 +265,7 @@ impl PagePerms {
     pub const KERNEL_RX: Self = Self {
         writable: false,
         executable: true,
+        user: false,
         mem_type: MemoryType::NormalWb,
     };
 
@@ -270,6 +273,7 @@ impl PagePerms {
     pub const KERNEL_RO: Self = Self {
         writable: false,
         executable: false,
+        user: false,
         mem_type: MemoryType::NormalWb,
     };
 
@@ -277,6 +281,7 @@ impl PagePerms {
     pub const KERNEL_RW: Self = Self {
         writable: true,
         executable: false,
+        user: false,
         mem_type: MemoryType::NormalWb,
     };
 
@@ -284,10 +289,36 @@ impl PagePerms {
     pub const DEVICE_RW: Self = Self {
         writable: true,
         executable: false,
+        user: false,
         mem_type: MemoryType::DeviceUc,
     };
 
-    /// Construct permissions while enforcing strict W^X (`!(writable && executable)`).
+    /// User read-only + executable (Ring 3 `.text`).
+    pub const USER_RX: Self = Self {
+        writable: false,
+        executable: true,
+        user: true,
+        mem_type: MemoryType::NormalWb,
+    };
+
+    /// User read-only + non-executable (Ring 3 `.rodata`).
+    pub const USER_RO: Self = Self {
+        writable: false,
+        executable: false,
+        user: true,
+        mem_type: MemoryType::NormalWb,
+    };
+
+    /// User read-write + non-executable (Ring 3 `.data`, `.bss`, stack).
+    pub const USER_RW: Self = Self {
+        writable: true,
+        executable: false,
+        user: true,
+        mem_type: MemoryType::NormalWb,
+    };
+
+    /// Construct supervisor permissions (`user = false`) while enforcing strict
+    /// W^X (`!(writable && executable)`).
     pub const fn new(
         writable: bool,
         executable: bool,
@@ -302,6 +333,28 @@ impl PagePerms {
         Ok(Self {
             writable,
             executable,
+            user: false,
+            mem_type,
+        })
+    }
+
+    /// Construct Ring 3 user permissions (`user = true`) while enforcing strict
+    /// W^X and rejecting uncacheable device/MMIO memory.
+    pub const fn new_user(
+        writable: bool,
+        executable: bool,
+        mem_type: MemoryType,
+    ) -> Result<Self, MapError> {
+        if writable && executable {
+            return Err(MapError::WxViolation);
+        }
+        if matches!(mem_type, MemoryType::DeviceUc) {
+            return Err(MapError::UserDeviceMemory);
+        }
+        Ok(Self {
+            writable,
+            executable,
+            user: true,
             mem_type,
         })
     }
@@ -315,11 +368,23 @@ impl PagePerms {
         Self::new(w, x, MemoryType::NormalWb)
     }
 
-    /// Encode this permission set into x86-64 leaf PTE flags (supervisor-only,
-    /// `PTE_USER = 0`, `PTE_PRESENT = 1`).
+    /// Derive strict W^X Ring 3 user permissions from ELF `PT_LOAD` flags.
+    ///
+    /// Rejects `PF_W | PF_X` (W^X violation).
+    pub const fn from_user_elf_flags(flags: u32) -> Result<Self, MapError> {
+        let w = (flags & PF_W) != 0;
+        let x = (flags & PF_X) != 0;
+        Self::new_user(w, x, MemoryType::NormalWb)
+    }
+
+    /// Encode this permission set into x86-64 leaf PTE flags (`PTE_PRESENT = 1`,
+    /// `PTE_USER` set iff `self.user`).
     pub const fn to_pte_flags(self) -> Result<u64, MapError> {
         if self.writable && self.executable {
             return Err(MapError::WxViolation);
+        }
+        if self.user && matches!(self.mem_type, MemoryType::DeviceUc) {
+            return Err(MapError::UserDeviceMemory);
         }
         if self.executable && matches!(self.mem_type, MemoryType::DeviceUc) {
             return Err(MapError::ExecutableDeviceMemory);
@@ -327,6 +392,9 @@ impl PagePerms {
         let mut f = PTE_PRESENT;
         if self.writable {
             f |= PTE_WRITABLE;
+        }
+        if self.user {
+            f |= PTE_USER;
         }
         if !self.executable {
             f |= PTE_NO_EXECUTE;
@@ -367,17 +435,22 @@ pub const fn encode_leaf_pte(
 /// Encode an intermediate paging-structure entry (PML4E, PDPTE, or PDE
 /// pointing to a child 4 KiB page table).
 ///
-/// Intermediate entries are supervisor-only (`USER = 0`), present, writable,
-/// and executable-neutral (`NX = 0`) so effective permissions are governed
-/// strictly by the leaf PTE.
-pub const fn encode_table_pte(table_phys: u64, max_phys_addr: u64) -> Result<u64, MapError> {
+/// Intermediate entries are present, writable, executable-neutral (`NX = 0`),
+/// and set `PTE_USER` iff `user_walk` is true (lower-half user tables only).
+/// Higher-half kernel tables always pass `user_walk = false` (`PTE_USER = 0`).
+pub const fn encode_table_pte(
+    table_phys: u64,
+    user_walk: bool,
+    max_phys_addr: u64,
+) -> Result<u64, MapError> {
     if !table_phys.is_multiple_of(PAGE_SIZE) {
         return Err(MapError::UnalignedPhys);
     }
     if table_phys == 0 || table_phys >= max_phys_addr || (table_phys & !PTE_ADDR_MASK) != 0 {
         return Err(MapError::PhysOutOfBounds);
     }
-    Ok(table_phys | PTE_PRESENT | PTE_WRITABLE)
+    let user_bit = if user_walk { PTE_USER } else { 0 };
+    Ok(table_phys | PTE_PRESENT | PTE_WRITABLE | user_bit)
 }
 
 /// Extract the 4 KiB-aligned physical address from a present PTE.
@@ -422,7 +495,7 @@ pub struct Translation {
     pub writable: bool,
     /// Effective execute permission (`!NX`).
     pub executable: bool,
-    /// Effective user accessibility (`U/S`).
+    /// Effective user accessibility (`U/S` across all 4 translation levels).
     pub user: bool,
     /// True when `PCD` is set.
     pub cache_disable: bool,
@@ -448,6 +521,11 @@ pub enum MapError {
     WxViolation,
     /// Attempted to map uncacheable device/MMIO memory as executable.
     ExecutableDeviceMemory,
+    /// Attempted to map uncacheable device/MMIO memory as user-accessible.
+    UserDeviceMemory,
+    /// Attempted to place a user-accessible mapping in the higher half or
+    /// through supervisor-only intermediate tables.
+    UserMappingInHigherHalf,
     /// Virtual page is already mapped (conflicting/duplicate mapping).
     AlreadyMapped,
     /// Target virtual page is not mapped.
@@ -490,6 +568,8 @@ impl MapError {
             MapError::NullPageForbidden => "null-page-forbidden",
             MapError::WxViolation => "wx-violation",
             MapError::ExecutableDeviceMemory => "executable-device-memory",
+            MapError::UserDeviceMemory => "user-device-memory",
+            MapError::UserMappingInHigherHalf => "user-mapping-in-higher-half",
             MapError::AlreadyMapped => "already-mapped",
             MapError::NotMapped => "not-mapped",
             MapError::UnexpectedHugePage => "unexpected-huge-page",
@@ -514,6 +594,15 @@ pub struct TlbInvalidations {
     pub hhdm_alias: Option<u64>,
 }
 
+/// Reclamation accounting returned by [`PageTableRoot::destroy_lower_half`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DestroyStats {
+    /// Number of user leaf physical frames reclaimed back to the allocator.
+    pub leaf_frames_freed: usize,
+    /// Number of user paging-structure frames (PT/PD/PDPT/PML4) reclaimed.
+    pub table_frames_freed: usize,
+}
+
 /// Abstract read/write/allocate interface to physical 4 KiB page-table frames
 /// and per-frame dynamic mapping ownership state.
 ///
@@ -533,6 +622,19 @@ pub trait PageTableMemory {
     fn frame_map_state(&self, paddr: u64) -> Option<FrameMapState>;
     /// Update the dynamic non-HHDM mapping ownership state for a managed frame.
     fn set_frame_map_state(&mut self, paddr: u64, state: FrameMapState);
+    /// Release an unmapped managed 4 KiB leaf physical frame back to the
+    /// allocator during address-space teardown.
+    fn free_leaf_frame(&mut self, _paddr: u64) -> Result<(), MapError> {
+        Err(MapError::UnownedFrame)
+    }
+    /// Release an unreferenced 4 KiB paging-structure frame
+    /// (`FrameMapState::Infrastructure`) during address-space teardown.
+    fn free_table_frame(&mut self, _table_phys: u64) -> Result<(), MapError> {
+        Err(MapError::InfrastructureFrame)
+    }
+    /// Invalidate the local CPU TLB entry for `vaddr` (invoked during teardown
+    /// whenever an HHDM alias is restored from `RO + NX` back to `RW + NX`).
+    fn invalidate_tlb_page(&mut self, _vaddr: u64) {}
 }
 
 /// Pure 4-level x86-64 page-table manager rooted at `pml4_phys`.
@@ -632,6 +734,9 @@ impl PageTableRoot {
         allow_bootstrap: bool,
     ) -> Result<TlbInvalidations, MapError> {
         validate_page_vaddr(vaddr)?;
+        if perms.user && vaddr >= 0x0000_8000_0000_0000 {
+            return Err(MapError::UserMappingInHigherHalf);
+        }
         let leaf_pte = encode_leaf_pte(paddr, perms, self.max_phys_addr)?;
 
         let is_hhdm_vaddr = (HHDM_BASE..HHDM_LIMIT).contains(&vaddr);
@@ -647,6 +752,7 @@ impl PageTableRoot {
         if is_hhdm_vaddr {
             if phys_to_hhdm(paddr, self.max_phys_addr) != Some(vaddr)
                 || perms.executable
+                || perms.user
                 || matches!(perms.mem_type, MemoryType::DeviceUc)
             {
                 return Err(MapError::HhdmPolicyViolation);
@@ -659,9 +765,9 @@ impl PageTableRoot {
             }
 
             let (i4, i3, i2, i1) = table_indices(vaddr);
-            let pdpt = self.ensure_child_table(mem, self.pml4_phys, i4)?;
-            let pd = self.ensure_child_table(mem, pdpt, i3)?;
-            let pt = self.ensure_child_table(mem, pd, i2)?;
+            let pdpt = self.ensure_child_table(mem, self.pml4_phys, i4, false)?;
+            let pd = self.ensure_child_table(mem, pdpt, i3, false)?;
+            let pt = self.ensure_child_table(mem, pd, i2, false)?;
             if pte_is_present(mem.read_entry(pt, i1)) {
                 return Err(MapError::AlreadyMapped);
             }
@@ -755,9 +861,10 @@ impl PageTableRoot {
         // Allocate intermediate page tables before mutating HHDM or map state so
         // `OutOfMemory` leaves zero existing mappings modified.
         let (i4, i3, i2, i1) = table_indices(vaddr);
-        let pdpt = self.ensure_child_table(mem, self.pml4_phys, i4)?;
-        let pd = self.ensure_child_table(mem, pdpt, i3)?;
-        let pt = self.ensure_child_table(mem, pd, i2)?;
+        let user_walk = perms.user;
+        let pdpt = self.ensure_child_table(mem, self.pml4_phys, i4, user_walk)?;
+        let pd = self.ensure_child_table(mem, pdpt, i3, user_walk)?;
+        let pt = self.ensure_child_table(mem, pd, i2, user_walk)?;
 
         if pte_is_present(mem.read_entry(pt, i1)) {
             return Err(MapError::AlreadyMapped);
@@ -991,10 +1098,18 @@ impl PageTableRoot {
         }
 
         validate_page_vaddr(vaddr)?;
+        if new_perms.user && vaddr >= 0x0000_8000_0000_0000 {
+            return Err(MapError::UserMappingInHigherHalf);
+        }
         if (HHDM_BASE..HHDM_LIMIT).contains(&vaddr) {
             return Err(MapError::HhdmPolicyViolation);
         }
-        let cur = self.read_leaf_pte(mem, vaddr)?.ok_or(MapError::NotMapped)?;
+        let (e4, e3, e2, cur) = self
+            .read_leaf_walk(mem, vaddr)?
+            .ok_or(MapError::NotMapped)?;
+        if new_perms.user && (!pte_is_user(e4) || !pte_is_user(e3) || !pte_is_user(e2)) {
+            return Err(MapError::UserMappingInHigherHalf);
+        }
         let paddr = pte_phys_addr(cur);
         let new_pte = encode_leaf_pte(paddr, new_perms, self.max_phys_addr)?;
 
@@ -1108,13 +1223,15 @@ impl PageTableRoot {
         }
         let page_vaddr = vaddr & !(PAGE_SIZE - 1);
         let page_off = vaddr & (PAGE_SIZE - 1);
-        let entry = self.read_leaf_pte(mem, page_vaddr).ok()??;
+        let (e4, e3, e2, entry) = self.read_leaf_walk(mem, page_vaddr).ok()??;
+        let effective_user =
+            pte_is_user(e4) && pte_is_user(e3) && pte_is_user(e2) && pte_is_user(entry);
         Some(Translation {
             phys: pte_phys_addr(entry) | page_off,
             pte: entry,
             writable: pte_is_writable(entry),
             executable: !pte_is_no_execute(entry),
-            user: pte_is_user(entry),
+            user: effective_user,
             cache_disable: (entry & PTE_CACHE_DISABLE) != 0,
         })
     }
@@ -1151,21 +1268,168 @@ impl PageTableRoot {
         Ok(true)
     }
 
+    /// Pre-allocate supervisor-only (`PTE_USER = 0`) PDPT frames for the
+    /// specified higher-half PML4 slots (`256..512`) so cloned user PML4s
+    /// automatically share all dynamic kernel heap/vmap/stack subtrees without
+    /// runtime PML4 synchronization.
+    pub fn ensure_higher_half_pml4_slots<M: PageTableMemory>(
+        &mut self,
+        mem: &mut M,
+        indices: &[usize],
+    ) -> Result<(), MapError> {
+        for &idx in indices {
+            if !(256..PT_ENTRIES).contains(&idx) {
+                return Err(MapError::RangeOverflow);
+            }
+            let existing = mem.read_entry(self.pml4_phys, idx);
+            if pte_is_present(existing) && pte_is_user(existing) {
+                return Err(MapError::UserMappingInHigherHalf);
+            }
+        }
+        for &idx in indices {
+            let _ = self.ensure_child_table(mem, self.pml4_phys, idx, false)?;
+        }
+        Ok(())
+    }
+
+    /// Clone all higher-half PML4 entries (`256..512`) from `kernel_root` into
+    /// `self` while asserting every present entry is supervisor-only
+    /// (`PTE_USER = 0`) and leaving lower-half entries (`0..256`) zero.
+    pub fn clone_higher_half_from<M: PageTableMemory>(
+        &mut self,
+        mem: &mut M,
+        kernel_root: &PageTableRoot,
+    ) -> Result<(), MapError> {
+        if self.pml4_phys == kernel_root.pml4_phys {
+            return Err(MapError::AlreadyMapped);
+        }
+        if !self.lower_half_is_empty(mem) {
+            return Err(MapError::AlreadyMapped);
+        }
+        for idx in 256..PT_ENTRIES {
+            let entry = mem.read_entry(kernel_root.pml4_phys, idx);
+            if pte_is_present(entry) && pte_is_user(entry) {
+                return Err(MapError::UserMappingInHigherHalf);
+            }
+        }
+        for idx in 256..PT_ENTRIES {
+            let entry = mem.read_entry(kernel_root.pml4_phys, idx);
+            mem.write_entry(self.pml4_phys, idx, entry);
+        }
+        Ok(())
+    }
+
+    /// Tear down a user address space completely with zero frame leaks while
+    /// leaving shared higher-half kernel page tables untouched:
+    /// 1. Walks `PML4[0..256]`, unmaps every leaf page (restoring any demoted
+    ///    HHDM alias and invoking [`PageTableMemory::invalidate_tlb_page`]),
+    ///    and frees each leaf frame once its [`FrameMapState`] returns to
+    ///    `Unmapped`.
+    /// 2. Frees every user PT, PD, and PDPT frame via
+    ///    [`PageTableMemory::free_table_frame`].
+    /// 3. Zeroes `PML4[256..512]` (detaching shared kernel slots without
+    ///    freeing them) and frees `self.pml4_phys` via `free_table_frame`.
+    pub fn destroy_lower_half<M: PageTableMemory>(
+        &mut self,
+        mem: &mut M,
+    ) -> Result<DestroyStats, MapError> {
+        let mut stats = DestroyStats::default();
+
+        for i4 in 0..256usize {
+            let e4 = mem.read_entry(self.pml4_phys, i4);
+            if !pte_is_present(e4) {
+                continue;
+            }
+            let pdpt = pte_phys_addr(e4);
+
+            for i3 in 0..PT_ENTRIES {
+                let e3 = mem.read_entry(pdpt, i3);
+                if !pte_is_present(e3) {
+                    continue;
+                }
+                if pte_is_huge(e3) {
+                    return Err(MapError::UnexpectedHugePage);
+                }
+                let pd = pte_phys_addr(e3);
+
+                for i2 in 0..PT_ENTRIES {
+                    let e2 = mem.read_entry(pd, i2);
+                    if !pte_is_present(e2) {
+                        continue;
+                    }
+                    if pte_is_huge(e2) {
+                        return Err(MapError::UnexpectedHugePage);
+                    }
+                    let pt = pte_phys_addr(e2);
+
+                    for i1 in 0..PT_ENTRIES {
+                        let e1 = mem.read_entry(pt, i1);
+                        if !pte_is_present(e1) {
+                            continue;
+                        }
+                        let vaddr = ((i4 as u64) << 39)
+                            | ((i3 as u64) << 30)
+                            | ((i2 as u64) << 21)
+                            | ((i1 as u64) << 12);
+                        let (paddr, inv) = self.unmap_page(mem, vaddr)?;
+                        if let Some(hhdm_va) = inv.hhdm_alias {
+                            mem.invalidate_tlb_page(hhdm_va);
+                        }
+                        if mem.frame_map_state(paddr) == Some(FrameMapState::Unmapped) {
+                            mem.free_leaf_frame(paddr)?;
+                            stats.leaf_frames_freed += 1;
+                        }
+                    }
+
+                    mem.write_entry(pd, i2, 0);
+                    mem.free_table_frame(pt)?;
+                    stats.table_frames_freed += 1;
+                    self.tables_allocated = self.tables_allocated.saturating_sub(1);
+                }
+
+                mem.write_entry(pdpt, i3, 0);
+                mem.free_table_frame(pd)?;
+                stats.table_frames_freed += 1;
+                self.tables_allocated = self.tables_allocated.saturating_sub(1);
+            }
+
+            mem.write_entry(self.pml4_phys, i4, 0);
+            mem.free_table_frame(pdpt)?;
+            stats.table_frames_freed += 1;
+            self.tables_allocated = self.tables_allocated.saturating_sub(1);
+        }
+
+        // Detach shared kernel higher-half entries without freeing their PDPTs.
+        for idx in 256..PT_ENTRIES {
+            mem.write_entry(self.pml4_phys, idx, 0);
+        }
+
+        mem.free_table_frame(self.pml4_phys)?;
+        stats.table_frames_freed += 1;
+        self.tables_allocated = self.tables_allocated.saturating_sub(1);
+
+        Ok(stats)
+    }
+
     fn ensure_child_table<M: PageTableMemory>(
         &mut self,
         mem: &mut M,
         parent_phys: u64,
         index: usize,
+        user_walk: bool,
     ) -> Result<u64, MapError> {
         let entry = mem.read_entry(parent_phys, index);
         if pte_is_present(entry) {
             if pte_is_huge(entry) {
                 return Err(MapError::UnexpectedHugePage);
             }
+            if user_walk && !pte_is_user(entry) {
+                return Err(MapError::UserMappingInHigherHalf);
+            }
             return Ok(pte_phys_addr(entry));
         }
         let child_phys = mem.alloc_zeroed_table()?;
-        let encoded = encode_table_pte(child_phys, self.max_phys_addr)?;
+        let encoded = encode_table_pte(child_phys, user_walk, self.max_phys_addr)?;
         if let Some(FrameMapState::Unmapped) = mem.frame_map_state(child_phys) {
             mem.set_frame_map_state(child_phys, FrameMapState::Infrastructure);
         }
@@ -1174,11 +1438,11 @@ impl PageTableRoot {
         Ok(child_phys)
     }
 
-    fn read_leaf_pte<M: PageTableMemory>(
+    fn read_leaf_walk<M: PageTableMemory>(
         &self,
         mem: &M,
         page_vaddr: u64,
-    ) -> Result<Option<u64>, MapError> {
+    ) -> Result<Option<(u64, u64, u64, u64)>, MapError> {
         let (i4, i3, i2, i1) = table_indices(page_vaddr);
         let e4 = mem.read_entry(self.pml4_phys, i4);
         if !pte_is_present(e4) {
@@ -1202,7 +1466,17 @@ impl PageTableRoot {
         if !pte_is_present(e1) {
             return Ok(None);
         }
-        Ok(Some(e1))
+        Ok(Some((e4, e3, e2, e1)))
+    }
+
+    fn read_leaf_pte<M: PageTableMemory>(
+        &self,
+        mem: &M,
+        page_vaddr: u64,
+    ) -> Result<Option<u64>, MapError> {
+        Ok(self
+            .read_leaf_walk(mem, page_vaddr)?
+            .map(|(_, _, _, e1)| e1))
     }
 
     fn write_existing_leaf_pte<M: PageTableMemory>(
@@ -1485,6 +1759,7 @@ mod tests {
                 PagePerms {
                     writable: true,
                     executable: true,
+                    user: false,
                     mem_type: MemoryType::NormalWb
                 }
             ),
@@ -2106,5 +2381,426 @@ mod tests {
         root.map_bootstrap_page(&mut mem, 0x40_0000, 0x40_0000, PagePerms::KERNEL_RO)
             .unwrap();
         assert!(!root.lower_half_is_empty(&mem));
+    }
+
+    struct FullTrackerMem {
+        tracker: FrameTracker,
+        bitmap: Vec<u64>,
+        tables: BTreeMap<u64, [u64; PT_ENTRIES]>,
+        tlb_invalidations: Vec<u64>,
+    }
+
+    impl FullTrackerMem {
+        fn new(pages: u64) -> Self {
+            let map = [MemoryDescriptor {
+                type_id: MEMORY_TYPE_CONVENTIONAL,
+                physical_start: 0x10_0000,
+                virtual_start: 0x10_0000,
+                number_of_pages: pages,
+                attribute: 0,
+            }];
+            let tracker = FrameTracker::from_memory_map(&map, &[], 40).unwrap();
+            let bitmap = vec![0u64; tracker.required_bitmap_words()];
+            Self {
+                tracker,
+                bitmap,
+                tables: BTreeMap::new(),
+                tlb_invalidations: Vec::new(),
+            }
+        }
+
+        fn alloc_data_frame(&mut self) -> u64 {
+            self.tracker.alloc_frame(&mut self.bitmap).unwrap()
+        }
+
+        fn alloc_root(&mut self) -> PageTableRoot {
+            let pml4 = self.alloc_zeroed_table().unwrap();
+            PageTableRoot::new(pml4, 1u64 << 40).unwrap()
+        }
+    }
+
+    impl PageTableMemory for FullTrackerMem {
+        fn read_entry(&self, table_phys: u64, index: usize) -> u64 {
+            self.tables[&table_phys][index]
+        }
+
+        fn write_entry(&mut self, table_phys: u64, index: usize, value: u64) {
+            self.tables.get_mut(&table_phys).unwrap()[index] = value;
+        }
+
+        fn alloc_zeroed_table(&mut self) -> Result<u64, MapError> {
+            let p = self
+                .tracker
+                .alloc_frame(&mut self.bitmap)
+                .map_err(|_| MapError::OutOfMemory)?;
+            self.tracker
+                .mark_infrastructure_frame(&mut self.bitmap, p)
+                .map_err(|_| MapError::InfrastructureFrame)?;
+            self.tables.insert(p, [0u64; PT_ENTRIES]);
+            Ok(p)
+        }
+
+        fn frame_state(&self, paddr: u64) -> FrameState {
+            self.tracker.frame_state(&self.bitmap, paddr)
+        }
+
+        fn frame_map_state(&self, paddr: u64) -> Option<FrameMapState> {
+            self.tracker.frame_map_state(&self.bitmap, paddr)
+        }
+
+        fn set_frame_map_state(&mut self, paddr: u64, state: FrameMapState) {
+            self.tracker
+                .set_frame_map_state(&mut self.bitmap, paddr, state)
+                .unwrap();
+        }
+
+        fn free_leaf_frame(&mut self, paddr: u64) -> Result<(), MapError> {
+            self.tracker
+                .free_frame(&mut self.bitmap, paddr)
+                .map_err(|_| MapError::AliasWxConflict)
+        }
+
+        fn free_table_frame(&mut self, table_phys: u64) -> Result<(), MapError> {
+            self.tables.remove(&table_phys);
+            self.tracker
+                .free_infrastructure_frame(&mut self.bitmap, table_phys)
+                .map_err(|_| MapError::InfrastructureFrame)
+        }
+
+        fn invalidate_tlb_page(&mut self, vaddr: u64) {
+            self.tlb_invalidations.push(vaddr);
+        }
+    }
+
+    #[test]
+    fn user_mappings_set_pte_user_all_levels_and_demote_hhdm_with_supervisor_only() {
+        let max_phys = 1u64 << 40;
+        let mut mem = FullTrackerMem::new(128);
+        let mut root = mem.alloc_root();
+
+        let f_rx = mem.alloc_data_frame();
+        let f_ro = mem.alloc_data_frame();
+        let f_rw = mem.alloc_data_frame();
+        for f in [f_rx, f_ro, f_rw] {
+            let hhdm_va = phys_to_hhdm(f, max_phys).unwrap();
+            root.map_bootstrap_page(&mut mem, hhdm_va, f, PagePerms::KERNEL_RW)
+                .unwrap();
+        }
+
+        let va_rx = 0x40_0000u64;
+        let va_ro = 0x40_1000u64;
+        let va_rw = 0x40_2000u64;
+
+        let inv_rx = root
+            .map_page(&mut mem, va_rx, f_rx, PagePerms::USER_RX)
+            .unwrap();
+        let inv_ro = root
+            .map_page(&mut mem, va_ro, f_ro, PagePerms::USER_RO)
+            .unwrap();
+        let inv_rw = root
+            .map_page(&mut mem, va_rw, f_rw, PagePerms::USER_RW)
+            .unwrap();
+
+        assert_eq!(
+            inv_rx.hhdm_alias,
+            Some(phys_to_hhdm(f_rx, max_phys).unwrap())
+        );
+        assert_eq!(
+            inv_ro.hhdm_alias,
+            Some(phys_to_hhdm(f_ro, max_phys).unwrap())
+        );
+        assert_eq!(inv_rw.hhdm_alias, None);
+
+        // Verify PTE_USER set at ALL 4 levels for each user mapping.
+        for (va, want_w, want_x) in [
+            (va_rx, false, true),
+            (va_ro, false, false),
+            (va_rw, true, false),
+        ] {
+            let (e4, e3, e2, e1) = root.read_leaf_walk(&mem, va).unwrap().unwrap();
+            assert!(pte_is_user(e4), "PML4E must have PTE_USER");
+            assert!(pte_is_user(e3), "PDPTE must have PTE_USER");
+            assert!(pte_is_user(e2), "PDE must have PTE_USER");
+            assert!(pte_is_user(e1), "PTE must have PTE_USER");
+            let t = root.translate(&mem, va).unwrap();
+            assert!(t.user);
+            assert_eq!(t.writable, want_w);
+            assert_eq!(t.executable, want_x);
+        }
+
+        // Verify HHDM stays U/S=0 at all 4 levels AND demoted to RO+NX for RX/RO.
+        for (f, want_hhdm_w) in [(f_rx, false), (f_ro, false), (f_rw, true)] {
+            let hhdm_va = phys_to_hhdm(f, max_phys).unwrap();
+            let (e4, e3, e2, e1) = root.read_leaf_walk(&mem, hhdm_va).unwrap().unwrap();
+            assert!(!pte_is_user(e4), "HHDM PML4E must have U/S=0");
+            assert!(!pte_is_user(e3), "HHDM PDPTE must have U/S=0");
+            assert!(!pte_is_user(e2), "HHDM PDE must have U/S=0");
+            assert!(!pte_is_user(e1), "HHDM PTE must have U/S=0");
+            let t = root.translate(&mem, hhdm_va).unwrap();
+            assert!(!t.user);
+            assert!(!t.executable);
+            assert_eq!(t.writable, want_hhdm_w);
+        }
+    }
+
+    #[test]
+    fn user_mapping_rejects_higher_half_rwx_device_null_and_supervisor_intermediate() {
+        let mut mem = FullTrackerMem::new(64);
+        let mut root = mem.alloc_root();
+        let frame = mem.alloc_data_frame();
+
+        // Reject USER_RW in higher half (including HHDM and kernel image range).
+        assert_eq!(
+            root.map_page(&mut mem, KERNEL_VMAP_BASE, frame, PagePerms::USER_RW),
+            Err(MapError::UserMappingInHigherHalf)
+        );
+        assert_eq!(
+            root.map_page(&mut mem, HHDM_BASE + frame, frame, PagePerms::USER_RW),
+            Err(MapError::UserMappingInHigherHalf)
+        );
+        assert_eq!(
+            root.map_bootstrap_page(&mut mem, KERNEL_VIRT_BASE, frame, PagePerms::USER_RX),
+            Err(MapError::UserMappingInHigherHalf)
+        );
+
+        // Reject USER_RWX (W^X violation).
+        let user_rwx = PagePerms {
+            writable: true,
+            executable: true,
+            user: true,
+            mem_type: MemoryType::NormalWb,
+        };
+        assert_eq!(
+            root.map_page(&mut mem, 0x40_0000, frame, user_rwx),
+            Err(MapError::WxViolation)
+        );
+        assert_eq!(
+            PagePerms::from_user_elf_flags(PF_W | PF_X),
+            Err(MapError::WxViolation)
+        );
+        assert_eq!(PagePerms::from_user_elf_flags(5), Ok(PagePerms::USER_RX));
+        assert_eq!(PagePerms::from_user_elf_flags(4), Ok(PagePerms::USER_RO));
+        assert_eq!(PagePerms::from_user_elf_flags(6), Ok(PagePerms::USER_RW));
+
+        // Reject UserDeviceMemory.
+        let user_dev = PagePerms {
+            writable: true,
+            executable: false,
+            user: true,
+            mem_type: MemoryType::DeviceUc,
+        };
+        assert_eq!(
+            PagePerms::new_user(true, false, MemoryType::DeviceUc),
+            Err(MapError::UserDeviceMemory)
+        );
+        assert_eq!(
+            root.map_page(&mut mem, 0x40_0000, frame, user_dev),
+            Err(MapError::UserDeviceMemory)
+        );
+
+        // Reject null page 0x0.
+        assert_eq!(
+            root.map_page(&mut mem, 0, frame, PagePerms::USER_RW),
+            Err(MapError::NullPageForbidden)
+        );
+
+        // Reject mapping a user page through an existing supervisor-only lower-half table,
+        // and reject protect_page promoting a higher-half or supervisor-table page to user.
+        let sup_frame = mem.alloc_data_frame();
+        root.map_page(&mut mem, 0x40_0000, sup_frame, PagePerms::KERNEL_RW)
+            .unwrap();
+        assert_eq!(
+            root.map_page(&mut mem, 0x40_1000, frame, PagePerms::USER_RW),
+            Err(MapError::UserMappingInHigherHalf)
+        );
+        assert_eq!(
+            root.protect_page(&mut mem, 0x40_0000, PagePerms::USER_RW),
+            Err(MapError::UserMappingInHigherHalf)
+        );
+        root.map_page(&mut mem, KERNEL_VMAP_BASE, frame, PagePerms::KERNEL_RW)
+            .unwrap();
+        assert_eq!(
+            root.protect_page(&mut mem, KERNEL_VMAP_BASE, PagePerms::USER_RW),
+            Err(MapError::UserMappingInHigherHalf)
+        );
+    }
+
+    #[test]
+    fn cloned_address_spaces_share_higher_half_and_isolate_lower_half() {
+        let max_phys = 1u64 << 40;
+        let mut mem = FullTrackerMem::new(128);
+        let mut kernel_root = mem.alloc_root();
+
+        // Populate kernel higher-half slots before cloning (including empty slot 320 for dynamic vmap).
+        let k_text_frame = mem.alloc_data_frame();
+        kernel_root
+            .map_bootstrap_page(
+                &mut mem,
+                KERNEL_VIRT_BASE,
+                k_text_frame,
+                PagePerms::KERNEL_RX,
+            )
+            .unwrap();
+        kernel_root
+            .ensure_higher_half_pml4_slots(&mut mem, &[256, 288, 320, 352, 511])
+            .unwrap();
+        assert!(kernel_root.lower_half_is_empty(&mem));
+        assert_eq!(
+            kernel_root.ensure_higher_half_pml4_slots(&mut mem, &[0]),
+            Err(MapError::RangeOverflow)
+        );
+
+        let mut as_a = mem.alloc_root();
+        let mut as_b = mem.alloc_root();
+        as_a.clone_higher_half_from(&mut mem, &kernel_root).unwrap();
+        as_b.clone_higher_half_from(&mut mem, &kernel_root).unwrap();
+        assert!(as_a.lower_half_is_empty(&mem));
+        assert!(as_b.lower_half_is_empty(&mem));
+
+        // Dynamic kernel mapping added AFTER cloning appears automatically in both user ASes!
+        let dyn_k_frame = mem.alloc_data_frame();
+        let dyn_k_va = KERNEL_VMAP_BASE + 0x2000;
+        kernel_root
+            .map_page(&mut mem, dyn_k_va, dyn_k_frame, PagePerms::KERNEL_RW)
+            .unwrap();
+        for r in [&kernel_root, &as_a, &as_b] {
+            let t_text = r.translate(&mem, KERNEL_VIRT_BASE).unwrap();
+            assert_eq!(t_text.phys, k_text_frame);
+            assert!(!t_text.user);
+            let t_dyn = r.translate(&mem, dyn_k_va).unwrap();
+            assert_eq!(t_dyn.phys, dyn_k_frame);
+            assert!(!t_dyn.user);
+        }
+
+        // Map identical lower-half VAs (0x40_0000 and 0x1_4000_0000) to distinct frames in AS A vs AS B.
+        let a1 = mem.alloc_data_frame();
+        let a2 = mem.alloc_data_frame();
+        let b1 = mem.alloc_data_frame();
+        let b2 = mem.alloc_data_frame();
+        for f in [a1, a2, b1, b2] {
+            let hhdm_va = phys_to_hhdm(f, max_phys).unwrap();
+            kernel_root
+                .map_bootstrap_page(&mut mem, hhdm_va, f, PagePerms::KERNEL_RW)
+                .unwrap();
+        }
+
+        let va_lo = 0x40_0000u64;
+        let va_hi = 0x1_4000_0000u64;
+        as_a.map_page(&mut mem, va_lo, a1, PagePerms::USER_RX)
+            .unwrap();
+        as_a.map_page(&mut mem, va_hi, a2, PagePerms::USER_RW)
+            .unwrap();
+        as_b.map_page(&mut mem, va_lo, b1, PagePerms::USER_RX)
+            .unwrap();
+        as_b.map_page(&mut mem, va_hi, b2, PagePerms::USER_RW)
+            .unwrap();
+
+        assert_eq!(as_a.translate(&mem, va_lo).unwrap().phys, a1);
+        assert_eq!(as_a.translate(&mem, va_hi).unwrap().phys, a2);
+        assert_eq!(as_b.translate(&mem, va_lo).unwrap().phys, b1);
+        assert_eq!(as_b.translate(&mem, va_hi).unwrap().phys, b2);
+        assert!(kernel_root.translate(&mem, va_lo).is_none());
+        assert!(kernel_root.translate(&mem, va_hi).is_none());
+    }
+
+    #[test]
+    fn destroy_lower_half_reclaims_every_user_frame_and_table_with_zero_leaks() {
+        let max_phys = 1u64 << 40;
+        let mut mem = FullTrackerMem::new(128);
+        let mut kernel_root = mem.alloc_root();
+
+        let k_frame = mem.alloc_data_frame();
+        kernel_root
+            .map_bootstrap_page(&mut mem, KERNEL_VIRT_BASE, k_frame, PagePerms::KERNEL_RX)
+            .unwrap();
+        kernel_root
+            .ensure_higher_half_pml4_slots(&mut mem, &[256, 288, 320, 352, 511])
+            .unwrap();
+
+        // Pre-map HHDM for all remaining frames in our test pool so HHDM table
+        // allocations belong to the kernel baseline (not user AS teardown).
+        let region = mem.tracker.regions()[0];
+        let mut hhdm_candidates = Vec::new();
+        for f in region.base_frame..region.end_frame() {
+            let p = f << PAGE_SHIFT;
+            if mem.frame_state(p) == FrameState::Free {
+                hhdm_candidates.push(p);
+            }
+        }
+        // Map a window of candidate frames into HHDM before snapshotting baseline.
+        for &p in hhdm_candidates.iter().take(40) {
+            let hhdm_va = phys_to_hhdm(p, max_phys).unwrap();
+            kernel_root
+                .map_bootstrap_page(&mut mem, hhdm_va, p, PagePerms::KERNEL_RW)
+                .unwrap();
+        }
+
+        let baseline_free = mem.tracker.stats().free_frames;
+        let baseline_alloc = mem.tracker.stats().allocated_frames;
+        let baseline_tables = mem.tables.len();
+
+        // Create two user address spaces sharing one USER_RO frame and owning private USER_RX/USER_RW frames.
+        let mut as1 = mem.alloc_root();
+        as1.clone_higher_half_from(&mut mem, &kernel_root).unwrap();
+        let mut as2 = mem.alloc_root();
+        as2.clone_higher_half_from(&mut mem, &kernel_root).unwrap();
+
+        let shared_ro = mem.alloc_data_frame();
+        let u1_rx = mem.alloc_data_frame();
+        let u1_rw = mem.alloc_data_frame();
+        let u2_rx = mem.alloc_data_frame();
+
+        as1.map_page(&mut mem, 0x40_0000, u1_rx, PagePerms::USER_RX)
+            .unwrap();
+        as1.map_page(&mut mem, 0x40_1000, shared_ro, PagePerms::USER_RO)
+            .unwrap();
+        // Second distinct PDPT branch (0x1_4000_0000) to test multi-branch table reclamation.
+        as1.map_page(&mut mem, 0x1_4000_0000, u1_rw, PagePerms::USER_RW)
+            .unwrap();
+
+        as2.map_page(&mut mem, 0x40_0000, u2_rx, PagePerms::USER_RX)
+            .unwrap();
+        as2.map_page(&mut mem, 0x40_1000, shared_ro, PagePerms::USER_RO)
+            .unwrap();
+
+        // HHDM for u1_rx and shared_ro must be demoted RO+NX while mapped.
+        let hhdm_u1_rx = phys_to_hhdm(u1_rx, max_phys).unwrap();
+        let hhdm_shared = phys_to_hhdm(shared_ro, max_phys).unwrap();
+        assert!(!kernel_root.translate(&mem, hhdm_u1_rx).unwrap().writable);
+        assert!(!kernel_root.translate(&mem, hhdm_shared).unwrap().writable);
+
+        // Destroy AS 1: frees u1_rx + u1_rw (2 leaf frames), keeps shared_ro (still Protected(1)),
+        // and frees all of AS 1's lower-half tables + PML4 (1 PML4 + 1 PDPT + 2 PD + 2 PT = 6 tables).
+        let stats1 = as1.destroy_lower_half(&mut mem).unwrap();
+        assert_eq!(stats1.leaf_frames_freed, 2);
+        assert_eq!(stats1.table_frames_freed, 6);
+        assert!(mem.tlb_invalidations.contains(&hhdm_u1_rx));
+        assert!(kernel_root.translate(&mem, hhdm_u1_rx).unwrap().writable);
+        assert!(
+            !kernel_root.translate(&mem, hhdm_shared).unwrap().writable,
+            "shared_ro HHDM must stay RO while AS 2 still maps it"
+        );
+        assert_eq!(
+            mem.frame_map_state(shared_ro),
+            Some(FrameMapState::Protected(1))
+        );
+
+        // Destroy AS 2: frees u2_rx + shared_ro (2 leaf frames) + 4 tables (PML4/PDPT/PD/PT).
+        let stats2 = as2.destroy_lower_half(&mut mem).unwrap();
+        assert_eq!(stats2.leaf_frames_freed, 2);
+        assert_eq!(stats2.table_frames_freed, 4);
+        assert!(mem.tlb_invalidations.contains(&hhdm_shared));
+        assert!(kernel_root.translate(&mem, hhdm_shared).unwrap().writable);
+
+        // Exact 0-leak proof: free_frames, allocated_frames, and live table count match baseline!
+        assert_eq!(mem.tracker.stats().free_frames, baseline_free);
+        assert_eq!(mem.tracker.stats().allocated_frames, baseline_alloc);
+        assert_eq!(mem.tables.len(), baseline_tables);
+
+        // Master kernel PageTableRoot remains completely intact!
+        let kt = kernel_root.translate(&mem, KERNEL_VIRT_BASE).unwrap();
+        assert_eq!(kt.phys, k_frame);
+        assert!(kt.executable && !kt.writable && !kt.user);
+        assert!(kernel_root.lower_half_is_empty(&mem));
     }
 }
