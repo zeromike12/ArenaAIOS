@@ -52,9 +52,10 @@
 - `xtask::build::check_kernel_disassembly` tracks the enclosing function symbol `<name>:` from `objdump -d --no-show-raw-insn` and permits ONLY the exact audited save/restore/init mnemonics (`fxsave64`, `fxrstor64`, `fninit`, `ldmxcsr`, `stmxcsr`) inside the exact dedicated assembly symbols (`arena_fpu_fxsave`, `arena_fpu_fxrstor`, `arena_fpu_init_hw`).
 - Any FPU/MMX/SSE/AVX register (`%xmm`, `%ymm`, `%zmm`, `%mm`, `%st`, `%k`) or any FPU/SIMD instruction anywhere else in kernel `.text` (and any direct negative `(%rsp)` red-zone access everywhere) remains a build-failing audit error.
 
-### 4. Fault Containment (`#MF`, `#XM`, `#UD`)
+### 4. Fault Containment (`#MF`, `#XM`, SSE2 `#GP`, `#UD`)
 
-- Ring 3 unmasked x87 exceptions (`#MF`, vector 16), unmasked SIMD exceptions (`#XM`, vector 19), and gated-off AVX instructions (`#UD`, vector 6) all trap through `arena_common_trap_entry` with `(frame.cs & 3) == 3`, are contained cleanly as `ThreadExitStatus::Faulted(UserFaultInfo)`, and leave Ring 0 and all sibling threads' FPU/SIMD state intact.
+- Ring 3 unmasked x87 exceptions (`#MF`, vector 16), SSE2 alignment faults (`MOVDQA` `#GP(0)`, vector 13), unmasked SIMD exceptions (`#XM`, vector 19 on KVM/bare metal), and gated-off AVX instructions (`#UD`, vector 6) all trap through `arena_common_trap_entry` with `(frame.cs & 3) == 3`, are contained cleanly as `ThreadExitStatus::Faulted(UserFaultInfo)`, and leave Ring 0 and all sibling threads' FPU/SIMD state intact.
+- **TCG emulation note:** QEMU 8.2.2 TCG does not emulate unmasked SSE `#XM` (vector 19) delivery on SSE arithmetic or reserved-bit `#GP` on `LDMXCSR` (upstream QEMU GitLab `#215`). P05 TCG qualification therefore proves live Ring 3 `#MF` (vector 16), live Ring 3 SSE2 misaligned `MOVDQA` `#GP(0)` (vector 13), live `CR4.OSXMMEXCPT = 1`, live IDT gate 19 (`#XM`) wiring, and clean survivor state; live `#XM` vector-19 delivery remains tracked as a KVM/hardware evidence gap in `docs/LIMITATIONS.md`.
 
 ## Consequences
 

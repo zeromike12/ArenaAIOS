@@ -404,7 +404,7 @@ fn lane_quick(repo: &Path) -> u8 {
             "quick lane exceeded {BUDGET_QUICK_MS} ms budget (took {ms} ms)"
         ));
     }
-    finish_lane(&dir, "P04", "quick", &reasons, &timings, ms)
+    finish_lane(&dir, "P05", "quick", &reasons, &timings, ms)
 }
 
 fn lane_guest(repo: &Path) -> u8 {
@@ -491,7 +491,7 @@ fn lane_guest(repo: &Path) -> u8 {
             "guest lane exceeded {BUDGET_GUEST_MS} ms budget (took {ms} ms)"
         ));
     }
-    finish_lane(&dir, "P04", "guest", &reasons, &timings, ms)
+    finish_lane(&dir, "P05", "guest", &reasons, &timings, ms)
 }
 
 fn lane_phase(repo: &Path, mode: &str) -> u8 {
@@ -680,7 +680,7 @@ fn lane_phase(repo: &Path, mode: &str) -> u8 {
     let mut environment_gaps = Vec::new();
     if !Path::new("/dev/kvm").exists() {
         environment_gaps.push(
-            "KVM absent on host: TCG evidence only; not hardware proof (accepted for P04)"
+            "KVM absent on host: TCG evidence only; not hardware proof (accepted for P05)"
                 .to_string(),
         );
     }
@@ -695,7 +695,7 @@ fn lane_phase(repo: &Path, mode: &str) -> u8 {
         .unwrap_or_default();
 
     let report = RunReport {
-        phase: "P04".into(),
+        phase: "P05".into(),
         mode: if full { "full".into() } else { "image".into() },
         commit_sha: commit.clone(),
         dirty,
@@ -910,7 +910,7 @@ fn fail_lane(dir: &Path, lane: &str, reasons: Vec<String>) -> u8 {
     let _ = sys::write(
         &dir.join("summary.json"),
         &Json::obj()
-            .set("phase", "P04")
+            .set("phase", "P05")
             .set("mode", lane)
             .set("overall", "FAIL")
             .set(

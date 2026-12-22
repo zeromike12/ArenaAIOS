@@ -104,8 +104,11 @@ pub const TEST_EXIT_PREFIX: &str = "ARENAOS-KERNEL-EXIT channel=isa-debug-exit v
 /// the P04 Ring 3 GDT/SYSCALL MSR, per-process address-space isolation &
 /// reclamation, syscall roundtrip, preemptive GPR/FS/GS preservation, Ring 3
 /// fault/privileged-instruction containment, adversarial syscall & multi-
-/// personality ENOSYS, and non-canonical SYSRETQ guard tests.
-pub const GUEST_TESTS: [&str; 42] = [
+/// personality ENOSYS, and non-canonical SYSRETQ guard tests; entries 42..47
+/// are the P05 FPU/SIMD policy & control-register, concurrent Ring 3 preemptive
+/// XMM/MXCSR/x87 isolation, zero-leak thread-reuse cleanliness, Ring 3 #XM/#MF
+/// exception containment, and AVX-gated #UD tests.
+pub const GUEST_TESTS: [&str; 47] = [
     "post-exit-execution",
     "handoff-magic-version-size",
     "handoff-image-identity",
@@ -148,6 +151,11 @@ pub const GUEST_TESTS: [&str; 42] = [
     "user-fault-priv-insn",
     "user-syscall-adversarial-personality",
     "user-sysret-canonical-guard",
+    "fpu-policy-and-ctrl",
+    "fpu-ring3-preempt-xmm-isolation",
+    "fpu-ring3-reuse-clean-state",
+    "fpu-ring3-fp-fault-containment",
+    "fpu-ring3-avx-gated-ud",
 ];
 
 /// Test-only QEMU exit values (`isa-debug-exit` value << 1 | 1).
