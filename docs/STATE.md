@@ -1,48 +1,41 @@
 # Project state — P04 User-Mode Isolation, Higher-Half Kernel, and Multi-Personality Syscall Foundation
 
-Date: 2026-12-21
-Status: IN_PROGRESS (P04 — User-Mode Isolation, Higher-Half Kernel, and Multi-Personality Syscall Foundation)
+Date: 2026-12-22
+Status: READY_FOR_REVIEW (P04 User-Mode Isolation, Higher-Half Kernel, and Multi-Personality Syscall Foundation — C independent review and M acceptance pending; P05 not started)
 Accepted phase: P03 Clock, Execution, and Scheduler — **ACCEPTED** by M (authoritative mainline `main` @ `d6d34c6828da37da9c2b5c69b916ffb0ebb87b9e`, PR [#8](https://github.com/zeromike12/ArenaAIOS/pull/8) merged, tested source SHA `679ca7212f6ff56f92b10cd38f24110e3b3dff73`)
 Accepted mainline SHA: `d6d34c6828da37da9c2b5c69b916ffb0ebb87b9e`
-Active branch: `arena/p04-user-mode-isolation` (based on accepted `main` `d6d34c6828da37da9c2b5c69b916ffb0ebb87b9e`)
+Candidate branch: `arena/p04-user-mode-isolation`
+Tested source SHA: `ceb8aae759ea544c764af299cef2647f4a744275` (`dirty: false`; verified via `cargo xtask accept --mode full` + `./out/phase/verify.sh` + `cargo xtask verify out/phase`)
+Proposed next phase: P05 — FPU/SIMD and Full Execution Context (only after C review and M acceptance; see `docs/P05-HANDOFF.md`)
 
-## Active P04 Slice 0 Authorization (Architecture & Roadmap Alignment)
+## Summary of P04 implementation
 
-Authorized by M (2026-12-21) via `docs/decisions/ADR-0010-multi-personality-and-ai-extensibility.md`:
+1. **Slice 0 — Strategic Architecture & Roadmap Alignment (`ADR-0010`, `docs/ROADMAP.md`, `ARCHITECTURE.md`, `AI-WORKSPACES.md`, `WINDOWS-PERSONALITY.md`, `AI-EXTENSIBILITY.md`):**
+   - Formalized P03 acceptance at `d6d34c6` and aligned the P00–P36 roadmap around M's target vision: multi-personality core foundation (`Native`, `Linux`, `WindowsNt`) starting in P04, workspace-native multi-desktop compositor (`WorkspaceId` + Tab-switching) from P11, dedicated Windows PE32+/NT/Win32/DX11-12 track (P24–P26), AI-native multi-agent desktops and Ring 3 OS-level extensibility ("Arena Caplets", P27–P31) ahead of bare-metal physical hardware (P32–P36).
 
-- **Multi-personality core foundation (starting P04):** Boot ABI v2 higher-half kernel image relocation keeping the full canonical lower half free for user address spaces (`0x400000` Linux, `0x140000000` Windows PE32+), per-process `Personality` enum (`Native`, `Linux`, `WindowsNt`), and per-thread `FS_BASE`/`GS_BASE` hooks. Native capabilities remain authoritative across every personality.
-- **Workspace-native compositor (from P11):** First-class `WorkspaceId` virtual desktops and instant human Tab-switching built into the initial user-mode compositor rather than retrofitted later.
-- **OS-level AI extensibility ("Arena Caplets", P30):** Ring 3 capability-isolated services built against Arena IDL v1 and discovered via the live Service Broker, with sandboxed build, automated positive/negative verification, attestation, human/policy grant, live hot-registration, and atomic rollback — explicitly forbidding Ring 0 AI patching.
-- **Prioritized P00–P36 roadmap:** Updated `docs/ROADMAP.md`, `docs/ARCHITECTURE.md`, `docs/AI-WORKSPACES.md`, `docs/WINDOWS-PERSONALITY.md`, and `docs/AI-EXTENSIBILITY.md` to establish the unified engineering baseline before P04 kernel code slices begin.
+2. **Slice 1 — Boot ABI v2 Higher-Half Kernel Relocation (`arena-abi`, `arena-boot`, `arena-kernel`, `docs/BOOT-ABI.md`, `ADR-0011`):**
+   - Bumped `ABI_VERSION = 2` and `MIN_ACCEPTED_VERSION = 2` (retired v1 rejected fail-closed with `bad-version`, proven on host and guest `f1`), preserving `BOOT_INFO_SIZE = 0x100` via `KernelImageInfo::virtual_base` (`0x0e0`) and `BootInfo::stack_phys_base` (`0x0e8`).
+   - Relocated the static-PIE kernel (`R_X86_64_RELATIVE` only) to `KERNEL_VIRT_BASE = 0xFFFF_FFFF_8000_0000` (PML4[511]) with higher-half boot stack at `KERNEL_BOOT_STACK_VIRT_TOP = 0xFFFF_FFFF_8200_0000` using a 64 KiB `EfiLoaderData` bootstrap page-table arena in `arena-boot`.
+   - `mm::init_memory` remaps `BootInfo`, memory map, segments, ACPI RSDP, and GOP framebuffer into higher-half `KERNEL_BOOT_DATA_BASE = 0xFFFF_B000_0000_0000` (PML4[352]) and activates `new_cr3` with **`PML4[0..256]` 100% empty** — leaving the entire canonical lower half clean for Ring 3 Native, Linux (`0x400000`), and Windows (`0x140000000`) binaries.
 
-## Summary of accepted P03 implementation (`main` @ `d6d34c6`, tested source `679ca72`)
+3. **Slice 2 — Ring 3 GDT/TSS, `PerCpuData`/`SWAPGS`, and Per-Process `AddressSpace` (`cpu.rs`, `cpu_tables.rs`, `arch.rs`, `phys.rs`, `paging.rs`, `mm.rs`, `ADR-0011`):**
+   - Extended GDT to 7 qwords (`GDT_LIMIT = 0x37`: `0x08` `KERNEL_CS`, `0x10` `KERNEL_DS`, `0x1B` `USER_DS`, `0x23` `USER_CS`, `0x28` 16-byte `TSS64`) matching `STAR_VALUE = 0x0010_0008_0000_0000`, added 64-byte-aligned `PerCpuData` bound to `IA32_GS_BASE` in Ring 0, and added `cpu_tables::set_kernel_rsp0` updating both `TSS.RSP0` and `PER_CPU.kernel_rsp0`.
+   - Added `FrameTracker::free_infrastructure_frame` (preserving `free_frame`'s rejection of `Infrastructure` frames), `PagePerms::{USER_RX, USER_RO, USER_RW}`, 4-level `PTE_USER` enforcement restricted strictly to lower half (`UserMappingInHigherHalf`, `UserDeviceMemory`), pre-populated higher-half PML4 slots `&[256, 288, 320, 352, 511]`, and bounded `MAX_ADDRESS_SPACES = 32` `AddressSpaceId` lifecycle with HHDM RO-demotion on `USER_RX`/`USER_RO` and exact 0-frame/0-PT leak teardown (`destroy_lower_half`).
 
-1. **Memory integration prerequisite & guarded stack lifecycle (`arena-kernel/src/phys.rs`, `paging.rs`, `stack.rs`, `mm.rs`, ADR-0009):**
-   - Added `FrameMapState::Infrastructure` (`0xFE`, `MAX_PROTECTED_ALIASES = 253`) tagging all active kernel page-table frames (`new_cr3` PML4 and every dynamically allocated child table) so they cannot be mapped as ordinary memory (`MapError::InfrastructureFrame`) or freed (`FrameError::FrameStillMapped`) while retaining `FrameState::Allocated`.
-   - Split privileged pre-`CR3` `map_bootstrap_page`/`map_bootstrap_range` from ordinary runtime dynamic `map_page`/`map_range`, which fail-closed rejects direct HHDM addresses (`HhdmPolicyViolation`), `Free` frames (`FrameNotAllocated`), `Reserved`/metadata/firmware/unmanaged frames (`UnownedFrame`), and active page-table frames (`InfrastructureFrame`).
-   - Added `#![forbid(unsafe_code)]` 64-slot guarded stack allocator (`arena-kernel/src/stack.rs`) in `THREAD_STACK_VMAP_BASE` (`0xFFFF_A000_0100_0000`, 32 KiB stride: 4 KiB unmapped lower guard page + 16 KiB `RW+NX` stack + 12 KiB cushion) with atomic rollback on partial frame/mapping failure, unmap-before-free ordering, and active-`RSP` self-free protection in `mm::free_kernel_stack`.
+4. **Slice 3 — Multi-Personality `SYSCALL`/`SYSRETQ`, `usermem` Fixup + `SMEP`/`SMAP`, Ring 3 Fault Containment & User Scheduler (`arena-abi/src/syscall.rs`, `syscall.rs`, `usermem.rs`, `traps.rs`, `sched_core.rs`, `sched.rs`, `context.rs`):**
+   - Defined `#![forbid(unsafe_code)]` `arena-abi/src/syscall.rs` (`SYSCALL_ABI_VERSION = 1`, `ProcessPersonality::{Native, Linux, WindowsNt}`, Native syscalls `0..=5`: `SYS_ABI_VERSION`, `SYS_EXIT`, `SYS_YIELD`, `SYS_CLOCK_MONOTONIC`, `SYS_SLEEP_NS`, `SYS_DEBUG_LOG`, fail-closed `ERR_ENOSYS = -38` for unsupported syscalls and non-Native personalities).
+   - Implemented audited `arena_syscall_entry` (`swapgs`, kernel stack pivot, 128-byte `SyscallFrame`, pre-`swapgs` canonical lower-half `RCX` check eliminating CVE-2014-4699, `R11` RFLAGS sanitization, `sysretq`) and conditional `swapgs` in `arena_common_trap_entry` (`(saved_cs & 3) == 3`).
+   - Implemented `usermem` (`CR4.SMEP`/`CR4.SMAP` enabled where advertised, `stac`/`clac`-bracketed `arena_copy_from_user_asm`/`arena_copy_to_user_asm`, RIP-relative `#PF` fixup lookup, defensive `clac_if_smap()` on every trap).
+   - Implemented production Ring 3 fault containment (`(frame.cs & 3) == 3` -> `ThreadExitStatus::Faulted(UserFaultInfo)` without crashing Ring 0 or sibling tasks) and extended `SchedulerCore`/`sched::execute_switch` to switch `TSS.RSP0`, `CR3`, `IA32_FS_BASE`, and `IA32_KERNEL_GS_BASE` cleanly.
 
-2. **Monotonic clock over 8254 PIT (`arena-kernel/src/clock.rs`, `timer.rs`, ADR-0009):**
-   - Pure `#![forbid(unsafe_code)]` monotonic clock conversion using exact 8254 PIT parameters (`1_193_182 Hz`, divisor `11_932`, ~10.00015 ms/tick) in overflow-safe `u128` arithmetic (`ticks_to_ns`, `ns_to_ticks_ceil`, `ms_to_ticks_ceil`, `MonotonicInstant`).
-   - Deterministic sleep deadlines (`sleep_deadline_ticks`, `sleep_deadline_ns`) add a `+1` quantization guard tick so threads never wake prematurely before the requested duration, alongside saturating monotonic (`deadline_reached`) and wrap-safe (`wrapping_deadline_reached`) comparisons. Explicitly documents coarse ~10 ms resolution and TCG jitter limits without claiming wall-clock or nanosecond precision.
-
-3. **Kernel threads & audited x86-64 context switching (`arena-kernel/src/sched_core.rs`, `context.rs`, `sched.rs`, `traps.rs`, `arch.rs`, ADR-0009):**
-   - Generation-checked 64-bit `ThreadId`, bounded `MAX_THREADS = 64` TCB table, explicit lifecycle (`Unused`, `Ready`, `Running`, `Blocked`, `Sleeping`, `Exited`, `Reclaiming`), explicit bootstrap thread (slot 0), and unkillable/unblockable dedicated idle thread (slot 1).
-   - Audited x86-64 `global_asm!` context switching (`arena_switch_context` + `arena_thread_trampoline`) distinguishing SysV cooperative switches (`64`-byte `#[repr(C)]` `SwitchFrame`) from asynchronous hardware-timer preemption (reusing P01's 22-qword `TrapFrame` saving all 15 GPRs + `RIP`/`CS`/`RFLAGS`/`RSP`/`SS` and returning via `iretq`).
-   - Enforces exact SysV stack alignment (`RSP % 16 == 8`), `DF = 0` (`cld`), per-context `IF` preservation, zero live Rust borrows or locks across switches (`SAVED_RSPS` table independent of `IrqLock<SchedulerCore>`), deferred stack reclamation from a different safe stack, and three-layer FPU/SIMD + red-zone prohibition (`x86_64-unknown-none` soft-float + `xtask::build` ELF disassembly audit + hardware `CR0.TS = 1` `#NM` trap until P05).
-
-4. **Deterministic single-CPU preemptive scheduler & IRQ-safe synchronization (`arena-kernel/src/sched_core.rs`, `sched.rs`, `sync_model.rs`, `sync.rs`, ADR-0009):**
-   - Bounded FIFO round-robin scheduler (`DEFAULT_TIME_SLICE_TICKS = 2` ≈ 20 ms) supporting timer-driven preemption, cooperative `yield_now`, deadline sleep (`sleep_ticks`, `sleep_ns`, `sleep_ms`), race-free blocking and explicit wakeup (`block_on`, `WaitEvent`, `wake_one`, `wake_all`, `wake_thread`) preventing lost wakeups, idle fallback (`sti; hlt`), thread exit, and deferred reaping.
-   - 8259A PIC EOI is sent once **before** any preemptive switch; timer IRQ never allocates heap memory or enters `MM`.
-   - `IrqGuard` preserves nested `RFLAGS.IF` per stack frame across arbitrary nesting and cooperative switches; `IrqLock<T>` enforces non-reentrancy, `forbid_in_irq` (on `MM`), and `NON_SLEEPABLE_LOCK_DEPTH` (failing closed if a switch is attempted while any lock is held).
-
-5. **Production execution & full verification (`arena-kernel/src/runtime.rs`, `guest.rs`, `test_probes.rs`, `arena-abi/src/marker.rs`, `xtask/src/*`, `.github/workflows/product.yml`):**
-   - Production `normal_boot` (`arenaos.img`) initializes the scheduler and dedicated idle thread, spawns permanent `kernel_heartbeat_thread` on its own guarded stack, sleeps via monotonic deadlines, emits `ARENAOS-KERNEL-IDLE` (`scheduler=rr-preemptive`, `mono_ns`, `threads`, `switches`) and periodic `ARENAOS-KERNEL-HEARTBEAT` lines (`ticks`, `mono_ns`, `tid`, `switches`, `if=1`), and preserves complete `xtask::purity` separation.
-   - Expanded workspace host tests to 146 tests and guest qualification suite to **34/34** guest assertions across both 256 MiB (`q`) and 512 MiB (`q512`), while preserving all 13 boot cases (`q`, `q512`, `n`, `h`, `p`, `x0`, `x1`, `x2`, `f0`..`f4`).
+5. **Slice 4 — Full Verification & Evidence (`arena-abi/src/marker.rs`, `guest.rs`, `test_probes.rs`, `xtask`):**
+   - `cargo fmt --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and **163/163** host tests PASS (`arena-abi`: 50, `arena-boot`: 6, `arena-kernel` lib: 63 + `heap_aliasing`: 1, `xtask`: 43).
+   - Expanded guest qualification suite from 34 to **42/42** guest assertions PASS across both 256 MiB (`q`, 3286 ms) and 512 MiB (`q512`, 3246 ms), covering `SMEP`/`SMAP`, two-space Linux (`0x40_0000`) & Windows (`0x1_4000_0000`) lower-half isolation, live 6-syscall round trips, concurrent Ring 3 PIT preemption verifying all 15 GPRs + distinct `FS_BASE`/`GS_BASE`, Ring 3 `#PF`/`#GP` containment, `usermem` `#PF` fixup + `Linux`/`WindowsNt` `ENOSYS`, and live hardware CVE-2014-4699 non-canonical `RCX` protection — all with exact 0-frame/0-PT/0-stack/0-heap leak verification.
+   - Clean `cargo xtask accept --mode full` on `ceb8aae759ea544c764af299cef2647f4a744275` (`dirty: false`): **13/13** boot cases PASS/EXPECTED (`119809 ms`, 0 budget violations), **437/437** manifest entries verified by `./out/phase/verify.sh` and `cargo xtask verify out/phase`, zero FPU/SIMD or negative `%rsp` red-zone accesses in kernel `.text`, and complete `arenaos.img` purity (`xtask::purity`).
 
 ## Open decisions
 
 - License selection for original ArenaOS kernel/native code (pending M).
 - Physical hardware reference platform selection for P32–P36.
-- KVM and physical-hardware qualification cadence for later phases (current qualification evidence is TCG-only).
-- Access/merge policy for `main` (M retains merge authority; C retains independent review authority; short-lived phase branches opened via PR, not self-merged).
+- KVM and physical-hardware qualification cadence for later phases (current P04 evidence is TCG-only).
+- Access/merge policy for `main` (M retains merge authority; C retains independent review authority; PR opened from `arena/p04-user-mode-isolation`, not self-merged).
