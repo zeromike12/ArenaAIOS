@@ -852,11 +852,72 @@ impl FrameTracker {
         }
     }
 
+    /// Reclaim a paging-structure frame previously marked
+    /// [`FrameMapState::Infrastructure`] after all page-table references to it
+    /// have been detached.
+    ///
+    /// Preserves the P03 invariant that ordinary [`Self::free_frame`] rejects
+    /// `Infrastructure` frames while permitting explicit user address-space
+    /// teardown to reclaim unreferenced user page-table frames without leaks.
+    /// Rejects non-`Infrastructure` frames (`Unmapped`, `ExclusiveRw`,
+    /// `Protected(_)`) with [`FrameError::FrameStillMapped`].
+    pub fn free_infrastructure_frame(
+        &mut self,
+        bitmap: &mut [u64],
+        phys: u64,
+    ) -> Result<(), FrameError> {
+        if bitmap.len() < self.required_bitmap_words() {
+            return Err(FrameError::BitmapTooSmall);
+        }
+        if !phys.is_multiple_of(PAGE_SIZE) {
+            return Err(FrameError::Unaligned);
+        }
+        if phys == 0 {
+            return Err(FrameError::ReservedFrame);
+        }
+        if phys >= self.max_phys_addr {
+            return Err(FrameError::OutOfPhysicalBounds);
+        }
+        let frame = phys >> PAGE_SHIFT;
+        let Some((reg_idx, bit_idx)) = self.find_region_and_bit(frame) else {
+            return Err(FrameError::ReservedFrame);
+        };
+        let word = (bit_idx / 64) as usize;
+        let mask = 1u64 << (bit_idx % 64);
+        if (bitmap[word] & mask) != 0 {
+            return Err(FrameError::ReservedFrame);
+        }
+        let alloc_off = self.words_per_bitmap + word;
+        if (bitmap[alloc_off] & mask) == 0 {
+            return Err(FrameError::DoubleFree);
+        }
+        if self.read_map_state_at(bitmap, bit_idx) != FrameMapState::Infrastructure {
+            return Err(FrameError::FrameStillMapped);
+        }
+        self.write_map_state_at(bitmap, bit_idx, FrameMapState::Unmapped);
+        bitmap[alloc_off] &= !mask;
+        self.allocated_frames -= 1;
+        if reg_idx < self.cursor_region
+            || (reg_idx == self.cursor_region && word < self.cursor_word)
+        {
+            self.cursor_region = reg_idx;
+            self.cursor_word = word;
+        }
+        Ok(())
+    }
+
     fn read_map_state_at(&self, bitmap: &[u64], bit_idx: u64) -> FrameMapState {
         let word_idx = self.words_per_bitmap * 2 + (bit_idx / 8) as usize;
         let shift = ((bit_idx % 8) * 8) as u32;
         let raw = ((bitmap[word_idx] >> shift) & 0xFF) as u8;
         FrameMapState::from_u8(raw)
+    }
+
+    fn write_map_state_at(&self, bitmap: &mut [u64], bit_idx: u64, state: FrameMapState) {
+        let word_idx = self.words_per_bitmap * 2 + (bit_idx / 8) as usize;
+        let shift = ((bit_idx % 8) * 8) as u32;
+        bitmap[word_idx] =
+            (bitmap[word_idx] & !(0xFFu64 << shift)) | ((state.to_u8() as u64) << shift);
     }
 
     /// Inspect the ownership state of one 4 KiB-aligned physical address.
@@ -1390,5 +1451,95 @@ mod tests {
         assert_eq!(tracker.alloc_frame(&mut bitmap).unwrap(), f0);
         tracker.free_frame(&mut bitmap, f0).unwrap();
         tracker.free_frame(&mut bitmap, f1).unwrap();
+    }
+
+    #[test]
+    fn free_infrastructure_frame_reclaims_only_infrastructure_frames() {
+        let map = [desc(MEMORY_TYPE_CONVENTIONAL, 0x10_0000, 16)];
+        let mut tracker = FrameTracker::from_memory_map(&map, &[], 40).unwrap();
+        let mut bitmap = vec![0u64; tracker.required_bitmap_words()];
+
+        let reserved_f = 0x10_0000u64;
+        tracker.reserve_frame(&mut bitmap, reserved_f).unwrap();
+        let pt_f = tracker.alloc_frame(&mut bitmap).unwrap();
+        let unmapped_f = tracker.alloc_frame(&mut bitmap).unwrap();
+        let rw_f = tracker.alloc_frame(&mut bitmap).unwrap();
+        let prot_f = tracker.alloc_frame(&mut bitmap).unwrap();
+
+        tracker
+            .mark_infrastructure_frame(&mut bitmap, pt_f)
+            .unwrap();
+        tracker
+            .set_frame_map_state(&mut bitmap, rw_f, FrameMapState::ExclusiveRw)
+            .unwrap();
+        tracker
+            .set_frame_map_state(&mut bitmap, prot_f, FrameMapState::Protected(1))
+            .unwrap();
+
+        // Ordinary free_frame STILL rejects Infrastructure (P03 invariant).
+        assert_eq!(
+            tracker.free_frame(&mut bitmap, pt_f),
+            Err(FrameError::FrameStillMapped)
+        );
+
+        // free_infrastructure_frame rejects non-Infrastructure map states.
+        assert_eq!(
+            tracker.free_infrastructure_frame(&mut bitmap, unmapped_f),
+            Err(FrameError::FrameStillMapped)
+        );
+        assert_eq!(
+            tracker.free_infrastructure_frame(&mut bitmap, rw_f),
+            Err(FrameError::FrameStillMapped)
+        );
+        assert_eq!(
+            tracker.free_infrastructure_frame(&mut bitmap, prot_f),
+            Err(FrameError::FrameStillMapped)
+        );
+
+        // Invalid addresses / reserved / unmanaged / undersized bitmap rejected.
+        assert_eq!(
+            tracker.free_infrastructure_frame(&mut bitmap, pt_f + 1),
+            Err(FrameError::Unaligned)
+        );
+        assert_eq!(
+            tracker.free_infrastructure_frame(&mut bitmap, 0),
+            Err(FrameError::ReservedFrame)
+        );
+        assert_eq!(
+            tracker.free_infrastructure_frame(&mut bitmap, 1u64 << 40),
+            Err(FrameError::OutOfPhysicalBounds)
+        );
+        assert_eq!(
+            tracker.free_infrastructure_frame(&mut bitmap, reserved_f),
+            Err(FrameError::ReservedFrame)
+        );
+        assert_eq!(
+            tracker.free_infrastructure_frame(&mut bitmap, 0x90_0000),
+            Err(FrameError::ReservedFrame)
+        );
+        assert_eq!(
+            tracker.free_infrastructure_frame(&mut [], pt_f),
+            Err(FrameError::BitmapTooSmall)
+        );
+
+        // Reclaiming Infrastructure succeeds, resets state to Unmapped + Free,
+        // decrements allocated_frames, and enables deterministic reuse.
+        let alloc_before = tracker.stats().allocated_frames;
+        tracker
+            .free_infrastructure_frame(&mut bitmap, pt_f)
+            .unwrap();
+        assert_eq!(tracker.stats().allocated_frames, alloc_before - 1);
+        assert_eq!(tracker.frame_state(&bitmap, pt_f), FrameState::Free);
+        assert_eq!(
+            tracker.frame_map_state(&bitmap, pt_f),
+            Some(FrameMapState::Unmapped)
+        );
+        // Double-free rejected.
+        assert_eq!(
+            tracker.free_infrastructure_frame(&mut bitmap, pt_f),
+            Err(FrameError::DoubleFree)
+        );
+        // Rolling cursor reuses the reclaimed frame deterministically.
+        assert_eq!(tracker.alloc_frame(&mut bitmap).unwrap(), pt_f);
     }
 }

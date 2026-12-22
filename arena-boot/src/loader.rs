@@ -36,11 +36,11 @@ use crate::serial;
 use crate::{kernel_image, sha256};
 use arena_abi::elf::{
     align_down, align_up, decode_rela, LoadError, KERNEL_STACK_SIZE, LOADER_ARENA_SIZE,
-    LOADER_MAX_SEGMENTS, PAGE_SIZE, R_X86_64_RELATIVE,
+    LOADER_MAX_SEGMENTS, PAGE_SIZE, PF_W, R_X86_64_RELATIVE,
 };
 use arena_abi::handoff::{
     BootInfo, FramebufferInfo, KernelImageInfo, MemoryMapInfo, SegmentRecord, ABI_VERSION,
-    BOOT_INFO_MAGIC, BOOT_INFO_SIZE,
+    BOOT_INFO_MAGIC, BOOT_INFO_SIZE, KERNEL_BOOT_STACK_VIRT_TOP, KERNEL_VIRT_BASE,
 };
 use arena_abi::{marker, BOOT_VARIANT_NORMAL, BOOT_VARIANT_TEST};
 use arena_boot::kernel_image::ParsedKernel;
@@ -63,6 +63,25 @@ const MAP_BUFFER_BYTES: usize = 32 * 1024;
 
 /// Byte offset inside the loader arena where `SegmentRecord[8]` is stored.
 const SEGMENTS_ARENA_OFFSET: u64 = 512 * 1024;
+
+/// Number of 4 KiB pages reserved for the bootstrap higher-half 4-level page
+/// tables (`page 0 = boot_pml4`, `pages 1..16 = PDPT/PD/PT`).
+const BOOT_PT_PAGES: u64 = 16;
+
+/// Byte size of the bootstrap page-table arena (`64 KiB`).
+const BOOT_PT_ARENA_SIZE: u64 = BOOT_PT_PAGES * PAGE_SIZE;
+
+/// `CR4` bit 12: 57-bit 5-level paging (rejected; Boot ABI v2 requires 4-level).
+const CR4_LA57: u64 = 1 << 12;
+
+/// Page-table entry Present bit.
+const PTE_PRESENT: u64 = 1 << 0;
+
+/// Page-table entry Writable bit.
+const PTE_WRITABLE: u64 = 1 << 1;
+
+/// Physical frame address mask in a 4-level PTE (bits `12..52`).
+const PTE_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 
 /// Run the loader. Returns only on failure; a successful boot jumps into the
 /// kernel and never returns.
@@ -158,6 +177,12 @@ pub unsafe fn run(
         serial::print("\n");
     }
 
+    // Boot ABI v2 constructs 4-level bootstrap page tables; fail cleanly
+    // before ExitBootServices if 5-level paging (`CR4.LA57`) is active.
+    if (arch::read_cr4() & CR4_LA57) != 0 {
+        return Outcome::Failed("la57-unsupported");
+    }
+
     // ---- allocate memory via UEFI AllocateAnyPages (EfiLoaderData) -------
     let image_size = parsed.policy.image_end - parsed.policy.image_start;
     let load_base = match allocate_loader_pages(bs, image_size, "image") {
@@ -176,27 +201,33 @@ pub unsafe fn run(
         Ok(addr) => addr,
         Err(r) => return r,
     };
+    let boot_pt_base = match allocate_loader_pages(bs, BOOT_PT_ARENA_SIZE, "boot-pt") {
+        Ok(addr) => addr,
+        Err(r) => return r,
+    };
 
     let regions = [
         (load_base, image_size),
         (stack_base, KERNEL_STACK_SIZE),
         (handoff_phys, PAGE_SIZE),
         (arena_base, LOADER_ARENA_SIZE),
+        (boot_pt_base, BOOT_PT_ARENA_SIZE),
     ];
     if !all_disjoint(&regions) {
         return Outcome::Failed("alloc-overlap");
     }
 
-    // Zero the stack, handoff, and arena pages before writing anything into
-    // them so stale conventional RAM contents cannot reach the kernel.
+    // Zero the stack, handoff, arena, and bootstrap page-table pages before
+    // writing anything into them so stale conventional RAM contents cannot
+    // reach the kernel.
     // SAFETY: each region was legitimately allocated as `EfiLoaderData` above
     // and verified non-overlapping.
     unsafe {
         core::ptr::write_bytes(stack_base as *mut u8, 0, KERNEL_STACK_SIZE as usize);
         core::ptr::write_bytes(handoff_phys as *mut u8, 0, PAGE_SIZE as usize);
         core::ptr::write_bytes(arena_base as *mut u8, 0, LOADER_ARENA_SIZE as usize);
+        core::ptr::write_bytes(boot_pt_base as *mut u8, 0, BOOT_PT_ARENA_SIZE as usize);
     }
-    let stack_top = stack_base + KERNEL_STACK_SIZE;
 
     serial::print(marker::BOOT);
     serial::print(" stage=reserved");
@@ -204,9 +235,10 @@ pub unsafe fn run(
     serial::print_kv_hex(" stack", stack_base);
     serial::print_kv_hex(" handoff", handoff_phys);
     serial::print_kv_hex(" arena", arena_base);
+    serial::print_kv_hex(" boot_pt", boot_pt_base);
     serial::print("\n");
 
-    // ---- load and relocate the kernel image ------------------------------
+    // ---- load and relocate the kernel image to KERNEL_VIRT_BASE ----------
     load_and_zero_image(&parsed, load_base, image_size);
 
     // 1. Copy fidelity before applying relocations: for each segment,
@@ -232,15 +264,15 @@ pub unsafe fn run(
         return Outcome::Failed("image-memory-mismatch");
     }
 
-    // 2. Apply validated `R_X86_64_RELATIVE` relocations to writable slots.
-    if !apply_relocations(&parsed, load_base) {
+    // 2. Apply validated `R_X86_64_RELATIVE` relocations targeting `KERNEL_VIRT_BASE`.
+    if !apply_relocations(&parsed, load_base, KERNEL_VIRT_BASE) {
         serial::print(marker::BOOT);
         serial::print(" stage=loaded reloc-mismatch\n");
         return Outcome::Failed("relocation-failed");
     }
 
-    // 3. Compute the window digest *after* relocation so it matches what the
-    //    kernel recomputes over its own relocated window.
+    // 3. Compute the window digest *after* higher-half relocation so it matches
+    //    what the kernel recomputes over `[KERNEL_VIRT_BASE .. +image_size)`.
     // SAFETY: the window was allocated above and is identity-mapped.
     let window =
         unsafe { core::slice::from_raw_parts(load_base as *const u8, image_size as usize) };
@@ -248,6 +280,23 @@ pub unsafe fn run(
     serial::print(marker::BOOT);
     serial::print(" stage=loaded copy_fidelity=ok window_sha256=");
     print_digest(&window_digest);
+    serial::print("\n");
+
+    // 4. Pre-build bootstrap higher-half 4-level page tables in `boot_pt_base`
+    //    (page 0 = boot_pml4, pages 1..16 = PDPT/PD/PT).
+    // SAFETY: `boot_pt_base` is a zeroed, page-aligned `BOOT_PT_ARENA_SIZE`
+    // `EfiLoaderData` allocation, identity-mapped while boot services run.
+    let boot_pt_used =
+        match unsafe { build_bootstrap_tables(boot_pt_base, &parsed, load_base, stack_base) } {
+            Ok(pages) => pages,
+            Err(reason) => return Outcome::Failed(reason),
+        };
+    serial::print(marker::BOOT);
+    serial::print(" stage=boot-pt");
+    serial::print_kv_hex(" pml4", boot_pt_base);
+    serial::print_kv(" pages", boot_pt_used);
+    serial::print_kv_hex(" virt_base", KERNEL_VIRT_BASE);
+    serial::print_kv_hex(" stack_top", KERNEL_BOOT_STACK_VIRT_TOP);
     serial::print("\n");
 
     // ---- capture firmware metadata --------------------------------------
@@ -278,7 +327,9 @@ pub unsafe fn run(
 
     // ---- fill the handoff (refreshed by every exit attempt) -------------
     let segments_addr = arena_base + SEGMENTS_ARENA_OFFSET;
-    let reloc_entry = load_base + (parsed.entry - parsed.policy.image_start);
+    let entry_off = parsed.entry - parsed.policy.image_start;
+    let entry_phys = load_base + entry_off;
+    let reloc_virt_entry = KERNEL_VIRT_BASE + entry_off;
     let variant = if kind == "normal" {
         BOOT_VARIANT_NORMAL
     } else {
@@ -299,8 +350,12 @@ pub unsafe fn run(
         behavior,
         image_start: load_base,
         image_size,
-        entry: reloc_entry,
-        stack_top,
+        virtual_base: KERNEL_VIRT_BASE,
+        entry_virt: reloc_virt_entry,
+        entry_phys,
+        stack_virt_top: KERNEL_BOOT_STACK_VIRT_TOP,
+        stack_phys_base: stack_base,
+        boot_pt_base,
         image_sha256: window_digest,
         segments_addr,
         framebuffer: fb,
@@ -322,9 +377,10 @@ pub unsafe fn run(
             let rel_end = align_up(seg.p_vaddr + seg.p_memsz).unwrap_or(seg.p_vaddr + seg.p_memsz)
                 - parsed.policy.image_start;
             let phys_start = load_base + rel_start;
+            let virt_start = KERNEL_VIRT_BASE + rel_start;
             *seg_ptr.add(i) = SegmentRecord {
                 physical_start: phys_start,
-                virtual_start: phys_start,
+                virtual_start: virt_start,
                 mem_size: rel_end - rel_start,
                 flags: seg.p_flags,
                 reserved: 0,
@@ -356,9 +412,11 @@ pub unsafe fn run(
     serial::print(" backend=exitbootservices\n");
     serial::print(marker::BOOT);
     serial::print(" stage=jump entry=");
-    serial::print_hex(reloc_entry);
+    serial::print_hex(reloc_virt_entry);
+    serial::print_kv_hex(" entry_phys", entry_phys);
+    serial::print_kv_hex(" boot_cr3", boot_pt_base);
     serial::print_kv_hex(" handoff", handoff_phys);
-    serial::print_kv_hex(" stack_top", stack_top);
+    serial::print_kv_hex(" stack_top", KERNEL_BOOT_STACK_VIRT_TOP);
     serial::print("\n");
 
     // ---- fault injection (only compiled into fault-build loaders) --------
@@ -378,11 +436,41 @@ pub unsafe fn run(
     }
 
     // SAFETY: all regions legitimately allocated as `EfiLoaderData`,
-    // identity-mapped and validated; boot services have exited; `reloc_entry`
-    // lies inside an executable relocated segment.
+    // bootstrap higher-half tables are built, and boot services have exited.
+    // Re-verify `CR4.LA57 == 0`, mirror OVMF's active lower-half `PML4[0..256]`
+    // into `boot_pml4[0..256]` so loader instructions and `BootInfo` stay
+    // mapped across `mov cr3`, and transfer control to `reloc_virt_entry`.
     unsafe {
         arch::disable_interrupts();
-        arch::jump_to_kernel(reloc_entry, handoff_phys, stack_top);
+        if (arch::read_cr4() & CR4_LA57) != 0 {
+            post_exit_halt("la57-unsupported");
+        }
+        let old_cr3 = arch::read_cr3() & PTE_ADDR_MASK;
+        if old_cr3 == 0 || !old_cr3.is_multiple_of(PAGE_SIZE) || old_cr3 == boot_pt_base {
+            post_exit_halt("bad-firmware-cr3");
+        }
+        let src_pml4 = old_cr3 as *const u64;
+        let dst_pml4 = boot_pt_base as *mut u64;
+        for i in 0..256usize {
+            core::ptr::write_volatile(dst_pml4.add(i), core::ptr::read_volatile(src_pml4.add(i)));
+        }
+        arch::jump_to_kernel(
+            boot_pt_base,
+            reloc_virt_entry,
+            handoff_phys,
+            KERNEL_BOOT_STACK_VIRT_TOP,
+        );
+    }
+}
+
+/// Fail closed after `ExitBootServices` (firmware is gone, so we cannot return).
+fn post_exit_halt(reason: &str) -> ! {
+    serial::print(marker::BOOT_FAIL);
+    serial::print(" reason=");
+    serial::print(reason);
+    serial::print("\n");
+    loop {
+        arch::halt();
     }
 }
 
@@ -490,8 +578,9 @@ fn load_and_zero_image(parsed: &ParsedKernel<'_>, load_base: u64, image_size: u6
     }
 }
 
-/// Apply all pre-validated `R_X86_64_RELATIVE` relocations to the loaded image.
-fn apply_relocations(parsed: &ParsedKernel<'_>, load_base: u64) -> bool {
+/// Apply all pre-validated `R_X86_64_RELATIVE` relocations to the loaded image,
+/// resolving every relocated pointer against `virt_base` (`KERNEL_VIRT_BASE`).
+fn apply_relocations(parsed: &ParsedKernel<'_>, load_base: u64, virt_base: u64) -> bool {
     let link_base = parsed.policy.image_start;
     for idx in 0..parsed.relocs.count {
         let Some(rela) = decode_rela(parsed.bytes, parsed.relocs, idx) else {
@@ -506,7 +595,7 @@ fn apply_relocations(parsed: &ParsedKernel<'_>, load_base: u64) -> bool {
         let Some(target) = load_base.checked_add(rel_off) else {
             return false;
         };
-        let relocated = (load_base as i128) + (rela.r_addend as i128) - (link_base as i128);
+        let relocated = (virt_base as i128) + (rela.r_addend as i128) - (link_base as i128);
         if relocated < 0 || relocated > u64::MAX as i128 {
             return false;
         }
@@ -522,6 +611,151 @@ fn apply_relocations(parsed: &ParsedKernel<'_>, load_base: u64) -> bool {
         }
     }
     true
+}
+
+/// Sequential 4-level bootstrap page-table builder backed by `boot_pt_base`
+/// (`page 0 = boot_pml4`, `pages 1..BOOT_PT_PAGES = PDPT/PD/PT`).
+struct BootPtBuilder {
+    arena_base: u64,
+    next_page: u64,
+}
+
+impl BootPtBuilder {
+    fn new(arena_base: u64) -> Self {
+        Self {
+            arena_base,
+            next_page: 1,
+        }
+    }
+
+    /// Allocate the next pre-zeroed 4 KiB page-table frame from the arena.
+    fn alloc_table(&mut self) -> Result<u64, &'static str> {
+        if self.next_page >= BOOT_PT_PAGES {
+            return Err("boot-pt-exhausted");
+        }
+        let phys = self.arena_base + self.next_page * PAGE_SIZE;
+        self.next_page += 1;
+        Ok(phys)
+    }
+
+    /// Return the child page-table physical address at `table_phys[idx]`,
+    /// allocating a fresh table if absent.
+    ///
+    /// # Safety
+    ///
+    /// `table_phys` must be a page-aligned frame inside `boot_pt_base`,
+    /// identity-mapped writable while boot services are active.
+    unsafe fn ensure_child(&mut self, table_phys: u64, idx: usize) -> Result<u64, &'static str> {
+        let slot = (table_phys as *mut u64).add(idx);
+        // SAFETY: `idx < 512` and `table_phys` is a valid 4 KiB frame in our arena.
+        let cur = unsafe { core::ptr::read_volatile(slot) };
+        if (cur & PTE_PRESENT) != 0 {
+            return Ok(cur & PTE_ADDR_MASK);
+        }
+        let child = self.alloc_table()?;
+        if (child & !PTE_ADDR_MASK) != 0 {
+            return Err("boot-pt-phys-out-of-range");
+        }
+        // SAFETY: as above; `child` is page-aligned and pre-zeroed.
+        unsafe { core::ptr::write_volatile(slot, child | PTE_PRESENT | PTE_WRITABLE) };
+        Ok(child)
+    }
+
+    /// Map one 4 KiB higher-half page `vaddr -> paddr` (`NX = 0` because OVMF
+    /// may have `EFER.NXE = 0`; the kernel's `mm::init_memory` enforces `NX`
+    /// and strict W^X).
+    ///
+    /// # Safety
+    ///
+    /// `self.arena_base` must be a zeroed `BOOT_PT_ARENA_SIZE` region,
+    /// identity-mapped writable.
+    unsafe fn map_page(
+        &mut self,
+        vaddr: u64,
+        paddr: u64,
+        writable: bool,
+    ) -> Result<(), &'static str> {
+        if !vaddr.is_multiple_of(PAGE_SIZE)
+            || !paddr.is_multiple_of(PAGE_SIZE)
+            || (paddr & !PTE_ADDR_MASK) != 0
+        {
+            return Err("boot-pt-bad-addr");
+        }
+        let i4 = ((vaddr >> 39) & 0x1FF) as usize;
+        let i3 = ((vaddr >> 30) & 0x1FF) as usize;
+        let i2 = ((vaddr >> 21) & 0x1FF) as usize;
+        let i1 = ((vaddr >> 12) & 0x1FF) as usize;
+        if i4 < 256 {
+            return Err("boot-pt-lower-half");
+        }
+        // SAFETY: every allocated table lies inside our identity-mapped arena.
+        let pdpt = unsafe { self.ensure_child(self.arena_base, i4)? };
+        let pd = unsafe { self.ensure_child(pdpt, i3)? };
+        let pt = unsafe { self.ensure_child(pd, i2)? };
+        let leaf = (pt as *mut u64).add(i1);
+        // SAFETY: `i1 < 512` inside allocated 4 KiB PT frame.
+        if (unsafe { core::ptr::read_volatile(leaf) } & PTE_PRESENT) != 0 {
+            return Err("boot-pt-duplicate");
+        }
+        let flags = if writable {
+            PTE_PRESENT | PTE_WRITABLE
+        } else {
+            PTE_PRESENT
+        };
+        // SAFETY: as above.
+        unsafe { core::ptr::write_volatile(leaf, paddr | flags) };
+        Ok(())
+    }
+}
+
+/// Pre-build higher-half bootstrap 4-level page tables in `boot_pt_base`
+/// mapping every `PT_LOAD` segment at `KERNEL_VIRT_BASE + seg_off` and the
+/// boot stack at `[KERNEL_BOOT_STACK_VIRT_TOP - KERNEL_STACK_SIZE, KERNEL_BOOT_STACK_VIRT_TOP)`.
+///
+/// Returns the total number of 4 KiB pages consumed from `boot_pt_base`.
+///
+/// # Safety
+///
+/// `boot_pt_base` must be a zeroed, page-aligned `BOOT_PT_ARENA_SIZE`
+/// `EfiLoaderData` allocation, identity-mapped writable.
+unsafe fn build_bootstrap_tables(
+    boot_pt_base: u64,
+    parsed: &ParsedKernel<'_>,
+    load_base: u64,
+    stack_base: u64,
+) -> Result<u64, &'static str> {
+    let mut builder = BootPtBuilder::new(boot_pt_base);
+
+    for seg in &parsed.segments[..parsed.segment_count] {
+        let rel_start = align_down(seg.p_vaddr) - parsed.policy.image_start;
+        let rel_end = align_up(seg.p_vaddr + seg.p_memsz).map_err(|_| "boot-pt-seg-overflow")?
+            - parsed.policy.image_start;
+        let writable = (seg.p_flags & PF_W) != 0;
+        let mut off = rel_start;
+        while off < rel_end {
+            let va = KERNEL_VIRT_BASE
+                .checked_add(off)
+                .ok_or("boot-pt-va-overflow")?;
+            let pa = load_base.checked_add(off).ok_or("boot-pt-pa-overflow")?;
+            // SAFETY: delegated to caller's arena invariant.
+            unsafe { builder.map_page(va, pa, writable)? };
+            off += PAGE_SIZE;
+        }
+    }
+
+    let stack_virt_bottom = KERNEL_BOOT_STACK_VIRT_TOP - KERNEL_STACK_SIZE;
+    let mut off = 0u64;
+    while off < KERNEL_STACK_SIZE {
+        let va = stack_virt_bottom + off;
+        let pa = stack_base
+            .checked_add(off)
+            .ok_or("boot-pt-stack-overflow")?;
+        // SAFETY: delegated to caller's arena invariant.
+        unsafe { builder.map_page(va, pa, true)? };
+        off += PAGE_SIZE;
+    }
+
+    Ok(builder.next_page)
 }
 
 /// Physical memory map captured into the loader arena.
@@ -727,8 +961,12 @@ struct HandoffParams {
     behavior: u32,
     image_start: u64,
     image_size: u64,
-    entry: u64,
-    stack_top: u64,
+    virtual_base: u64,
+    entry_virt: u64,
+    entry_phys: u64,
+    stack_virt_top: u64,
+    stack_phys_base: u64,
+    boot_pt_base: u64,
     image_sha256: [u8; 32],
     segments_addr: u64,
     framebuffer: Option<FramebufferInfo>,
@@ -794,25 +1032,40 @@ unsafe fn write_handoff(
                 load_address: handoff.image_start,
                 image_size: handoff.image_size,
                 image_sha256: handoff.image_sha256,
-                entry: handoff.entry,
-                entry_phys: handoff.entry,
-                stack_top: handoff.stack_top,
+                entry: handoff.entry_virt,
+                entry_phys: handoff.entry_phys,
+                stack_top: handoff.stack_virt_top,
                 stack_size: KERNEL_STACK_SIZE,
                 mapped_pages: (handoff.image_size / PAGE_SIZE + KERNEL_STACK_SIZE / PAGE_SIZE)
                     as u16,
                 reserved0: 0,
                 reserved1: 0,
                 segments: handoff.segments_addr,
-                reserved2: 0,
+                virtual_base: handoff.virtual_base,
             },
-            reserved: [0; 3],
+            stack_phys_base: handoff.stack_phys_base,
+            reserved: [0; 2],
         };
         core::ptr::write(info_ptr, info);
     }
     // SAFETY: handoff written above; `validate` bounds-checks the arrays.
-    let validation = arena_abi::validate::validate(unsafe { &*info_ptr });
+    let info_ref = unsafe { &*info_ptr };
+    let validation = arena_abi::validate::validate(info_ref);
     match validation {
         Ok(v) => {
+            // Verify the bootstrap page-table arena is also owned in `EfiLoaderData`.
+            // SAFETY: `validate` just bounds-checked `info_ref.memory_map`.
+            if !unsafe {
+                arena_abi::validate::range_is_owned(
+                    &info_ref.memory_map,
+                    handoff.boot_pt_base,
+                    BOOT_PT_ARENA_SIZE,
+                )
+            } {
+                serial::print(marker::BOOT);
+                serial::print(" stage=reject reason=preflight:boot-pt-unowned\n");
+                return false;
+            }
             serial::print(marker::BOOT);
             serial::print(" stage=handoff image=");
             serial::print(handoff.kind);

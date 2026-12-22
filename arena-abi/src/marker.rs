@@ -100,8 +100,12 @@ pub const TEST_EXIT_PREFIX: &str = "ARENAOS-KERNEL-EXIT channel=isa-debug-exit v
 /// allocator, 4-level paging, W^X/NX/guard-page fault, and kernel heap tests;
 /// entries 25..34 are the P03 dynamic frame ownership, monotonic clock,
 /// multitasking, hardware preemption, sleep/block/wake, idle residency,
-/// thread-stack guard/sync, and stress reclamation tests.
-pub const GUEST_TESTS: [&str; 34] = [
+/// thread-stack guard/sync, and stress reclamation tests; entries 34..42 are
+/// the P04 Ring 3 GDT/SYSCALL MSR, per-process address-space isolation &
+/// reclamation, syscall roundtrip, preemptive GPR/FS/GS preservation, Ring 3
+/// fault/privileged-instruction containment, adversarial syscall & multi-
+/// personality ENOSYS, and non-canonical SYSRETQ guard tests.
+pub const GUEST_TESTS: [&str; 42] = [
     "post-exit-execution",
     "handoff-magic-version-size",
     "handoff-image-identity",
@@ -136,6 +140,14 @@ pub const GUEST_TESTS: [&str; 34] = [
     "sched-idle-residency",
     "sched-stack-guard-and-sync",
     "sched-stress-reclaim-accounting",
+    "user-gdt-syscall-msr",
+    "user-aspace-isolation-reclaim",
+    "user-syscall-roundtrip",
+    "user-preempt-gpr-tls",
+    "user-fault-kernel-isolation",
+    "user-fault-priv-insn",
+    "user-syscall-adversarial-personality",
+    "user-sysret-canonical-guard",
 ];
 
 /// Test-only QEMU exit values (`isa-debug-exit` value << 1 | 1).

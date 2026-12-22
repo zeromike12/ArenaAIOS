@@ -40,6 +40,7 @@ pub mod elf;
 pub mod handoff;
 pub mod marker;
 pub mod ports;
+pub mod syscall;
 
 // `validate` is the only module permitted to use `unsafe` (raw reads of the
 // handoff's descriptor arrays, which are physical addresses). The attribute is

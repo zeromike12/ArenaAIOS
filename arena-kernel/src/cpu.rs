@@ -17,15 +17,29 @@ pub const KERNEL_CS: u16 = 0x08;
 /// Kernel 64-bit data segment selector (GDT index 2, TI=0, RPL=0).
 pub const KERNEL_DS: u16 = 0x10;
 
-/// Kernel 64-bit TSS selector (GDT index 3..4, TI=0, RPL=0).
-pub const KERNEL_TSS_SELECTOR: u16 = 0x18;
+/// User 64-bit data/stack segment selector (GDT index 3, TI=0, RPL=3).
+pub const USER_DS: u16 = 0x18 | 3;
+
+/// User 64-bit code segment selector (GDT index 4, TI=0, RPL=3).
+pub const USER_CS: u16 = 0x20 | 3;
+
+/// Kernel 64-bit TSS selector (GDT index 5..6, TI=0, RPL=0).
+pub const KERNEL_TSS_SELECTOR: u16 = 0x28;
 
 /// Number of 64-bit slots in the kernel GDT:
-/// 0 = null, 1 = kernel CS, 2 = kernel DS, 3..4 = 16-byte TSS64 descriptor.
-pub const GDT_QWORDS: usize = 5;
+/// 0 = null, 1 = kernel CS, 2 = kernel DS, 3 = user DS, 4 = user CS,
+/// 5..6 = 16-byte TSS64 descriptor.
+pub const GDT_QWORDS: usize = 7;
 
-/// GDT limit field (`size_of::<[u64; GDT_QWORDS]>() - 1 = 39 = 0x27`).
+/// GDT limit field (`size_of::<[u64; GDT_QWORDS]>() - 1 = 55 = 0x37`).
 pub const GDT_LIMIT: u16 = (GDT_QWORDS * core::mem::size_of::<u64>() - 1) as u16;
+
+/// Architectural `IA32_STAR` MSR value matching the GDT layout:
+/// * `SYSCALL` loads `CS = STAR[47:32] = 0x08` (`KERNEL_CS`),
+///   `SS = (STAR[47:32] + 8) = 0x10` (`KERNEL_DS`).
+/// * `SYSRETQ` loads `SS = (STAR[63:48] + 8) | 3 = 0x1B` (`USER_DS`),
+///   `CS = (STAR[63:48] + 16) | 3 = 0x23` (`USER_CS`).
+pub const STAR_VALUE: u64 = (0x0010u64 << 48) | ((KERNEL_CS as u64) << 32);
 
 /// 1-based IST index reserved for `#DF` (Double Fault, vector 8).
 pub const DOUBLE_FAULT_IST_INDEX: u8 = 1;
@@ -210,16 +224,59 @@ pub const fn tss64_descriptor_type(desc: [u64; 2]) -> u8 {
     ((desc[0] >> 40) & 0xf) as u8
 }
 
-/// Build the complete 5-qword kernel GDT for a TSS at `tss_base`.
+/// Build the complete 7-qword kernel GDT for a TSS at `tss_base`:
+/// null, kernel CS (`0x08`), kernel DS (`0x10`), user DS (`0x18`), user CS
+/// (`0x20`), and 16-byte TSS64 descriptor (`0x28..0x37`).
 pub const fn build_kernel_gdt(tss_base: u64) -> [u64; GDT_QWORDS] {
     let tss_desc = encode_tss64_descriptor(tss_base, Tss64::LIMIT);
     [
         0,
         encode_code64_descriptor(0),
         encode_data_descriptor(0),
+        encode_data_descriptor(3),
+        encode_code64_descriptor(3),
         tss_desc[0],
         tss_desc[1],
     ]
+}
+
+/// Per-CPU kernel scratch block addressed via `IA32_GS_BASE` / `SWAPGS`.
+///
+/// Field offsets are pinned by compile-time assertions to match `SYSCALL`
+/// entry and Ring 3 trap trampolines:
+/// * `+0x00`: `kernel_rsp0` — current thread's Ring 0 kernel stack top
+/// * `+0x08`: `user_rsp_scratch` — temporary user `RSP` save slot on `SYSCALL`
+/// * `+0x10`: `current_tid` — active thread identifier
+/// * `+0x18`: `self_addr` — canonical linear address of this `PerCpuData`
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PerCpuData {
+    /// Active thread's Ring 0 kernel stack top (synchronized with `Tss64.rsp[0]`).
+    pub kernel_rsp0: u64,
+    /// Temporary scratch slot saving user `RSP` during `SYSCALL` stack switch.
+    pub user_rsp_scratch: u64,
+    /// Active thread identifier (`0` before scheduler initialization).
+    pub current_tid: u64,
+    /// Canonical linear address of this `PerCpuData` instance.
+    pub self_addr: u64,
+}
+
+impl PerCpuData {
+    /// Zero-initialized `PerCpuData`.
+    pub const fn new() -> Self {
+        Self {
+            kernel_rsp0: 0,
+            user_rsp_scratch: 0,
+            current_tid: 0,
+            self_addr: 0,
+        }
+    }
+}
+
+impl Default for PerCpuData {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Compute a 16-byte-aligned stack top inside `[base, base + len)`.
@@ -239,6 +296,11 @@ const _: () = assert!(core::mem::size_of::<DescriptorTablePointer>() == 10);
 const _: () = assert!(core::mem::offset_of!(Tss64, rsp) == 0x04);
 const _: () = assert!(core::mem::offset_of!(Tss64, ist) == 0x24);
 const _: () = assert!(core::mem::offset_of!(Tss64, iomap_base) == 0x66);
+const _: () = assert!(core::mem::align_of::<PerCpuData>() == 64);
+const _: () = assert!(core::mem::offset_of!(PerCpuData, kernel_rsp0) == 0x00);
+const _: () = assert!(core::mem::offset_of!(PerCpuData, user_rsp_scratch) == 0x08);
+const _: () = assert!(core::mem::offset_of!(PerCpuData, current_tid) == 0x10);
+const _: () = assert!(core::mem::offset_of!(PerCpuData, self_addr) == 0x18);
 
 #[cfg(test)]
 mod tests {
@@ -259,8 +321,20 @@ mod tests {
         assert_eq!((kds >> 47) & 1, 1, "Present bit must be set");
         assert_eq!((kds >> 45) & 3, 0, "Kernel data DPL must be 0");
 
+        let uds = encode_data_descriptor(3);
+        assert_eq!(uds, 0x00cf_f200_0000_ffff);
+        assert_eq!((uds >> 47) & 1, 1, "User data Present bit must be set");
+        assert_eq!((uds >> 45) & 3, 3, "User data DPL must be 3");
+        assert_eq!((uds >> 44) & 1, 1, "User data S bit must be 1");
+        assert_eq!((uds >> 53) & 1, 0, "User data L bit must be 0");
+
         let ucs = encode_code64_descriptor(3);
+        assert_eq!(ucs, 0x00af_fa00_0000_ffff);
+        assert_eq!((ucs >> 47) & 1, 1, "User code Present bit must be set");
         assert_eq!((ucs >> 45) & 3, 3, "User code DPL must be 3");
+        assert_eq!((ucs >> 44) & 1, 1, "User code S bit must be 1");
+        assert_eq!((ucs >> 53) & 1, 1, "User code L bit must be 1");
+        assert_eq!((ucs >> 54) & 1, 0, "User code D/B bit must be 0");
     }
 
     #[test]
@@ -318,15 +392,69 @@ mod tests {
     #[test]
     fn kernel_gdt_layout_matches_selectors_and_limit() {
         let gdt = build_kernel_gdt(0x0e4f_1000);
+        assert_eq!(GDT_QWORDS, 7);
+        assert_eq!(GDT_LIMIT, 0x37);
+        assert_eq!(KERNEL_CS, 0x08);
+        assert_eq!(KERNEL_DS, 0x10);
+        assert_eq!(USER_DS, 0x1B);
+        assert_eq!(USER_CS, 0x23);
+        assert_eq!(KERNEL_TSS_SELECTOR, 0x28);
+
         assert_eq!(gdt[0], 0);
         assert_eq!(gdt[(KERNEL_CS / 8) as usize], encode_code64_descriptor(0));
         assert_eq!(gdt[(KERNEL_DS / 8) as usize], encode_data_descriptor(0));
+        assert_eq!(
+            gdt[((USER_DS & !3) / 8) as usize],
+            encode_data_descriptor(3)
+        );
+        assert_eq!(
+            gdt[((USER_CS & !3) / 8) as usize],
+            encode_code64_descriptor(3)
+        );
         let tss_idx = (KERNEL_TSS_SELECTOR / 8) as usize;
+        assert_eq!(tss_idx, 5);
         assert_eq!(
             decode_tss64_base([gdt[tss_idx], gdt[tss_idx + 1]]),
             0x0e4f_1000
         );
-        assert_eq!(GDT_LIMIT, 39);
+    }
+
+    #[test]
+    fn star_msr_selector_math_matches_syscall_and_sysretq() {
+        let syscall_base = ((STAR_VALUE >> 32) & 0xFFFF) as u16;
+        let sysret_base = ((STAR_VALUE >> 48) & 0xFFFF) as u16;
+        assert_eq!(STAR_VALUE & 0xFFFF_FFFF, 0);
+
+        // SYSCALL loads CS = STAR[47:32] & !3, SS = (STAR[47:32] + 8) & !3.
+        let syscall_cs = syscall_base & !3;
+        let syscall_ss = (syscall_base + 8) & !3;
+        assert_eq!(syscall_cs, KERNEL_CS);
+        assert_eq!(syscall_ss, KERNEL_DS);
+
+        // 64-bit SYSRETQ loads SS = (STAR[63:48] + 8) | 3, CS = (STAR[63:48] + 16) | 3.
+        let sysret_ss = (sysret_base + 8) | 3;
+        let sysret_cs = (sysret_base + 16) | 3;
+        assert_eq!(sysret_ss, USER_DS);
+        assert_eq!(sysret_cs, USER_CS);
+    }
+
+    #[test]
+    fn per_cpu_data_layout_and_default_are_pinned() {
+        assert_eq!(core::mem::align_of::<PerCpuData>(), 64);
+        assert!(core::mem::size_of::<PerCpuData>() >= 32);
+        assert_eq!(core::mem::offset_of!(PerCpuData, kernel_rsp0), 0x00);
+        assert_eq!(core::mem::offset_of!(PerCpuData, user_rsp_scratch), 0x08);
+        assert_eq!(core::mem::offset_of!(PerCpuData, current_tid), 0x10);
+        assert_eq!(core::mem::offset_of!(PerCpuData, self_addr), 0x18);
+        assert_eq!(
+            PerCpuData::default(),
+            PerCpuData {
+                kernel_rsp0: 0,
+                user_rsp_scratch: 0,
+                current_tid: 0,
+                self_addr: 0,
+            }
+        );
     }
 
     #[test]

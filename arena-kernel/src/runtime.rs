@@ -83,6 +83,10 @@ fn kernel_heartbeat_thread(_arg: u64) {
 pub fn normal_boot(info: &BootInfo) -> ! {
     init_cpu_and_interrupts();
     let mem = mm::init_memory(info);
+    // Lower-half identity mappings are gone after `init_memory`; rebind `info`
+    // to its permanent higher-half `RO + NX` mapping before any further read.
+    let info = mem.boot_info();
+    crate::syscall::init();
     if mm::heap_verify_integrity().is_err() {
         fault_fail("heap-integrity-failed");
     }
@@ -188,7 +192,7 @@ pub fn double_fault_boot(info: &BootInfo) -> ! {
 pub fn guard_page_boot(info: &BootInfo) -> ! {
     init_cpu_and_interrupts();
     let mem = mm::init_memory(info);
-    crate::test_probes::trigger_fatal_guard_page(mem.stack_guard_addr)
+    crate::test_probes::trigger_fatal_guard_page(mem.stack_guard_va)
 }
 
 /// Shared fatal path for a rejected or impossible handoff.

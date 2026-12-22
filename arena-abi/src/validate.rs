@@ -35,11 +35,11 @@
 use crate::elf::{self, MAX_DESCRIPTOR_STRIDE};
 use crate::handoff::{
     BootInfo, MemoryDescriptor, MemoryMapInfo, SegmentRecord, ABI_VERSION, BOOT_INFO_MAGIC,
-    BOOT_INFO_SIZE, FLAG_BOOT_VARIANT_VALID, MAX_MAPPED_PAGES, MAX_MEMORY_MAP_ENTRIES,
-    MIN_ACCEPTED_VERSION, SHA256_SIZE,
+    BOOT_INFO_SIZE, FLAG_BOOT_VARIANT_VALID, KERNEL_BOOT_STACK_VIRT_TOP, KERNEL_VIRT_BASE,
+    MAX_MAPPED_PAGES, MAX_MEMORY_MAP_ENTRIES, MIN_ACCEPTED_VERSION, SHA256_SIZE,
 };
 
-/// All flags defined by ABI version 1.
+/// All flags defined by ABI version 2.
 pub const KNOWN_FLAGS: u32 = FLAG_BOOT_VARIANT_VALID;
 
 /// Kernel execution behaviour requested by the loader.
@@ -308,7 +308,7 @@ fn validate_core(
     if behavior != TestBehavior::Normal && info.boot_variant != crate::BOOT_VARIANT_TEST {
         return Err(HandoffError::TestBehaviorInNormalImage);
     }
-    if info.reserved != [0; 3] || info.acpi_rsdp_present > 1 || info.framebuffer_present > 1 {
+    if info.reserved != [0; 2] || info.acpi_rsdp_present > 1 || info.framebuffer_present > 1 {
         return Err(HandoffError::BadReserved);
     }
 
@@ -425,10 +425,9 @@ fn validate_core(
         || k.load_address < elf::PAGE_SIZE
         || !k.load_address.is_multiple_of(elf::PAGE_SIZE)
         || !k.image_size.is_multiple_of(elf::PAGE_SIZE)
-        || k.entry != k.entry_phys
+        || k.virtual_base != KERNEL_VIRT_BASE
         || k.reserved0 != 0
         || k.reserved1 != 0
-        || k.reserved2 != 0
     {
         return Err(HandoffError::BadKernelImage);
     }
@@ -442,7 +441,14 @@ fn validate_core(
     {
         return Err(HandoffError::BadKernelImage);
     }
-    if k.entry < k.load_address || k.entry >= image_end {
+    if k.entry_phys < k.load_address || k.entry_phys >= image_end {
+        return Err(HandoffError::BadEntry);
+    }
+    let expected_entry = k
+        .virtual_base
+        .checked_add(k.entry_phys - k.load_address)
+        .ok_or(HandoffError::BadEntry)?;
+    if k.entry != expected_entry {
         return Err(HandoffError::BadEntry);
     }
     if k.image_sha256 == [0u8; SHA256_SIZE] {
@@ -450,24 +456,30 @@ fn validate_core(
     }
 
     // ---- stack -----------------------------------------------------------
-    let stack_bottom = k
+    let stack_phys_base = info.stack_phys_base;
+    let stack_phys_end = stack_phys_base
+        .checked_add(k.stack_size)
+        .ok_or(HandoffError::BadStack)?;
+    let _stack_virt_bottom = k
         .stack_top
         .checked_sub(k.stack_size)
         .ok_or(HandoffError::BadStack)?;
-    if k.stack_size < MIN_STACK_SIZE
+    if k.stack_top != KERNEL_BOOT_STACK_VIRT_TOP
+        || k.stack_size < MIN_STACK_SIZE
         || k.stack_size > elf::KERNEL_STACK_SIZE
-        || stack_bottom < elf::PAGE_SIZE
+        || !k.stack_size.is_multiple_of(elf::PAGE_SIZE)
         || !k.stack_top.is_multiple_of(16)
-        || !stack_bottom.is_multiple_of(elf::PAGE_SIZE)
+        || stack_phys_base < elf::PAGE_SIZE
+        || !stack_phys_base.is_multiple_of(elf::PAGE_SIZE)
         // SAFETY: descriptor bounds were validated above.
-        || !unsafe { range_is_owned(mm, stack_bottom, k.stack_size) }
+        || !unsafe { range_is_owned(mm, stack_phys_base, k.stack_size) }
     {
         return Err(HandoffError::BadStack);
     }
-    if ranges_overlap(stack_bottom, k.stack_top, k.load_address, image_end)
-        || ranges_overlap(stack_bottom, k.stack_top, mm.entries, desc_end)
+    if ranges_overlap(stack_phys_base, stack_phys_end, k.load_address, image_end)
+        || ranges_overlap(stack_phys_base, stack_phys_end, mm.entries, desc_end)
         || (test_region.is_none()
-            && ranges_overlap(stack_bottom, k.stack_top, handoff_addr, handoff_end))
+            && ranges_overlap(stack_phys_base, stack_phys_end, handoff_addr, handoff_end))
     {
         return Err(HandoffError::BadStack);
     }
@@ -497,7 +509,7 @@ fn validate_core(
     }
     if ranges_overlap(k.segments, seg_end, mm.entries, desc_end)
         || ranges_overlap(k.segments, seg_end, k.load_address, image_end)
-        || ranges_overlap(k.segments, seg_end, stack_bottom, k.stack_top)
+        || ranges_overlap(k.segments, seg_end, stack_phys_base, stack_phys_end)
         || (test_region.is_none() && ranges_overlap(k.segments, seg_end, handoff_addr, handoff_end))
     {
         return Err(HandoffError::BadSegments);
@@ -516,29 +528,40 @@ fn validate_core(
             continue;
         }
         any = true;
-        let send = s
+        let phys_end = s
+            .physical_start
+            .checked_add(s.mem_size)
+            .ok_or(HandoffError::BadSegments)?;
+        let virt_end = s
             .virtual_start
             .checked_add(s.mem_size)
             .ok_or(HandoffError::BadSegments)?;
-        if s.physical_start != s.virtual_start
+        if !s.physical_start.is_multiple_of(elf::PAGE_SIZE)
             || !s.virtual_start.is_multiple_of(elf::PAGE_SIZE)
             || !s.mem_size.is_multiple_of(elf::PAGE_SIZE)
-            || s.virtual_start < k.load_address
-            || send > image_end
+            || s.physical_start < k.load_address
+            || phys_end > image_end
             || s.reserved != 0
         {
             return Err(HandoffError::BadSegments);
         }
+        let expected_virt = k
+            .virtual_base
+            .checked_add(s.physical_start - k.load_address)
+            .ok_or(HandoffError::BadSegments)?;
+        if s.virtual_start != expected_virt {
+            return Err(HandoffError::BadSegments);
+        }
         // Loader contract: records are page-aligned and non-overlapping.
         for &(rs, re) in ranges.iter().take(ranges_n) {
-            if s.virtual_start < re && send > rs {
+            if s.physical_start < re && phys_end > rs {
                 return Err(HandoffError::BadSegments);
             }
         }
-        ranges[ranges_n] = (s.virtual_start, send);
+        ranges[ranges_n] = (s.physical_start, phys_end);
         ranges_n += 1;
-        if s.virtual_start <= k.entry && k.entry < send {
-            if s.flags & 1 == 0 {
+        if s.virtual_start <= k.entry && k.entry < virt_end {
+            if s.physical_start > k.entry_phys || k.entry_phys >= phys_end || s.flags & 1 == 0 {
                 return Err(HandoffError::BadEntry);
             }
             entry_ok = true;
