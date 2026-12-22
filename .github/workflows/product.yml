@@ -17,7 +17,7 @@
 # Security posture: contents: read, no secrets, all actions pinned to full
 # commit SHAs, official sources only (rustup + Ubuntu apt + GitHub actions).
 
-name: P03 product qualification
+name: ArenaOS product qualification
 
 on:
   workflow_dispatch:

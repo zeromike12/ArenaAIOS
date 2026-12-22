@@ -1,14 +1,13 @@
-# Project state — P04 User-Mode Isolation, Higher-Half Kernel, and Multi-Personality Syscall Foundation
+# Project state — P05 FPU/SIMD and Full Execution Context
 
 Date: 2026-12-22
-Status: READY_FOR_REVIEW (P04 User-Mode Isolation, Higher-Half Kernel, and Multi-Personality Syscall Foundation — C independent review and M acceptance pending; P05 not started)
-Accepted phase: P03 Clock, Execution, and Scheduler — **ACCEPTED** by M (authoritative mainline `main` @ `d6d34c6828da37da9c2b5c69b916ffb0ebb87b9e`, PR [#8](https://github.com/zeromike12/ArenaAIOS/pull/8) merged, tested source SHA `679ca7212f6ff56f92b10cd38f24110e3b3dff73`)
-Accepted mainline SHA: `d6d34c6828da37da9c2b5c69b916ffb0ebb87b9e`
-Candidate branch: `arena/p04-user-mode-isolation`
-Tested source SHA: `ceb8aae759ea544c764af299cef2647f4a744275` (`dirty: false`; verified via `cargo xtask accept --mode full` + `./out/phase/verify.sh` + `cargo xtask verify out/phase`)
-Proposed next phase: P05 — FPU/SIMD and Full Execution Context (only after C review and M acceptance; see `docs/P05-HANDOFF.md`)
+Status: IN_PROGRESS (P05 — FPU/SIMD and Full Execution Context + Rule 22 Mandatory QEMU Display & Terminal Screenshots)
+Accepted phase: P04 User-Mode Isolation, Higher-Half Kernel, and Multi-Personality Syscall Foundation — **ACCEPTED** by M (authoritative mainline `main` @ `4decfe99a742b0827a57802916ff320a7380f2ef`, PR [#9](https://github.com/zeromike12/ArenaAIOS/pull/9) merged, tested source SHA `ceb8aae759ea544c764af299cef2647f4a744275`, CI run [50938899357](https://github.com/zeromike12/ArenaAIOS/actions/runs/50938899357))
+Accepted mainline SHA: `4decfe99a742b0827a57802916ff320a7380f2ef`
+Active branch: `arena/p05-fpu-simd-context` (based on accepted `main` `4decfe99a742b0827a57802916ff320a7380f2ef`)
+Proposed next phase: P06 — Native Object Model, Capabilities, and IPC (only after P05 C review and M acceptance)
 
-## Summary of P04 implementation
+## Summary of accepted P04 implementation (`main` @ `4decfe9`, tested source `ceb8aae`)
 
 1. **Slice 0 — Strategic Architecture & Roadmap Alignment (`ADR-0010`, `docs/ROADMAP.md`, `ARCHITECTURE.md`, `AI-WORKSPACES.md`, `WINDOWS-PERSONALITY.md`, `AI-EXTENSIBILITY.md`):**
    - Formalized P03 acceptance at `d6d34c6` and aligned the P00–P36 roadmap around M's target vision: multi-personality core foundation (`Native`, `Linux`, `WindowsNt`) starting in P04, workspace-native multi-desktop compositor (`WorkspaceId` + Tab-switching) from P11, dedicated Windows PE32+/NT/Win32/DX11-12 track (P24–P26), AI-native multi-agent desktops and Ring 3 OS-level extensibility ("Arena Caplets", P27–P31) ahead of bare-metal physical hardware (P32–P36).

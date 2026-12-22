@@ -30,10 +30,20 @@ An agent does not require a locally installed compiler or emulator if it has acc
 - Use QEMU TCG as portable fallback. KVM if /dev/kvm works; WHPX/HVF or other backend only when configured and verified. No silent accelerator fallback. Probe support and report actual backend. If semantics differ or unsupported (e.g. specific CPU exception behavior), classify as environment gap; obtain required hardware-backed evidence rather than accepting reduced tests. No claims that host or VM performance proves bare-metal advantage.
 - Every phase includes positive and negative gates; focus on public behavior, failure paths, real device/IPC use and isolation. Keep regression coverage tied to contracts. Use pinned Linux oracle for compatible syscall tests, fixture source and binary checksums. Screenshots alone not proof: assert observed input delivery and pixel/scene change, plus semantic state where possible.
 
+## Mandatory visual & terminal screenshots (Rule 22)
+
+Every QEMU guest run (`cargo xtask run`, `test --lane guest`, `test --lane phase`, `accept`) MUST capture and preserve visual evidence under `<out>/screenshots/`:
+
+- **`screenshots/<case>-qemu-display.png`**: Captured directly from live QEMU over QMP (`-qmp unix:<tmp>,server=on,wait=off`, `screendump` converted to PNG). Mandatory (gate-failing if missing) for `run`, `n`, `q`, and `q512`, and best-effort for fast-exiting negative cases (`h`, `p`, `x0`..`x2`, `f0`..`f4`).
+- **`screenshots/<case>-terminal.png`**: Crisp rendered terminal screenshot of the raw captured COM1 serial output with case metadata and verdict banner. Mandatory for every boot case.
+- Both screenshot paths and SHA-256 digests (`display_screenshot_path`, `display_screenshot_sha256`, `terminal_screenshot_path`, `terminal_screenshot_sha256`) are recorded in per-case receipts and `summary.json`, and hashed into `artifact-hashes.sha256`.
+- Screenshots supplement—never replace—structured serial/exit assertions. Agents MUST visually inspect and analyze the captured PNGs and present them to M with every run report.
+
 ## Required receipt schema (JSON or equivalent structured artifact)
 
-`schema_version`, `phase`, `commit_sha`, `dirty`, `build_profile`, `toolchain`, `runner_version`, `host_os`, `host_cpu`, `qemu_version`, `backend_requested`, `backend_actual`, `machine_cpu_devices`, `firmware_sha256`, `artifact_hashes`, `commands`, `start_utc`, `duration_ms`, `cases[{id,status,duration_ms,log_path}]`, `overall`, `log_paths`, `budget_violations`, `environment_gaps`. Preserve raw logs and store relative paths; secrets redacted explicitly, never tamper with results. Status allowed PASS/FAIL/TIMEOUT/BLOCKED/NOT_RUN; only required PASS counts. Record candidate SHA before build; final tested source must match it; metadata-only reporting commits may follow with clear diff and link to tested SHA, then review final tree.
+`schema_version`, `phase`, `commit_sha`, `dirty`, `build_profile`, `toolchain`, `runner_version`, `host_os`, `host_cpu`, `qemu_version`, `backend_requested`, `backend_actual`, `machine_cpu_devices`, `firmware_sha256`, `artifact_hashes`, `commands`, `start_utc`, `duration_ms`, `cases[{id,status,duration_ms,log_path,display_screenshot_path,display_screenshot_sha256,terminal_screenshot_path,terminal_screenshot_sha256}]`, `overall`, `log_paths`, `budget_violations`, `environment_gaps`. Preserve raw logs and screenshots and store relative paths; secrets redacted explicitly, never tamper with results. Status allowed PASS/FAIL/TIMEOUT/BLOCKED/NOT_RUN; only required PASS counts. Record candidate SHA before build; final tested source must match it; metadata-only reporting commits may follow with clear diff and link to tested SHA, then review final tree.
 
 ## Acceptance and performance
 
 C reruns targeted verification in an independent environment when available; otherwise reports what was only inspected, and M arranges required external runs. Required physical/backend-specific evidence must actually exist. For Linux performance compare equivalent functionality, CPU/memory, backend, kernel/compiler versions and conditions; measure sample distribution, cold/warm, I/O configuration, errors and security policies. Report reproducible workloads, not only fastest run. Establish baseline early and report regressions; choose thresholds with M before optimizing.
+

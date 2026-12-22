@@ -37,3 +37,8 @@ Normative after M approves baseline. MUST means mandatory. M = project director 
 ## Engineering environment
 
 21. An agent does not require a locally installed compiler or emulator if it has access to an approved remote environment capable of producing genuine build and guest execution evidence. The approved environment is the GitHub Actions qualification workflow (`.github/workflows/qualification.yml`), provisioned by `tools/bootstrap.sh` and inspected by `tools/doctor.sh` (see `docs/BUILD-ENVIRONMENT.md`). Environment diagnosis must be bounded: run `tools/doctor.sh`, then use the established infrastructure rather than repeatedly searching for alternative toolchain sources. All testing integrity and acceptance requirements in this constitution remain in effect for remote evidence; remote execution does not weaken receipts, negative cases, raw logs, hashes or budgets, and a written workflow without an executed run is not evidence.
+
+## Visual evidence and screenshots
+
+22. Every QEMU guest run (`run`, `guest`, `phase`, `accept`) MUST capture and preserve visual screenshots in `screenshots/`: a real QEMU framebuffer screenshot via QMP `screendump` (`screenshots/<case>-qemu-display.png`, mandatory for `run`, `n`, `q`, and `q512`, and best-effort for fast-exiting negative cases) AND a rendered terminal screenshot of the raw captured serial console (`screenshots/<case>-terminal.png` for every boot case), hashed into `artifact-hashes.sha256` and recorded in `summary.json` and per-case receipts. Before reporting run completion to M, the engineering agent MUST inspect the captured PNGs visually, analyze what is shown in both the QEMU display window and the terminal window, and display those screenshots directly to M in the review/walkthrough artifact.
+
