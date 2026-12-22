@@ -25,6 +25,7 @@
 
 pub mod clock;
 pub mod cpu;
+pub mod fpu_model;
 pub mod heap;
 pub mod idt;
 pub mod paging;

@@ -2109,14 +2109,14 @@ fn sched_stack_guard_and_sync(suite: &mut Suite) {
         mm::heap_verify_integrity(),
         Ok(s) if s.live_allocations == 0 && s.used_bytes == 0 && s.block_count == 1
     );
-    let fpu_trapped = arch::fpu_trap_enabled();
+    let fpu_ctrl_ok = crate::fpu_model::verify_fpu_control_regs(arch::read_cr0(), arch::read_cr4());
 
     serial::print("# sched-sync guard=");
     serial::print_u64(guard_ok as u64);
     serial::kv(" nested_if", nested_if_ok as u64);
     serial::kv(" lock_count", final_count);
     serial::kv(" heap_clean", heap_clean as u64);
-    serial::kv(" cr0_ts", fpu_trapped as u64);
+    serial::kv(" fpu_ctrl", fpu_ctrl_ok as u64);
     serial::print("\n");
 
     let ok = guard_ok
@@ -2126,12 +2126,12 @@ fn sched_stack_guard_and_sync(suite: &mut Suite) {
         && final_count == 300
         && SYNC_HEAP_OK.load(Ordering::Acquire) == 1
         && heap_clean
-        && fpu_trapped
+        && fpu_ctrl_ok
         && sched::stats().live_threads == 2;
     suite.check(
         ok,
         if ok {
-            "thread-guard-pf-irq-sync-heap-and-cr0ts-verified"
+            "thread-guard-pf-irq-sync-heap-and-fpu-ctrl-verified"
         } else {
             "guard-or-sync-check-failed"
         },

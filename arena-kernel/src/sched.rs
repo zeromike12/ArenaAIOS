@@ -22,6 +22,8 @@ use crate::arch;
 use crate::clock;
 use crate::context;
 use crate::cpu_tables;
+use crate::fpu;
+use crate::fpu_model::FxSaveArea;
 use crate::mm;
 use crate::paging::PTE_ADDR_MASK;
 use crate::runtime;
@@ -55,11 +57,24 @@ pub enum SpawnError {
 /// `arena_switch_context`.
 struct SavedRspTable(UnsafeCell<[u64; MAX_THREADS]>);
 
-// SAFETY: P03 is strictly single-CPU (`-smp 1`); every read/write to
+// SAFETY: P03–P05 are strictly single-CPU (`-smp 1`); every read/write to
 // `SAVED_RSPS` occurs with `IF = 0` inside scheduler setup or `execute_switch`.
 unsafe impl Sync for SavedRspTable {}
 
 static SAVED_RSPS: SavedRspTable = SavedRspTable(UnsafeCell::new([0u64; MAX_THREADS]));
+
+/// Separate per-slot 16-byte-aligned 512-byte `FXSAVE64` state areas (32 KiB)
+/// accessed strictly with interrupts masked (`IF = 0`) outside `SCHED` (ADR-0012).
+#[repr(C, align(16))]
+struct FpuStateTable(UnsafeCell<[FxSaveArea; MAX_THREADS]>);
+
+// SAFETY: Single-CPU (`-smp 1`); every read/write/fxsave/fxrstor occurs with
+// `IF = 0` inside `sched::init`, `spawn_user`, `execute_switch`, or
+// `arena_user_thread_entry_rust`.
+unsafe impl Sync for FpuStateTable {}
+
+static FPU_STATES: FpuStateTable =
+    FpuStateTable(UnsafeCell::new([FxSaveArea::clean_default(); MAX_THREADS]));
 
 /// Single-CPU scheduler state lock (`forbid_in_irq = false` because timer IRQ
 /// advances deadlines/slices, while strictly forbidding any `mm`/heap access
@@ -118,6 +133,25 @@ fn saved_rsp_ptr(slot: usize) -> *mut u64 {
     unsafe { (SAVED_RSPS.0.get() as *mut u64).add(slot) }
 }
 
+/// Mutable pointer to `FPU_STATES[slot]` (`IF = 0`, single-CPU).
+#[inline]
+unsafe fn fpu_slot_mut(slot: usize) -> &'static mut FxSaveArea {
+    debug_assert!(slot < MAX_THREADS);
+    debug_assert!(!arch::interrupts_enabled());
+    // SAFETY: single-CPU, `IF = 0`, `slot < MAX_THREADS`, non-reentrant access.
+    unsafe { &mut (&mut *FPU_STATES.0.get())[slot] }
+}
+
+/// Scrub `FPU_STATES[slot]` to clean architectural defaults (`FCW = 0x037F`,
+/// `MXCSR = 0x1F80`, zeroed `ST0..7`/`XMM0..15`).
+#[inline]
+unsafe fn reset_fpu_slot(slot: usize) {
+    // SAFETY: delegated to caller's single-CPU `IF = 0` invariant.
+    unsafe {
+        *fpu_slot_mut(slot) = FxSaveArea::clean_default();
+    }
+}
+
 /// Populate the initial [`SwitchFrame`] at the top of an exclusively owned,
 /// newly allocated [`GuardedStack`], returning the initial `RSP`.
 fn prepare_initial_stack(stack: GuardedStack, entry: fn(u64), arg: u64) -> u64 {
@@ -155,8 +189,8 @@ fn prepare_initial_user_stack(stack: GuardedStack) -> u64 {
     init_rsp
 }
 
-/// Perform the low-level context switch for `plan`, updating `TSS.RSP0`,
-/// `PER_CPU.current_tid`, `CR3` (when switching address spaces),
+/// Perform the low-level context switch for `plan`, updating eager per-thread
+/// `FXSAVE64`/`FXRSTOR64` state, `TSS.RSP0`, `PER_CPU.current_tid`, `CR3`,
 /// `IA32_FS_BASE`, and `IA32_KERNEL_GS_BASE` before switching kernel stacks.
 ///
 /// # Safety
@@ -171,6 +205,35 @@ unsafe fn execute_switch(plan: SwitchPlan) {
     let new_rsp = unsafe { read_saved_rsp(plan.next_slot) };
     if new_rsp == 0 {
         runtime::fault_fail("sched-null-target-rsp");
+    }
+
+    // 0. Eager per-thread FPU/SIMD context isolation (P05, ADR-0012):
+    //    - Save live x87/SSE2/MXCSR state for outgoing live User threads.
+    //    - Scrub save slot + hardware registers for exiting User threads so zero
+    //      stale vector secrets survive in memory or live registers.
+    //    - Restore incoming User thread's saved x87/SSE2/MXCSR state.
+    if plan.prev_is_user {
+        if plan.prev_exiting {
+            // SAFETY: `IF = 0`, single-CPU, FPU initialized.
+            unsafe {
+                reset_fpu_slot(plan.prev_slot);
+                if !plan.next_is_user {
+                    fpu::load_clean_default();
+                }
+            }
+        } else {
+            // SAFETY: `IF = 0`, single-CPU, FPU initialized, exclusive slot access.
+            unsafe {
+                fpu::save(fpu_slot_mut(plan.prev_slot));
+            }
+        }
+    }
+    if plan.next_is_user {
+        // SAFETY: `IF = 0`, single-CPU, FPU initialized, `FPU_STATES[next_slot]`
+        // holds either `clean_default()` or a previously saved valid image.
+        unsafe {
+            fpu::restore(fpu_slot_mut(plan.next_slot));
+        }
     }
 
     // 1. Update TSS.RSP0 and PER_CPU.kernel_rsp0 to incoming thread's kernel stack top.
@@ -201,16 +264,19 @@ unsafe fn execute_switch(plan: SwitchPlan) {
     }
 }
 
-/// Initialize the preemptive single-CPU scheduler, registering the bootstrap
-/// execution context (slot 0) and spawning the dedicated idle thread (slot 1)
-/// on its own guarded kernel stack.
-///
-/// Also enables hardware `CR0.TS = 1` trapping so any accidental FPU/SIMD
-/// instruction raises `#NM` instead of corrupting unpreserved vector state
-/// before P05.
+/// Initialize the preemptive single-CPU scheduler, hardware FPU/SIMD
+/// (`x87 + SSE2`, eager `FXSAVE64`/`FXRSTOR64`), bootstrap context (slot 0),
+/// and dedicated idle thread (slot 1) on its own guarded kernel stack.
 pub fn init(info: &BootInfo) -> (ThreadId, ThreadId) {
-    // Enforce P03 FPU/SIMD prohibition in hardware before any thread switches.
-    arch::enable_fpu_trap();
+    // Initialize x87 + SSE2 hardware baseline with `IF = 0` (P05, ADR-0012).
+    {
+        let _irq = IrqGuard::enter();
+        let _ = fpu::init();
+        for slot in 0..MAX_THREADS {
+            // SAFETY: `IF = 0`, single-CPU initialization before any thread runs.
+            unsafe { reset_fpu_slot(slot) };
+        }
+    }
 
     let kernel_cr3 = mm::kernel_cr3();
     let boot_stack_top = info.kernel.stack_top;
@@ -304,7 +370,10 @@ pub fn spawn_user(spec: UserThreadConfig) -> Result<ThreadId, SchedError> {
         match sched.spawn_user(stack, spec) {
             Ok((slot, tid)) => {
                 // SAFETY: `SCHED` lock masks interrupts (`IF = 0`).
-                unsafe { write_saved_rsp(slot, init_rsp) };
+                unsafe {
+                    write_saved_rsp(slot, init_rsp);
+                    reset_fpu_slot(slot);
+                }
                 Ok(tid)
             }
             Err(e) => Err(e),
@@ -368,18 +437,22 @@ pub unsafe extern "C" fn arena_user_thread_entry_rust() -> ! {
     }
     sync::assert_can_switch();
 
-    let (cfg, kernel_rsp0) = {
+    let (slot, cfg, kernel_rsp0) = {
         let sched = SCHED.lock();
-        sched
+        let slot = sched.current_slot();
+        let (cfg, kernel_rsp0) = sched
             .current_user_launch()
-            .unwrap_or_else(|| runtime::fault_fail("user-entry-not-user-thread"))
+            .unwrap_or_else(|| runtime::fault_fail("user-entry-not-user-thread"));
+        (slot, cfg, kernel_rsp0)
     };
 
     // Re-verify hardware state while still `IF = 0` and zero locks held.
     cpu_tables::set_kernel_rsp0(kernel_rsp0);
     // SAFETY: `IF = 0`, zero locks held, validated canonical lower-half user
-    // entry/stack/FS_BASE/GS_BASE and user PML4 `cfg.cr3_phys`.
+    // entry/stack/FS_BASE/GS_BASE, user PML4 `cfg.cr3_phys`, and clean
+    // architectural default `FxSaveArea` in `FPU_STATES[slot]`.
     unsafe {
+        fpu::restore(fpu_slot_mut(slot));
         if (arch::read_cr3() & PTE_ADDR_MASK) != cfg.cr3_phys {
             arch::write_cr3(cfg.cr3_phys);
         }

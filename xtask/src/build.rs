@@ -504,8 +504,33 @@ fn check_kernel_disassembly(objdump_stdout: &str) -> Result<usize, String> {
         "fdiv",
     ];
 
+    // P05 (ADR-0012): ONLY the three dedicated audited assembly stubs in
+    // `arena-kernel/src/fpu.rs` may execute `fxsave64`/`fxrstor64`/`fninit`/
+    // `ldmxcsr`/`stmxcsr`. Every other function in Ring 0 kernel `.text` MUST
+    // remain strictly soft-float with zero FPU/MMX/SSE/AVX instructions or
+    // registers, and zero negative `%rsp` red-zone accesses anywhere.
+    const AUDITED_FPU_FUNCS: &[&str] =
+        &["arena_fpu_init_hw", "arena_fpu_fxsave", "arena_fpu_fxrstor"];
+    const AUDITED_FPU_MNEMONICS: &[&str] = &[
+        "fxsave",
+        "fxsave64",
+        "fxrstor",
+        "fxrstor64",
+        "fninit",
+        "ldmxcsr",
+        "stmxcsr",
+    ];
+
     let mut insn_count = 0usize;
+    let mut current_func = "";
     for raw_line in objdump_stdout.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.ends_with(">:") {
+            if let Some(start) = trimmed.rfind('<') {
+                current_func = &trimmed[start + 1..trimmed.len() - 2];
+            }
+            continue;
+        }
         let Some((addr_part, rest)) = raw_line.split_once('\t') else {
             continue;
         };
@@ -528,22 +553,26 @@ fn check_kernel_disassembly(objdump_stdout: &str) -> Result<usize, String> {
         let operands_lower = operands.to_ascii_lowercase();
 
         if FORBIDDEN_MNEMONICS.contains(&mnemonic_lower.as_str()) {
-            return Err(format!(
-                "forbidden FPU/SIMD instruction `{code}` at {}",
-                addr_part.trim()
-            ));
+            let allowed = AUDITED_FPU_FUNCS.contains(&current_func)
+                && AUDITED_FPU_MNEMONICS.contains(&mnemonic_lower.as_str());
+            if !allowed {
+                return Err(format!(
+                    "forbidden FPU/SIMD instruction `{code}` in <{current_func}> at {}",
+                    addr_part.trim()
+                ));
+            }
         }
         for reg in FORBIDDEN_REGS {
             if operands_lower.contains(reg) {
                 return Err(format!(
-                    "forbidden FPU/SIMD register `{reg}` in `{code}` at {}",
+                    "forbidden FPU/SIMD register `{reg}` in `{code}` in <{current_func}> at {}",
                     addr_part.trim()
                 ));
             }
         }
         if has_negative_rsp_offset(&operands_lower) {
             return Err(format!(
-                "forbidden red-zone negative %rsp access `{code}` at {}",
+                "forbidden red-zone negative %rsp access `{code}` in <{current_func}> at {}",
                 addr_part.trim()
             ));
         }
@@ -837,5 +866,45 @@ Relocation section '.rela.plt' at offset 0x4000 contains 1 entry:
 
         let empty = "0000000000001000 <_start>:\n";
         assert!(check_kernel_disassembly(empty).is_err());
+    }
+
+    #[test]
+    fn disassembly_audit_allows_only_audited_fpu_stubs() {
+        let audited = "\
+0000000000002000 <arena_fpu_init_hw>:
+    2000:\tfninit
+    2002:\tsub    $0x8,%rsp
+    2006:\tmov    %edi,(%rsp)
+    2009:\tldmxcsr (%rsp)
+    200c:\tadd    $0x8,%rsp
+    2010:\tret
+0000000000002020 <arena_fpu_fxsave>:
+    2020:\tfxsave64 (%rdi)
+    2024:\tret
+0000000000002030 <arena_fpu_fxrstor>:
+    2030:\tfxrstor64 (%rdi)
+    2034:\tret
+";
+        assert_eq!(check_kernel_disassembly(audited).expect("audited ok"), 10);
+
+        // Same instruction outside the allowlisted symbols MUST fail.
+        let leaked = "\
+0000000000003000 <kernel_main>:
+    3000:\tfxsave64 (%rdi)
+    3004:\tret
+";
+        assert!(check_kernel_disassembly(leaked)
+            .expect_err("must reject fxsave64 in kernel_main")
+            .contains("kernel_main"));
+
+        // Even inside an allowlisted symbol, direct %xmm use MUST fail.
+        let bad_reg = "\
+0000000000002020 <arena_fpu_fxsave>:
+    2020:\tmovaps %xmm0,(%rdi)
+    2023:\tret
+";
+        assert!(check_kernel_disassembly(bad_reg)
+            .expect_err("must reject %xmm even in arena_fpu_fxsave")
+            .contains("%xmm"));
     }
 }

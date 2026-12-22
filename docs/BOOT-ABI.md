@@ -107,10 +107,10 @@ qualification builds) the loader executes:
 `kernel.entry_phys == load_address + e_entry_off` and
 `kernel.entry == KERNEL_VIRT_BASE + e_entry_off`.
 `_start` (`arena-kernel/src/entry.rs`) then executes `cli`, `cld`, aligns
-`rsp` to 16 bytes, subtracts 8 and calls `kernel_main(rdi)` under the System V
-AMD64 convention used by `x86_64-unknown-none`. Result: at `kernel_main` the
-callee sees `rsp % 16 == 8`, the standard SysV frame, with the handoff pointer
-as its first argument.
+`rsp` to 16 bytes (`and rsp, -16`), and calls `kernel_main(rdi)` under the
+System V AMD64 convention used by `x86_64-unknown-none`. Because `call` pushes
+an 8-byte return address, `kernel_main` enters with exact SysV alignment
+`rsp % 16 == 8`, with the handoff pointer as its first argument.
 
 ## 4. `BootInfo` (version 2)
 

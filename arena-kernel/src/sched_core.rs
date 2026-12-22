@@ -426,6 +426,12 @@ pub struct SwitchPlan {
     pub next_fs_base: u64,
     /// Incoming thread's user `IA32_GS_BASE` (loaded into `IA32_KERNEL_GS_BASE`).
     pub next_gs_base: u64,
+    /// True when the outgoing thread runs in Ring 3 (`ThreadMode::User`).
+    pub prev_is_user: bool,
+    /// True when the incoming thread runs in Ring 3 (`ThreadMode::User`).
+    pub next_is_user: bool,
+    /// True when the outgoing thread has exited/faulted and will never resume.
+    pub prev_exiting: bool,
 }
 
 /// Scheduler runtime accounting snapshot.
@@ -1224,6 +1230,9 @@ impl SchedulerCore {
             next_cr3: self.threads[next].cr3_phys,
             next_fs_base: self.threads[next].fs_base,
             next_gs_base: self.threads[next].gs_base,
+            prev_is_user: matches!(self.threads[prev].mode, ThreadMode::User),
+            next_is_user: matches!(self.threads[next].mode, ThreadMode::User),
+            prev_exiting: matches!(self.threads[prev].state, ThreadState::Exited),
         }
     }
 }
