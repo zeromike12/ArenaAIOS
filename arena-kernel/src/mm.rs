@@ -1694,6 +1694,182 @@ pub fn map_user_page(
     })
 }
 
+/// Allocate one zero-filled 4 KiB managed physical frame for production kernel
+/// objects (e.g. `Vmo`, P06).
+pub fn alloc_frame_runtime() -> Result<u64, FrameError> {
+    with_mm(|mm| mm.alloc_zeroed_frame_inner())
+}
+
+/// Zero and release an unmapped managed 4 KiB physical frame owned by a kernel
+/// object (e.g. `Vmo` teardown, P06).
+///
+/// Fails closed if the frame still has any dynamic mapping (`FrameStillMapped`).
+pub fn free_frame_runtime(phys: u64) -> Result<(), FrameError> {
+    with_mm(|mm| {
+        let phys_offset = mm.phys_to_access(0);
+        // SAFETY: exclusive `with_mm` critical section.
+        let bitmap = unsafe { mm.bitmap_mut() };
+        let tracker = mm.tracker.as_mut().ok_or(FrameError::ReservedFrame)?;
+        if tracker.frame_state(bitmap, phys) != FrameState::Allocated {
+            return Err(FrameError::InvalidFree);
+        }
+        if tracker.frame_map_state(bitmap, phys) != Some(FrameMapState::Unmapped) {
+            return Err(FrameError::FrameStillMapped);
+        }
+        let dst = (phys_offset + phys) as *mut u8;
+        // SAFETY: `phys` is an exclusively allocated, unmapped managed frame
+        // mapped `RW + NX` via HHDM; zeroing before free enforces AGENTS.md #8.
+        unsafe {
+            core::ptr::write_bytes(dst, 0, PAGE_SIZE as usize);
+        }
+        tracker.free_frame(bitmap, phys)
+    })
+}
+
+/// Map a shared `Vmo` physical frame `paddr` at user virtual address `vaddr`
+/// inside user address space `id` with `perms`, enforcing global W^X across all
+/// aliases via [`PageTableRoot::map_shared_page`].
+pub fn map_user_shared_page(
+    id: AddressSpaceId,
+    vaddr: u64,
+    paddr: u64,
+    perms: PagePerms,
+) -> Result<(), MapError> {
+    validate_user_map_args(vaddr, perms)?;
+    with_mm(|mm| {
+        if !mm.initialized {
+            return Err(MapError::NotMapped);
+        }
+        let gen = id.generation();
+        let slot_idx = id.slot();
+        if gen == 0 || slot_idx >= MAX_ADDRESS_SPACES {
+            return Err(MapError::NotMapped);
+        }
+        let phys_offset = mm.phys_to_access(0);
+        // SAFETY: exclusive `with_mm` critical section.
+        let bitmap = unsafe { mm.bitmap_mut() };
+        let tracker = mm.tracker.as_mut().ok_or(MapError::OutOfMemory)?;
+        let slot = &mut mm.address_spaces[slot_idx];
+        if slot.generation != gen {
+            return Err(MapError::NotMapped);
+        }
+        let user_root = slot.root.as_mut().ok_or(MapError::NotMapped)?;
+        let target_cr3 = user_root.pml4_phys();
+        let mut table_mem = KernelTableMem {
+            tracker,
+            bitmap,
+            phys_offset,
+        };
+        let inv = user_root.map_shared_page(&mut table_mem, vaddr, paddr, perms)?;
+        flush_user_tlb(target_cr3, inv);
+        Ok(())
+    })
+}
+
+/// Unmap one user page `vaddr` from user address space `id` WITHOUT freeing the
+/// underlying physical frame (used by `Vmo` unmap and process teardown before
+/// `destroy_user_address_space`).
+pub fn unmap_user_page(id: AddressSpaceId, vaddr: u64) -> Result<u64, MapError> {
+    if vaddr < USER_VA_MIN || vaddr >= USER_VA_MAX_EXCLUSIVE {
+        return Err(MapError::UserMappingInHigherHalf);
+    }
+    with_mm(|mm| {
+        if !mm.initialized {
+            return Err(MapError::NotMapped);
+        }
+        let gen = id.generation();
+        let slot_idx = id.slot();
+        if gen == 0 || slot_idx >= MAX_ADDRESS_SPACES {
+            return Err(MapError::NotMapped);
+        }
+        let phys_offset = mm.phys_to_access(0);
+        // SAFETY: exclusive `with_mm` critical section.
+        let bitmap = unsafe { mm.bitmap_mut() };
+        let tracker = mm.tracker.as_mut().ok_or(MapError::OutOfMemory)?;
+        let slot = &mut mm.address_spaces[slot_idx];
+        if slot.generation != gen {
+            return Err(MapError::NotMapped);
+        }
+        let user_root = slot.root.as_mut().ok_or(MapError::NotMapped)?;
+        let target_cr3 = user_root.pml4_phys();
+        let mut table_mem = KernelTableMem {
+            tracker,
+            bitmap,
+            phys_offset,
+        };
+        let (paddr, inv) = user_root.unmap_page(&mut table_mem, vaddr)?;
+        flush_user_tlb(target_cr3, inv);
+        Ok(paddr)
+    })
+}
+
+/// Copy `dst.len()` bytes starting at `offset` inside a managed allocated frame
+/// `paddr` via HHDM.
+pub fn read_frame_bytes(paddr: u64, offset: usize, dst: &mut [u8]) -> Result<(), MapError> {
+    if offset.saturating_add(dst.len()) > PAGE_SIZE as usize {
+        return Err(MapError::RangeOverflow);
+    }
+    with_mm(|mm| {
+        if !mm.initialized {
+            return Err(MapError::NotMapped);
+        }
+        let phys_offset = mm.phys_to_access(0);
+        // SAFETY: exclusive `with_mm` critical section.
+        let bitmap = unsafe { mm.bitmap() };
+        let tracker = mm.tracker.as_ref().ok_or(MapError::NotMapped)?;
+        if tracker.frame_state(bitmap, paddr) != FrameState::Allocated {
+            return Err(MapError::UnownedFrame);
+        }
+        let src = (phys_offset + paddr + offset as u64) as *const u8;
+        // SAFETY: `paddr` is a verified allocated frame mapped readable via HHDM;
+        // `offset + dst.len() <= PAGE_SIZE`; `dst` is a disjoint kernel buffer.
+        unsafe {
+            core::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), dst.len());
+        }
+        Ok(())
+    })
+}
+
+/// Copy `src.len()` bytes starting at `offset` into a managed allocated frame
+/// `paddr` via HHDM.
+///
+/// Fails closed with [`MapError::AliasWxConflict`] if `paddr` is currently
+/// mapped `Protected(_)` (e.g. `USER_RX`) or `Infrastructure`, guaranteeing
+/// `SYS_VMO_WRITE` can never modify executable pages via HHDM.
+pub fn write_frame_bytes(paddr: u64, offset: usize, src: &[u8]) -> Result<(), MapError> {
+    if offset.saturating_add(src.len()) > PAGE_SIZE as usize {
+        return Err(MapError::RangeOverflow);
+    }
+    with_mm(|mm| {
+        if !mm.initialized {
+            return Err(MapError::NotMapped);
+        }
+        let phys_offset = mm.phys_to_access(0);
+        // SAFETY: exclusive `with_mm` critical section.
+        let bitmap = unsafe { mm.bitmap() };
+        let tracker = mm.tracker.as_ref().ok_or(MapError::NotMapped)?;
+        if tracker.frame_state(bitmap, paddr) != FrameState::Allocated {
+            return Err(MapError::UnownedFrame);
+        }
+        match tracker.frame_map_state(bitmap, paddr) {
+            Some(
+                FrameMapState::Unmapped | FrameMapState::SharedRw(_) | FrameMapState::ExclusiveRw,
+            ) => {}
+            Some(FrameMapState::Protected(_)) => return Err(MapError::AliasWxConflict),
+            Some(FrameMapState::Infrastructure) => return Err(MapError::InfrastructureFrame),
+            None => return Err(MapError::UnownedFrame),
+        }
+        let dst = (phys_offset + paddr + offset as u64) as *mut u8;
+        // SAFETY: `paddr` is a verified allocated frame whose HHDM mapping is
+        // `RW + NX` (not `Protected`); `offset + src.len() <= PAGE_SIZE`; `src`
+        // is a disjoint kernel buffer.
+        unsafe {
+            core::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len());
+        }
+        Ok(())
+    })
+}
+
 /// Allocate a zero-filled 4 KiB managed physical frame, optionally copy
 /// `initial_data` (`len <= 4096`) into it via HHDM while `RW + NX`, and map it
 /// at `vaddr` in user address space `id` with `perms`.
