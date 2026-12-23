@@ -54,6 +54,7 @@ mod context;
 mod cpu_tables;
 mod fpu;
 mod mm;
+mod objects;
 mod sched;
 mod serial;
 mod sync;
@@ -75,8 +76,8 @@ mod runtime;
 // Pure modules live in the library target so host tests can reach them
 // without linking a freestanding binary.
 pub use arena_kernel::{
-    clock, cpu, fpu_model, heap, idt, paging, phys, pic_pit, sched_core, sha256, stack, sync_model,
-    variant,
+    cap_model, clock, cpu, fpu_model, heap, idt, paging, phys, pic_pit, sched_core, sha256, stack,
+    sync_model, variant,
 };
 
 use arena_abi::handoff::BootInfo;

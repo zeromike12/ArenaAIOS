@@ -111,7 +111,7 @@ pub fn rustc_version(repo: &Path) -> Option<String> {
 pub fn inspect(repo: &Path) -> Doctor {
     let mut d = Doctor::default();
     d.fact("doctor_schema", "2");
-    d.fact("phase", "P05");
+    d.fact("phase", "P06");
     d.fact("product", "ArenaOS");
     d.fact("doctor_utc", sys::utc_now());
     let head = sys::run("git", &["rev-parse", "HEAD"], Some(repo), &[]);

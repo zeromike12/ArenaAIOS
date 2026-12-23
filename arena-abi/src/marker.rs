@@ -107,8 +107,11 @@ pub const TEST_EXIT_PREFIX: &str = "ARENAOS-KERNEL-EXIT channel=isa-debug-exit v
 /// personality ENOSYS, and non-canonical SYSRETQ guard tests; entries 42..47
 /// are the P05 FPU/SIMD policy & control-register, concurrent Ring 3 preemptive
 /// XMM/MXCSR/x87 isolation, zero-leak thread-reuse cleanliness, Ring 3 #XM/#MF
-/// exception containment, and AVX-gated #UD tests.
-pub const GUEST_TESTS: [&str; 47] = [
+/// exception containment, and AVX-gated #UD tests; entries 47..53 are the P06
+/// capability handle/rights/stale-handle, shared VMO & global W^X, bounded
+/// channel IPC & peer-exit, WaitSet timed/multiplexed blocking, Job/WorkspaceId
+/// quota & kill, and adversarial capability syscall / foreign personality tests.
+pub const GUEST_TESTS: [&str; 53] = [
     "post-exit-execution",
     "handoff-magic-version-size",
     "handoff-image-identity",
@@ -156,6 +159,12 @@ pub const GUEST_TESTS: [&str; 47] = [
     "fpu-ring3-reuse-clean-state",
     "fpu-ring3-fp-fault-containment",
     "fpu-ring3-avx-gated-ud",
+    "cap-handle-rights-and-stale",
+    "cap-vmo-shared-map-and-wx",
+    "cap-channel-ipc-and-peer-exit",
+    "cap-waitset-multiplex-and-timeout",
+    "cap-job-workspace-quota-and-kill",
+    "cap-syscall-adversarial-and-personality",
 ];
 
 /// Test-only QEMU exit values (`isa-debug-exit` value << 1 | 1).

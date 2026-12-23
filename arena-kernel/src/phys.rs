@@ -210,8 +210,16 @@ impl FrameError {
 }
 
 /// Maximum number of simultaneous protected (`RO` or `RX`) non-HHDM virtual
-/// mappings permitted for one managed physical frame (`1..=253`).
-pub const MAX_PROTECTED_ALIASES: u8 = 253;
+/// mappings permitted for one managed physical frame (`1..=126`).
+pub const MAX_PROTECTED_ALIASES: u8 = 126;
+
+/// Maximum number of simultaneous shared non-executable (`USER_RW`/`USER_RO`)
+/// VMO mappings permitted for one managed physical frame (`1..=126`).
+pub const MAX_SHARED_RW_ALIASES: u8 = 126;
+
+/// Base wire offset for [`FrameMapState::SharedRw`] (`0x80..=0xFD` encodes
+/// `1..=126` shared non-executable VMO mappings).
+const FRAME_MAP_STATE_SHARED_RW_BASE: u8 = 0x7F;
 
 /// Wire encoding for [`FrameMapState::Infrastructure`] (active kernel
 /// page-table frames owned by paging infrastructure).
@@ -229,6 +237,11 @@ pub enum FrameMapState {
     /// this frame; no other non-HHDM mapping (neither writable nor protected)
     /// is permitted.
     ExclusiveRw,
+    /// `count` (`1..=MAX_SHARED_RW_ALIASES`) live non-executable VMO mappings
+    /// (`USER_RW` and/or `USER_RO`, strictly `NX = 1`) reference this frame;
+    /// no executable (`RX`) or `ExclusiveRw` mapping is permitted until `count`
+    /// reaches 0.
+    SharedRw(u8),
     /// `count` (`1..=MAX_PROTECTED_ALIASES`) live non-HHDM protected (`RO` or
     /// `RX`) mappings reference this frame; its HHDM slot MUST remain `RO + NX`
     /// and no writable mapping is permitted until `count` reaches 0.
@@ -245,6 +258,7 @@ impl FrameMapState {
         match self {
             FrameMapState::Unmapped => 0,
             FrameMapState::Protected(n) => n,
+            FrameMapState::SharedRw(n) => FRAME_MAP_STATE_SHARED_RW_BASE + n,
             FrameMapState::Infrastructure => FRAME_MAP_STATE_INFRASTRUCTURE,
             FrameMapState::ExclusiveRw => 0xFF,
         }
@@ -254,9 +268,12 @@ impl FrameMapState {
     pub const fn from_u8(raw: u8) -> Self {
         match raw {
             0 => FrameMapState::Unmapped,
+            1..=MAX_PROTECTED_ALIASES => FrameMapState::Protected(raw),
+            0x80..=0xFD => FrameMapState::SharedRw(raw - FRAME_MAP_STATE_SHARED_RW_BASE),
             FRAME_MAP_STATE_INFRASTRUCTURE => FrameMapState::Infrastructure,
             0xFF => FrameMapState::ExclusiveRw,
-            n => FrameMapState::Protected(n),
+            // Defensive fallback for reserved wire value 0x7F.
+            _ => FrameMapState::Infrastructure,
         }
     }
 

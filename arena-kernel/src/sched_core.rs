@@ -178,10 +178,13 @@ pub enum ThreadState {
     Ready,
     /// Thread is currently executing on the CPU (invariant: exactly one).
     Running,
-    /// Thread is blocked awaiting an explicit wakeup on `wait_key`.
+    /// Thread is blocked awaiting an explicit wakeup on `wait_key` (with
+    /// optional monotonic tick `deadline` for timed waits).
     Blocked {
         /// Opaque event/channel key for `wake_one`/`wake_all` (0 = direct tid wake).
         wait_key: u64,
+        /// Optional monotonic PIT tick deadline after which the thread wakes automatically.
+        deadline: Option<u64>,
     },
     /// Thread is sleeping until the monotonic tick counter reaches `wake_tick`.
     Sleeping {
@@ -324,6 +327,8 @@ pub struct ThreadControlBlock {
     pub user_rsp: u64,
     /// Initial Ring 3 entry argument (`rdi`, `0` for kernel threads).
     pub user_arg: u64,
+    /// Owning kernel capability `Process` identifier (`0` for standalone/kernel threads).
+    pub process_id: u64,
 }
 
 impl ThreadControlBlock {
@@ -348,6 +353,7 @@ impl ThreadControlBlock {
         user_entry: 0,
         user_rsp: 0,
         user_arg: 0,
+        process_id: 0,
     };
 
     /// Current `ThreadId` for this slot if occupied.
@@ -505,6 +511,21 @@ impl SlotRing {
             Some(self.buf[(self.head + offset) % MAX_THREADS] as usize)
         }
     }
+
+    fn remove_slot(&mut self, target: usize) -> bool {
+        let mut found = false;
+        let count = self.len;
+        for _ in 0..count {
+            if let Some(s) = self.pop_front() {
+                if s == target && !found {
+                    found = true;
+                } else {
+                    let _ = self.push_back(s);
+                }
+            }
+        }
+        found
+    }
 }
 
 /// Pure, allocation-free, deterministic single-CPU round-robin scheduler core.
@@ -588,6 +609,7 @@ impl SchedulerCore {
             user_entry: 0,
             user_rsp: 0,
             user_arg: 0,
+            process_id: 0,
         };
 
         // Slot 1: Dedicated idle fallback thread (never enters ordinary ready queue).
@@ -613,6 +635,7 @@ impl SchedulerCore {
             user_entry: 0,
             user_rsp: 0,
             user_arg: 0,
+            process_id: 0,
         };
 
         self.completed = [None; MAX_THREADS];
@@ -654,6 +677,25 @@ impl SchedulerCore {
         } else {
             self.threads[self.current].personality
         }
+    }
+
+    /// Current running thread's owning kernel `Process` identifier (`0` if standalone).
+    pub const fn current_process_id(&self) -> u64 {
+        if !self.initialized {
+            0
+        } else {
+            self.threads[self.current].process_id
+        }
+    }
+
+    /// Bind an existing thread `tid` to kernel `Process` identifier `process_id`.
+    pub fn set_thread_process(&mut self, tid: ThreadId, process_id: u64) -> Result<(), SchedError> {
+        if !self.initialized {
+            return Err(SchedError::NotInitialized);
+        }
+        let slot = self.resolve_slot(tid)?;
+        self.threads[slot].process_id = process_id;
+        Ok(())
     }
 
     /// Launch parameters `(UserThreadConfig, kernel_rsp0)` for the current
@@ -759,6 +801,7 @@ impl SchedulerCore {
             user_entry: 0,
             user_rsp: 0,
             user_arg: 0,
+            process_id: 0,
         };
         self.live_threads += 1;
         self.enqueue_ready(slot);
@@ -805,6 +848,7 @@ impl SchedulerCore {
             user_entry: config.user_entry,
             user_rsp: config.user_rsp,
             user_arg: config.user_arg,
+            process_id: 0,
         };
         self.live_threads += 1;
         self.enqueue_ready(slot);
@@ -829,20 +873,25 @@ impl SchedulerCore {
     /// Handle one hardware timer tick at monotonic tick `now_ticks` (called
     /// inside timer IRQ handler with zero heap/MM operations).
     ///
-    /// Wakes all sleeping threads whose deadline has arrived and decrements the
-    /// current thread's round-robin time slice. Returns `true` iff a preemptive
-    /// context switch should occur upon leaving IRQ depth.
+    /// Wakes all sleeping and timed-blocked threads whose deadline has arrived
+    /// and decrements the current thread's round-robin time slice. Returns
+    /// `true` iff a preemptive context switch should occur upon leaving IRQ depth.
     pub fn on_timer_tick(&mut self, now_ticks: u64) -> bool {
         if !self.initialized {
             return false;
         }
-        // Wake every expired sleeper deterministically in slot order.
+        // Wake every expired sleeper and timed-blocked thread deterministically.
         for slot in 0..MAX_THREADS {
-            if let ThreadState::Sleeping { wake_tick } = self.threads[slot].state {
-                if clock::deadline_reached(now_ticks, wake_tick) {
+            match self.threads[slot].state {
+                ThreadState::Sleeping { wake_tick }
+                | ThreadState::Blocked {
+                    deadline: Some(wake_tick),
+                    ..
+                } if clock::deadline_reached(now_ticks, wake_tick) => {
                     self.threads[slot].state = ThreadState::Ready;
                     self.enqueue_ready(slot);
                 }
+                _ => {}
             }
         }
 
@@ -928,8 +977,8 @@ impl SchedulerCore {
         Ok(Some(self.dispatch_next(prev, next)))
     }
 
-    /// Transition the current thread to `Blocked { wait_key }` and select the
-    /// next runnable thread (or `Idle`).
+    /// Transition the current thread to `Blocked { wait_key, deadline: None }`
+    /// and select the next runnable thread (or `Idle`).
     pub fn prepare_block(&mut self, wait_key: u64) -> Result<SwitchPlan, SchedError> {
         if !self.initialized {
             return Err(SchedError::NotInitialized);
@@ -938,9 +987,38 @@ impl SchedulerCore {
             return Err(SchedError::CannotBlockIdleThread);
         }
         let prev = self.current;
-        self.threads[prev].state = ThreadState::Blocked { wait_key };
+        self.threads[prev].state = ThreadState::Blocked {
+            wait_key,
+            deadline: None,
+        };
         let next = self.pick_next_or_idle();
         Ok(self.dispatch_next(prev, next))
+    }
+
+    /// Transition the current thread to `Blocked { wait_key, deadline }`,
+    /// returning `Ok(None)` immediately if `deadline` has already arrived at
+    /// `now_ticks`.
+    pub fn prepare_block_with_deadline(
+        &mut self,
+        wait_key: u64,
+        now_ticks: u64,
+        deadline: Option<u64>,
+    ) -> Result<Option<SwitchPlan>, SchedError> {
+        if !self.initialized {
+            return Err(SchedError::NotInitialized);
+        }
+        if self.threads[self.current].is_idle {
+            return Err(SchedError::CannotBlockIdleThread);
+        }
+        if let Some(d) = deadline {
+            if clock::deadline_reached(now_ticks, d) {
+                return Ok(None);
+            }
+        }
+        let prev = self.current;
+        self.threads[prev].state = ThreadState::Blocked { wait_key, deadline };
+        let next = self.pick_next_or_idle();
+        Ok(Some(self.dispatch_next(prev, next)))
     }
 
     /// Wake one thread blocked on `wait_key`, returning its `ThreadId` if found.
@@ -949,7 +1027,7 @@ impl SchedulerCore {
             return None;
         }
         for slot in 0..MAX_THREADS {
-            if let ThreadState::Blocked { wait_key: k } = self.threads[slot].state {
+            if let ThreadState::Blocked { wait_key: k, .. } = self.threads[slot].state {
                 if k == wait_key {
                     self.threads[slot].state = ThreadState::Ready;
                     self.enqueue_ready(slot);
@@ -967,7 +1045,7 @@ impl SchedulerCore {
         }
         let mut woken = 0usize;
         for slot in 0..MAX_THREADS {
-            if let ThreadState::Blocked { wait_key: k } = self.threads[slot].state {
+            if let ThreadState::Blocked { wait_key: k, .. } = self.threads[slot].state {
                 if k == wait_key {
                     self.threads[slot].state = ThreadState::Ready;
                     self.enqueue_ready(slot);
@@ -976,6 +1054,50 @@ impl SchedulerCore {
             }
         }
         woken
+    }
+
+    /// Force-terminate a non-running ordinary thread `tid` (used by `Job`
+    /// termination / `SYS_JOB_KILL`), removing it from the ready queue if
+    /// needed, recording `status`, queueing its stack for deferred reclamation,
+    /// and waking any waiters on `tid`.
+    ///
+    /// Returns `Ok(true)` if `tid` was terminated immediately, or `Ok(false)` if
+    /// `tid` is the currently executing thread (caller must terminate via
+    /// `exit_current_with_status`) or has already exited.
+    pub fn kill_thread(
+        &mut self,
+        tid: ThreadId,
+        status: ThreadExitStatus,
+    ) -> Result<bool, SchedError> {
+        if !self.initialized {
+            return Err(SchedError::NotInitialized);
+        }
+        let slot = self.resolve_slot(tid)?;
+        if self.threads[slot].is_idle || self.threads[slot].is_bootstrap {
+            return Err(SchedError::CannotDestroySpecialThread);
+        }
+        if slot == self.current {
+            return Ok(false);
+        }
+        if matches!(
+            self.threads[slot].state,
+            ThreadState::Exited | ThreadState::Reclaiming | ThreadState::Unused
+        ) {
+            return Ok(false);
+        }
+        if self.threads[slot].in_ready_queue {
+            let _ = self.ready.remove_slot(slot);
+            self.threads[slot].in_ready_queue = false;
+        }
+        self.record_completed(tid, status);
+        self.threads[slot].state = ThreadState::Exited;
+        if !self.threads[slot].in_exited_queue {
+            self.threads[slot].in_exited_queue = true;
+            let pushed = self.exited.push_back(slot);
+            debug_assert!(pushed);
+        }
+        let _ = self.wake_all(thread_exit_wait_key(tid));
+        Ok(true)
     }
 
     /// Explicitly wake a specific blocked thread by `ThreadId`.
@@ -1609,7 +1731,10 @@ mod tests {
         assert_eq!(p1.next_id, u1);
         assert_eq!(
             sched.thread_state(boot_id),
-            Some(ThreadState::Blocked { wait_key: wk1 })
+            Some(ThreadState::Blocked {
+                wait_key: wk1,
+                deadline: None,
+            })
         );
 
         // u1 exits with code 42 -> records Exited(42), wakes boot, switches to u2.
@@ -1666,6 +1791,56 @@ mod tests {
         assert_eq!(
             sched.get_exit_status(u1),
             Some(ThreadExitStatus::Exited(42))
+        );
+        sched.check_invariants().unwrap();
+    }
+
+    #[test]
+    fn timed_block_and_kill_thread_preserve_invariants() {
+        let (mut sched, mut slots, boot_id, idle_id) = make_initialized();
+        let (_, t1) = sched.register_thread(slots.alloc_slot().unwrap()).unwrap();
+        let (_, t2) = sched.register_thread(slots.alloc_slot().unwrap()).unwrap();
+        sched.set_thread_process(t1, 0x1001).unwrap();
+
+        // Boot enters a timed block (deadline = 20) -> switches to t1.
+        let p = sched
+            .prepare_block_with_deadline(0x77, 10, Some(20))
+            .unwrap()
+            .unwrap();
+        assert_eq!(p.prev_id, boot_id);
+        assert_eq!(p.next_id, t1);
+        assert_eq!(sched.current_process_id(), 0x1001);
+
+        // Tick 19: boot still blocked; tick 20: boot wakes automatically.
+        let _ = sched.on_timer_tick(19);
+        assert_eq!(
+            sched.thread_state(boot_id),
+            Some(ThreadState::Blocked {
+                wait_key: 0x77,
+                deadline: Some(20)
+            })
+        );
+        let _ = sched.on_timer_tick(20);
+        assert_eq!(sched.thread_state(boot_id), Some(ThreadState::Ready));
+
+        // Kill ready thread t2 from t1 -> removed from ready queue and queued for reclaim.
+        assert_eq!(
+            sched.kill_thread(t2, ThreadExitStatus::Exited(137)),
+            Ok(true)
+        );
+        assert_eq!(
+            sched.get_exit_status(t2),
+            Some(ThreadExitStatus::Exited(137))
+        );
+        assert_eq!(sched.thread_state(t2), Some(ThreadState::Exited));
+        // Killing running thread t1 returns Ok(false); killing idle/boot is forbidden.
+        assert_eq!(
+            sched.kill_thread(t1, ThreadExitStatus::Exited(137)),
+            Ok(false)
+        );
+        assert_eq!(
+            sched.kill_thread(idle_id, ThreadExitStatus::Exited(1)),
+            Err(SchedError::CannotDestroySpecialThread)
         );
         sched.check_invariants().unwrap();
     }

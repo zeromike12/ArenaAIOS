@@ -15,7 +15,8 @@
 //! identically on the host and inside the freestanding kernel.
 
 use crate::phys::{
-    max_phys_addr_for_bits, FrameMapState, FrameState, MAX_PROTECTED_ALIASES, PAGE_SHIFT,
+    max_phys_addr_for_bits, FrameMapState, FrameState, MAX_PROTECTED_ALIASES,
+    MAX_SHARED_RW_ALIASES, PAGE_SHIFT,
 };
 use arena_abi::elf::{PAGE_SIZE, PF_W, PF_X};
 use arena_abi::handoff::SegmentRecord;
@@ -703,7 +704,25 @@ impl PageTableRoot {
         paddr: u64,
         perms: PagePerms,
     ) -> Result<TlbInvalidations, MapError> {
-        self.map_page_inner(mem, vaddr, paddr, perms, false)
+        self.map_page_inner(mem, vaddr, paddr, perms, false, false)
+    }
+
+    /// Map one 4 KiB page `vaddr -> paddr` backed by a shared capability `Vmo`
+    /// (P06, ADR-0013).
+    ///
+    /// Permits multiple non-executable (`USER_RW` and/or `USER_RO`) mappings via
+    /// [`FrameMapState::SharedRw`] as well as multiple executable (`USER_RX`)
+    /// mappings via [`FrameMapState::Protected`], while strictly enforcing
+    /// global W^X (never allowing writable and executable aliases on the same
+    /// physical frame).
+    pub fn map_shared_page<M: PageTableMemory>(
+        &mut self,
+        mem: &mut M,
+        vaddr: u64,
+        paddr: u64,
+        perms: PagePerms,
+    ) -> Result<TlbInvalidations, MapError> {
+        self.map_page_inner(mem, vaddr, paddr, perms, false, true)
     }
 
     /// Map one 4 KiB page `vaddr -> paddr` through the **privileged bootstrap
@@ -722,7 +741,7 @@ impl PageTableRoot {
         paddr: u64,
         perms: PagePerms,
     ) -> Result<TlbInvalidations, MapError> {
-        self.map_page_inner(mem, vaddr, paddr, perms, true)
+        self.map_page_inner(mem, vaddr, paddr, perms, true, false)
     }
 
     fn map_page_inner<M: PageTableMemory>(
@@ -732,6 +751,7 @@ impl PageTableRoot {
         paddr: u64,
         perms: PagePerms,
         allow_bootstrap: bool,
+        allow_shared: bool,
     ) -> Result<TlbInvalidations, MapError> {
         validate_page_vaddr(vaddr)?;
         if perms.user && vaddr >= 0x0000_8000_0000_0000 {
@@ -799,23 +819,81 @@ impl PageTableRoot {
                 return Err(MapError::InfrastructureFrame);
             }
             Some(cur_state) => {
-                let ns = if wants_protected {
+                let (ns, needs_hhdm_ro) = if allow_shared {
+                    if perms.executable {
+                        // Executable shared VMO (`USER_RX`): requires Protected + HHDM RO.
+                        match cur_state {
+                            FrameMapState::Unmapped => (FrameMapState::Protected(1), true),
+                            FrameMapState::Protected(n) => {
+                                if n >= MAX_PROTECTED_ALIASES {
+                                    return Err(MapError::AliasLimitReached);
+                                }
+                                (FrameMapState::Protected(n + 1), true)
+                            }
+                            FrameMapState::SharedRw(_)
+                            | FrameMapState::ExclusiveRw
+                            | FrameMapState::Infrastructure => {
+                                return Err(MapError::AliasWxConflict);
+                            }
+                        }
+                    } else if perms.writable {
+                        // Writable shared VMO (`USER_RW`, NX=1): strictly SharedRw.
+                        match cur_state {
+                            FrameMapState::Unmapped => (FrameMapState::SharedRw(1), false),
+                            FrameMapState::SharedRw(n) => {
+                                if n >= MAX_SHARED_RW_ALIASES {
+                                    return Err(MapError::AliasLimitReached);
+                                }
+                                (FrameMapState::SharedRw(n + 1), false)
+                            }
+                            FrameMapState::Protected(_)
+                            | FrameMapState::ExclusiveRw
+                            | FrameMapState::Infrastructure => {
+                                return Err(MapError::AliasWxConflict);
+                            }
+                        }
+                    } else {
+                        // Read-only shared VMO (`USER_RO`, NX=1): compatible with both
+                        // SharedRw (producer-RW / consumer-RO) and Protected (shared code).
+                        match cur_state {
+                            FrameMapState::Unmapped => (FrameMapState::SharedRw(1), false),
+                            FrameMapState::SharedRw(n) => {
+                                if n >= MAX_SHARED_RW_ALIASES {
+                                    return Err(MapError::AliasLimitReached);
+                                }
+                                (FrameMapState::SharedRw(n + 1), false)
+                            }
+                            FrameMapState::Protected(n) => {
+                                if n >= MAX_PROTECTED_ALIASES {
+                                    return Err(MapError::AliasLimitReached);
+                                }
+                                (FrameMapState::Protected(n + 1), true)
+                            }
+                            FrameMapState::ExclusiveRw | FrameMapState::Infrastructure => {
+                                return Err(MapError::AliasWxConflict);
+                            }
+                        }
+                    }
+                } else if wants_protected {
                     match cur_state {
-                        FrameMapState::Unmapped => FrameMapState::Protected(1),
+                        FrameMapState::Unmapped => (FrameMapState::Protected(1), true),
                         FrameMapState::Protected(n) => {
                             if n >= MAX_PROTECTED_ALIASES {
                                 return Err(MapError::AliasLimitReached);
                             }
-                            FrameMapState::Protected(n + 1)
+                            (FrameMapState::Protected(n + 1), true)
                         }
-                        FrameMapState::ExclusiveRw | FrameMapState::Infrastructure => {
+                        FrameMapState::SharedRw(_)
+                        | FrameMapState::ExclusiveRw
+                        | FrameMapState::Infrastructure => {
                             return Err(MapError::AliasWxConflict);
                         }
                     }
                 } else {
                     match cur_state {
-                        FrameMapState::Unmapped => FrameMapState::ExclusiveRw,
-                        FrameMapState::ExclusiveRw
+                        FrameMapState::Unmapped => (FrameMapState::ExclusiveRw, false),
+                        FrameMapState::SharedRw(_)
+                        | FrameMapState::ExclusiveRw
                         | FrameMapState::Protected(_)
                         | FrameMapState::Infrastructure => {
                             return Err(MapError::AliasWxConflict);
@@ -824,7 +902,7 @@ impl PageTableRoot {
                 };
                 next_state = Some(ns);
 
-                if wants_protected {
+                if needs_hhdm_ro {
                     if let Some(hhdm_va) = phys_to_hhdm(paddr, self.max_phys_addr) {
                         if let Some(hhdm_cur) = self.read_leaf_pte(mem, hhdm_va)? {
                             if pte_phys_addr(hhdm_cur) == paddr && pte_is_writable(hhdm_cur) {
@@ -942,7 +1020,7 @@ impl PageTableRoot {
         let pages = len >> PAGE_SHIFT;
         for i in 0..pages {
             let off = i << PAGE_SHIFT;
-            self.map_page_inner(mem, vaddr + off, paddr + off, perms, allow_bootstrap)?;
+            self.map_page_inner(mem, vaddr + off, paddr + off, perms, allow_bootstrap, false)?;
         }
         Ok(pages)
     }
@@ -1030,16 +1108,24 @@ impl PageTableRoot {
             return Err(MapError::NotMapped);
         }
         let paddr = pte_phys_addr(e1);
-        let was_protected = !pte_is_writable(e1) || !pte_is_no_execute(e1);
+        let was_exec = !pte_is_no_execute(e1);
+        let was_protected = !pte_is_writable(e1) || was_exec;
 
         // Validate state transition BEFORE mutating the leaf PTE or HHDM.
-        let (next_state, restore_hhdm) = match (mem.frame_map_state(paddr), was_protected) {
-            (Some(FrameMapState::ExclusiveRw), false) => (Some(FrameMapState::Unmapped), false),
-            (Some(FrameMapState::Protected(1)), true) => (Some(FrameMapState::Unmapped), true),
-            (Some(FrameMapState::Protected(n)), true) if n > 1 => {
+        let (next_state, restore_hhdm) = match (mem.frame_map_state(paddr), was_protected, was_exec)
+        {
+            (Some(FrameMapState::ExclusiveRw), false, false) => {
+                (Some(FrameMapState::Unmapped), false)
+            }
+            (Some(FrameMapState::SharedRw(1)), _, false) => (Some(FrameMapState::Unmapped), false),
+            (Some(FrameMapState::SharedRw(n)), _, false) if n > 1 => {
+                (Some(FrameMapState::SharedRw(n - 1)), false)
+            }
+            (Some(FrameMapState::Protected(1)), true, _) => (Some(FrameMapState::Unmapped), true),
+            (Some(FrameMapState::Protected(n)), true, _) if n > 1 => {
                 (Some(FrameMapState::Protected(n - 1)), false)
             }
-            (None, _) => (None, false),
+            (None, _, _) => (None, false),
             _ => return Err(MapError::AliasWxConflict),
         };
 
@@ -2802,5 +2888,121 @@ mod tests {
         assert_eq!(kt.phys, k_frame);
         assert!(kt.executable && !kt.writable && !kt.user);
         assert!(kernel_root.lower_half_is_empty(&mem));
+    }
+
+    #[test]
+    fn shared_vmo_mapping_allows_multi_rw_ro_and_enforces_global_wx() {
+        let max_phys = 1u64 << 40;
+        let mut mem = MockTableMem::new(128);
+        let mut kernel_root = PageTableRoot::new(0x10_0000, max_phys).unwrap();
+        let frame_data = 0x20_0000;
+        let frame_code = 0x20_1000;
+        kernel_root
+            .map_bootstrap_page(
+                &mut mem,
+                phys_to_hhdm(frame_data, max_phys).unwrap(),
+                frame_data,
+                PagePerms::KERNEL_RW,
+            )
+            .unwrap();
+        kernel_root
+            .map_bootstrap_page(
+                &mut mem,
+                phys_to_hhdm(frame_code, max_phys).unwrap(),
+                frame_code,
+                PagePerms::KERNEL_RW,
+            )
+            .unwrap();
+
+        let pml4_a = mem.alloc_zeroed_table().unwrap();
+        let pml4_b = mem.alloc_zeroed_table().unwrap();
+        let mut as_a = PageTableRoot::new(pml4_a, max_phys).unwrap();
+        let mut as_b = PageTableRoot::new(pml4_b, max_phys).unwrap();
+        as_a.clone_higher_half_from(&mut mem, &kernel_root).unwrap();
+        as_b.clone_higher_half_from(&mut mem, &kernel_root).unwrap();
+
+        // 1. Producer RW + Consumer RO + second RW on same VMO frame all succeed as SharedRw.
+        as_a.map_shared_page(&mut mem, 0x40_0000, frame_data, PagePerms::USER_RW)
+            .unwrap();
+        assert_eq!(
+            mem.frame_map_state(frame_data),
+            Some(FrameMapState::SharedRw(1))
+        );
+        as_b.map_shared_page(&mut mem, 0x50_0000, frame_data, PagePerms::USER_RO)
+            .unwrap();
+        assert_eq!(
+            mem.frame_map_state(frame_data),
+            Some(FrameMapState::SharedRw(2))
+        );
+        as_b.map_shared_page(&mut mem, 0x50_1000, frame_data, PagePerms::USER_RW)
+            .unwrap();
+        assert_eq!(
+            mem.frame_map_state(frame_data),
+            Some(FrameMapState::SharedRw(3))
+        );
+
+        // 2. Executable alias on a SharedRw frame MUST fail closed (global W^X!).
+        assert_eq!(
+            as_b.map_shared_page(&mut mem, 0x50_2000, frame_data, PagePerms::USER_RX),
+            Err(MapError::AliasWxConflict)
+        );
+        // Exclusive non-shared map_page also rejects mixing with SharedRw.
+        assert_eq!(
+            as_b.map_page(&mut mem, 0x50_2000, frame_data, PagePerms::USER_RW),
+            Err(MapError::AliasWxConflict)
+        );
+
+        // 3. Unmapping all 3 shared aliases restores Unmapped cleanly.
+        assert_eq!(as_b.unmap_page(&mut mem, 0x50_0000).unwrap().0, frame_data);
+        assert_eq!(
+            mem.frame_map_state(frame_data),
+            Some(FrameMapState::SharedRw(2))
+        );
+        assert_eq!(as_b.unmap_page(&mut mem, 0x50_1000).unwrap().0, frame_data);
+        assert_eq!(
+            mem.frame_map_state(frame_data),
+            Some(FrameMapState::SharedRw(1))
+        );
+        assert_eq!(as_a.unmap_page(&mut mem, 0x40_0000).unwrap().0, frame_data);
+        assert_eq!(
+            mem.frame_map_state(frame_data),
+            Some(FrameMapState::Unmapped)
+        );
+
+        // 4. Executable shared code VMO uses Protected + demotes HHDM RO, allows RO/RX, forbids RW.
+        as_a.map_shared_page(&mut mem, 0x60_0000, frame_code, PagePerms::USER_RX)
+            .unwrap();
+        assert_eq!(
+            mem.frame_map_state(frame_code),
+            Some(FrameMapState::Protected(1))
+        );
+        assert!(
+            !kernel_root
+                .translate(&mem, phys_to_hhdm(frame_code, max_phys).unwrap())
+                .unwrap()
+                .writable
+        );
+        as_b.map_shared_page(&mut mem, 0x60_0000, frame_code, PagePerms::USER_RO)
+            .unwrap();
+        assert_eq!(
+            mem.frame_map_state(frame_code),
+            Some(FrameMapState::Protected(2))
+        );
+        assert_eq!(
+            as_b.map_shared_page(&mut mem, 0x60_1000, frame_code, PagePerms::USER_RW),
+            Err(MapError::AliasWxConflict)
+        );
+        as_a.unmap_page(&mut mem, 0x60_0000).unwrap();
+        as_b.unmap_page(&mut mem, 0x60_0000).unwrap();
+        assert_eq!(
+            mem.frame_map_state(frame_code),
+            Some(FrameMapState::Unmapped)
+        );
+        assert!(
+            kernel_root
+                .translate(&mem, phys_to_hhdm(frame_code, max_phys).unwrap())
+                .unwrap()
+                .writable
+        );
     }
 }
