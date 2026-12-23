@@ -1711,7 +1711,7 @@ pub fn free_frame_runtime(phys: u64) -> Result<(), FrameError> {
         let bitmap = unsafe { mm.bitmap_mut() };
         let tracker = mm.tracker.as_mut().ok_or(FrameError::ReservedFrame)?;
         if tracker.frame_state(bitmap, phys) != FrameState::Allocated {
-            return Err(FrameError::InvalidFree);
+            return Err(FrameError::DoubleFree);
         }
         if tracker.frame_map_state(bitmap, phys) != Some(FrameMapState::Unmapped) {
             return Err(FrameError::FrameStillMapped);

@@ -30,6 +30,7 @@
 use crate::arch;
 use crate::cpu::{PerCpuData, STAR_VALUE};
 use crate::idt::VEC_GP;
+use crate::objects;
 use crate::paging::MSR_IA32_EFER;
 use crate::runtime;
 use crate::sched;
@@ -39,8 +40,12 @@ use crate::timer;
 use crate::usermem;
 use arena_abi::syscall::{
     ProcessPersonality, DEBUG_LOG_MAX_LEN, ERR_EINVAL, ERR_ENOSYS, SYSCALL_ABI_VERSION,
-    SYSCALL_FMASK_VALUE, SYS_ABI_VERSION, SYS_CLOCK_MONOTONIC, SYS_DEBUG_LOG, SYS_EXIT,
-    SYS_SLEEP_NS, SYS_YIELD, USER_RFLAGS_INIT, USER_RFLAGS_PRESERVE_MASK,
+    SYSCALL_FMASK_VALUE, SYS_ABI_VERSION, SYS_CHANNEL_CREATE, SYS_CHANNEL_RECV, SYS_CHANNEL_SEND,
+    SYS_CLOCK_MONOTONIC, SYS_DEBUG_LOG, SYS_EVENT_CREATE, SYS_EVENT_SIGNAL, SYS_EXIT,
+    SYS_HANDLE_CLOSE, SYS_HANDLE_DUPLICATE, SYS_JOB_KILL, SYS_OBJECT_INFO, SYS_SLEEP_NS,
+    SYS_VMO_CREATE, SYS_VMO_MAP, SYS_VMO_READ, SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAITSET_ADD,
+    SYS_WAITSET_CREATE, SYS_WAITSET_REMOVE, SYS_WAITSET_WAIT, SYS_YIELD, USER_RFLAGS_INIT,
+    USER_RFLAGS_PRESERVE_MASK,
 };
 
 /// Saved user-mode register frame constructed on the kernel stack by
@@ -311,6 +316,7 @@ pub unsafe extern "C" fn arena_syscall_dispatch(frame: &mut SyscallFrame) {
         }
     }
 
+    let pid = sched::current_process_id();
     let ret: u64 = match frame.rax {
         SYS_ABI_VERSION => SYSCALL_ABI_VERSION,
         SYS_EXIT => sched::exit_current_with_status(ThreadExitStatus::Exited(frame.rdi)),
@@ -334,6 +340,44 @@ pub unsafe extern "C" fn arena_syscall_dispatch(frame: &mut SyscallFrame) {
             0
         }
         SYS_DEBUG_LOG => handle_debug_log(frame.rdi, frame.rsi),
+        SYS_HANDLE_CLOSE => objects::sys_handle_close(pid, frame.rdi) as u64,
+        SYS_HANDLE_DUPLICATE => objects::sys_handle_duplicate(pid, frame.rdi, frame.rsi) as u64,
+        SYS_VMO_CREATE => objects::sys_vmo_create(pid, frame.rdi, frame.rsi) as u64,
+        SYS_VMO_READ => {
+            objects::sys_vmo_read(pid, frame.rdi, frame.rsi, frame.rdx, frame.r10) as u64
+        }
+        SYS_VMO_WRITE => {
+            objects::sys_vmo_write(pid, frame.rdi, frame.rsi, frame.rdx, frame.r10) as u64
+        }
+        SYS_VMO_MAP => objects::sys_vmo_map(pid, frame.rdi, frame.rsi, frame.rdx) as u64,
+        SYS_VMO_UNMAP => objects::sys_vmo_unmap(pid, frame.rdi, frame.rsi) as u64,
+        SYS_CHANNEL_CREATE => objects::sys_channel_create(pid, frame.rdi) as u64,
+        SYS_CHANNEL_SEND => {
+            objects::sys_channel_send(pid, frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8)
+                as u64
+        }
+        SYS_CHANNEL_RECV => objects::sys_channel_recv(pid, frame.rdi, frame.rsi) as u64,
+        SYS_EVENT_CREATE => objects::sys_event_create(pid, frame.rdi) as u64,
+        SYS_EVENT_SIGNAL => objects::sys_event_signal(pid, frame.rdi, frame.rsi, frame.rdx) as u64,
+        SYS_WAITSET_CREATE => objects::sys_waitset_create(pid, frame.rdi) as u64,
+        SYS_WAITSET_ADD => {
+            objects::sys_waitset_add(pid, frame.rdi, frame.rsi, frame.rdx, frame.r10) as u64
+        }
+        SYS_WAITSET_REMOVE => objects::sys_waitset_remove(pid, frame.rdi, frame.rsi) as u64,
+        SYS_WAITSET_WAIT => {
+            // SAFETY: CPU tables, IDT, PIC/PIT, and scheduler are active;
+            // no locks are held. Re-mask interrupts before returning to stub.
+            unsafe { arch::sti() };
+            let r = objects::sys_waitset_wait(pid, frame.rdi, frame.rsi, frame.rdx);
+            arch::cli();
+            r as u64
+        }
+        SYS_JOB_KILL => match objects::sys_job_kill(pid, frame.rdi) {
+            Ok(true) => sched::exit_current_with_status(ThreadExitStatus::Exited(137)),
+            Ok(false) => 0,
+            Err(e) => e as u64,
+        },
+        SYS_OBJECT_INFO => objects::sys_object_info(pid, frame.rdi, frame.rsi) as u64,
         _ => ERR_ENOSYS as u64,
     };
     frame.rax = ret;

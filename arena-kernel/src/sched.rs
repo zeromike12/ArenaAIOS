@@ -356,6 +356,16 @@ pub fn spawn(entry: fn(u64), arg: u64) -> Result<ThreadId, SpawnError> {
 /// `SCHED` (rolling back the kernel stack on any failure).
 #[allow(dead_code)]
 pub fn spawn_user(spec: UserThreadConfig) -> Result<ThreadId, SchedError> {
+    spawn_user_in_process(spec, 0)
+}
+
+/// Spawn a new preemptible Ring 3 user thread bound to kernel `Process`
+/// identifier `process_id` (`0` for standalone threads without a capability
+/// handle table).
+pub fn spawn_user_in_process(
+    spec: UserThreadConfig,
+    process_id: u64,
+) -> Result<ThreadId, SchedError> {
     if !validate_user_thread_config(&spec) || spec.cr3_phys == mm::kernel_cr3() {
         return Err(SchedError::InvalidUserConfig);
     }
@@ -369,6 +379,9 @@ pub fn spawn_user(spec: UserThreadConfig) -> Result<ThreadId, SchedError> {
         let mut sched = SCHED.lock();
         match sched.spawn_user(stack, spec) {
             Ok((slot, tid)) => {
+                if process_id != 0 {
+                    let _ = sched.set_thread_process(tid, process_id);
+                }
                 // SAFETY: `SCHED` lock masks interrupts (`IF = 0`).
                 unsafe {
                     write_saved_rsp(slot, init_rsp);
@@ -584,22 +597,37 @@ pub fn sleep_ms(ms: u64) {
 /// Eliminates the lost-wakeup race between checking a shared event condition
 /// and transitioning `Running -> Blocked`.
 pub fn block_on(wait_key: u64, should_block: impl FnOnce() -> bool) {
+    let _ = block_on_with_deadline(wait_key, None, should_block);
+}
+
+/// Atomically evaluate `should_block` under the scheduler lock (`IF = 0`) and
+/// block on `wait_key` with an optional monotonic tick `deadline`.
+///
+/// Returns `true` if the thread actually blocked (or woke before deadline), or
+/// `false` if `deadline` had already expired without blocking.
+pub fn block_on_with_deadline(
+    wait_key: u64,
+    deadline: Option<u64>,
+    should_block: impl FnOnce() -> bool,
+) -> bool {
     let _irq = IrqGuard::enter();
+    let now = timer::ticks();
     let plan = {
         let mut sched = SCHED.lock();
         if !should_block() {
-            None
-        } else {
-            match sched.prepare_block(wait_key) {
-                Ok(p) => Some(p),
-                Err(e) => runtime::fault_fail(e.as_str()),
-            }
+            return true;
+        }
+        match sched.prepare_block_with_deadline(wait_key, now, deadline) {
+            Ok(Some(p)) => Some(p),
+            Ok(None) => return false,
+            Err(e) => runtime::fault_fail(e.as_str()),
         }
     };
     if let Some(plan) = plan {
         // SAFETY: `_irq` holds `IF = 0`, `SCHED` dropped.
         unsafe { execute_switch(plan) };
     }
+    true
 }
 
 /// Permanently park a non-idle thread (e.g. bootstrap thread after handing off
@@ -617,11 +645,17 @@ pub fn wake_one(wait_key: u64) -> Option<ThreadId> {
     sched.wake_one(wait_key)
 }
 
+/// Wake all threads blocked on `wait_key`, returning the number woken (always
+/// compiled for production capability `WaitSet` / `Channel` / `Event` wakeups).
+pub fn wake_all_runtime(wait_key: u64) -> usize {
+    let mut sched = SCHED.lock();
+    sched.wake_all(wait_key)
+}
+
 /// Wake all threads blocked on `wait_key`, returning the number woken.
 #[cfg(feature = "test-exit")]
 pub fn wake_all(wait_key: u64) -> usize {
-    let mut sched = SCHED.lock();
-    sched.wake_all(wait_key)
+    wake_all_runtime(wait_key)
 }
 
 /// Explicitly wake a specific blocked thread by [`ThreadId`].
@@ -631,15 +665,30 @@ pub fn wake_thread(tid: ThreadId) -> Result<(), SchedError> {
     sched.wake_thread(tid)
 }
 
+/// Force-terminate a non-running ordinary thread `tid` (used by `Job`
+/// termination / `SYS_JOB_KILL`), returning `Ok(true)` if killed immediately
+/// or `Ok(false)` if `tid` is the current thread or already exited.
+pub fn kill_thread(tid: ThreadId, status: ThreadExitStatus) -> Result<bool, SchedError> {
+    let mut sched = SCHED.lock();
+    sched.kill_thread(tid, status)
+}
+
 /// Terminate the currently executing ordinary thread with explicit completion
-/// `status` (`Exited` or `Faulted`), waking any threads waiting in
-/// [`wait_thread`], and switch permanently to the next runnable thread (or
-/// `Idle`). Never returns.
+/// `status` (`Exited` or `Faulted`), closing its process capability handles
+/// and VMO mappings (so peer channels observe `SIG_PEER_CLOSED` immediately),
+/// waking any threads waiting in [`wait_thread`], and switching permanently to
+/// the next runnable thread (or `Idle`). Never returns.
 ///
 /// Does NOT free the current thread's stack here; the stack is queued for
 /// deferred reclamation by [`reap_exited_threads`] on a different stack.
 pub fn exit_current_with_status(status: ThreadExitStatus) -> ! {
     let irq = IrqGuard::enter();
+    let process_id = current_process_id();
+    if process_id != 0 {
+        // Release capability handles (delivering `SIG_PEER_CLOSED` to peers)
+        // and unmap shared VMO mappings before leaving the thread's CR3.
+        crate::objects::on_process_thread_exit(process_id);
+    }
     let plan = {
         let mut sched = SCHED.lock();
         match sched.prepare_exit_with_status(status) {
@@ -709,6 +758,12 @@ pub fn current_id() -> ThreadId {
 pub fn current_personality() -> ProcessPersonality {
     let sched = SCHED.lock();
     sched.current_personality()
+}
+
+/// Current running thread's owning kernel `Process` identifier (`0` if standalone).
+pub fn current_process_id() -> u64 {
+    let sched = SCHED.lock();
+    sched.current_process_id()
 }
 
 /// Non-blocking query for the recorded exit or fault status of `tid`
