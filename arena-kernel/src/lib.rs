@@ -23,6 +23,9 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+extern crate alloc;
+
+pub mod cap_model;
 pub mod clock;
 pub mod cpu;
 pub mod fpu_model;
