@@ -23,10 +23,12 @@ use crate::cpu::{
     KERNEL_TSS_SELECTOR, STAR_VALUE, TSS64_TYPE_BUSY, USER_CS, USER_DS,
 };
 use crate::cpu_tables;
+use crate::fpu;
+use crate::fpu_model::{self, FpuPolicy, DEFAULT_FCW, DEFAULT_MXCSR};
 use crate::heap::HeapError;
 use crate::idt::{
     stub_address, GATE_TYPE_INTERRUPT64, IDT_ENTRIES, IDT_LIMIT, TRAP_STUB_STRIDE, VEC_BP, VEC_DF,
-    VEC_GP, VEC_PF, VEC_TIMER, VEC_UD,
+    VEC_GP, VEC_MF, VEC_PF, VEC_TIMER, VEC_UD, VEC_XM,
 };
 use crate::mm::{self, MemorySummary};
 use crate::paging::{
@@ -232,6 +234,13 @@ pub fn run_all(suite: &mut Suite, info: &BootInfo) {
     user_fault_priv_insn(suite);
     user_syscall_adversarial_personality(suite);
     user_sysret_canonical_guard(suite);
+
+    // ---- P05 FPU/SIMD (`x87 + SSE2`) eager context isolation & containment -
+    fpu_policy_and_ctrl(suite);
+    fpu_ring3_preempt_xmm_isolation(suite);
+    fpu_ring3_reuse_clean_state(suite);
+    fpu_ring3_fp_fault_containment(suite);
+    fpu_ring3_avx_gated_ud(suite);
 
     arch::cli();
 
@@ -2109,14 +2118,14 @@ fn sched_stack_guard_and_sync(suite: &mut Suite) {
         mm::heap_verify_integrity(),
         Ok(s) if s.live_allocations == 0 && s.used_bytes == 0 && s.block_count == 1
     );
-    let fpu_trapped = arch::fpu_trap_enabled();
+    let fpu_ctrl_ok = crate::fpu_model::verify_fpu_control_regs(arch::read_cr0(), arch::read_cr4());
 
     serial::print("# sched-sync guard=");
     serial::print_u64(guard_ok as u64);
     serial::kv(" nested_if", nested_if_ok as u64);
     serial::kv(" lock_count", final_count);
     serial::kv(" heap_clean", heap_clean as u64);
-    serial::kv(" cr0_ts", fpu_trapped as u64);
+    serial::kv(" fpu_ctrl", fpu_ctrl_ok as u64);
     serial::print("\n");
 
     let ok = guard_ok
@@ -2126,12 +2135,12 @@ fn sched_stack_guard_and_sync(suite: &mut Suite) {
         && final_count == 300
         && SYNC_HEAP_OK.load(Ordering::Acquire) == 1
         && heap_clean
-        && fpu_trapped
+        && fpu_ctrl_ok
         && sched::stats().live_threads == 2;
     suite.check(
         ok,
         if ok {
-            "thread-guard-pf-irq-sync-heap-and-cr0ts-verified"
+            "thread-guard-pf-irq-sync-heap-and-fpu-ctrl-verified"
         } else {
             "guard-or-sync-check-failed"
         },
@@ -3292,6 +3301,425 @@ fn user_sysret_canonical_guard(suite: &mut Suite) {
             "ring3-noncanonical-sysret-rcx-guarded-without-ring0-gp"
         } else {
             "ring3-sysret-canonical-guard-failed"
+        },
+    );
+}
+
+// ---- P05 FPU/SIMD (`x87 + SSE2`) eager context isolation & containment -----
+
+/// IEEE-754 bit pattern for `+3.141592653589793f64` (pure integer constant so
+/// Ring 0 stays 100% soft-float / zero-FPU).
+const F64_BITS_PI: u64 = 0x4009_21FB_5444_2D18;
+/// IEEE-754 bit pattern for `-2.718281828459045f64`.
+const F64_BITS_NEG_E: u64 = 0xC005_BF0A_8B14_5769;
+/// IEEE-754 bit pattern for `1.0f64`.
+const F64_BITS_ONE: u64 = 0x3FF0_0000_0000_0000;
+/// IEEE-754 bit pattern for `0.0f64`.
+const F64_BITS_ZERO: u64 = 0x0000_0000_0000_0000;
+
+/// Seed a `PAYLOAD_FPU_PREEMPT` / `PAYLOAD_FPU_DIRTY_EXIT` data page with
+/// distinct per-thread `MXCSR`, `ST(0)` bits, and 256-byte `XMM0..XMM15` state.
+fn seed_fpu_pattern(data_phys: u64, mxcsr: u32, st0_bits: u64, seed: u64) -> bool {
+    let mut ok = hhdm_write_u64(data_phys, 0x00, 0)
+        && hhdm_write_u64(data_phys, 0x08, 0)
+        && hhdm_write_u64(data_phys, 0x10, 0)
+        && hhdm_write_bytes(data_phys, 0x18, &mxcsr.to_le_bytes())
+        && hhdm_write_u64(data_phys, 0x20, st0_bits);
+    for i in 0..32usize {
+        let k = (i as u64) + 1;
+        let word = seed ^ k.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        ok &= hhdm_write_u64(data_phys, 0x100 + i * 8, word);
+    }
+    ok
+}
+
+/// Run `PAYLOAD_FPU_INSPECT_CLEAN` against a pre-poisoned (`0xCC`) user data
+/// page and verify that hardware delivered clean architectural defaults:
+/// `FCW == 0x037F`, `FSW == 0`, `MXCSR == 0x1F80`, and all 256 `XMM` bytes == 0.
+fn run_inspect_clean_fpu() -> Option<(u16, u16, u32, bool)> {
+    let poison = [0xCCu8; 0x120];
+    let (as_id, cr3, data_phys) =
+        setup_user_space(test_probes::PAYLOAD_FPU_INSPECT_CLEAN, Some(&poison))?;
+    let cfg = UserThreadConfig {
+        address_space_id: as_id.as_u64(),
+        cr3_phys: cr3,
+        personality: ProcessPersonality::Native,
+        fs_base: 0,
+        gs_base: 0,
+        user_entry: USER_CODE_VA,
+        user_rsp: USER_STACK_TOP_VA,
+        user_arg: USER_DATA_VA,
+    };
+    let mut out = None;
+    if let Ok(tid) = sched::spawn_user(cfg) {
+        let exited_ok = sched::wait_thread(tid) == ThreadExitStatus::Exited(0);
+        reap_until_settled();
+        if exited_ok {
+            if let Some(hdr) = hhdm_read_u64(data_phys, 0x00) {
+                let fcw = (hdr & 0xFFFF) as u16;
+                let fsw = ((hdr >> 16) & 0xFFFF) as u16;
+                let mxcsr = ((hdr >> 32) & 0xFFFF_FFFF) as u32;
+                let mut xmm_all_zero = true;
+                for i in 0..32usize {
+                    if hhdm_read_u64(data_phys, 0x10 + i * 8) != Some(0) {
+                        xmm_all_zero = false;
+                    }
+                }
+                out = Some((fcw, fsw, mxcsr, xmm_all_zero));
+            }
+        }
+    }
+    if mm::destroy_user_address_space(as_id).is_ok() {
+        out
+    } else {
+        None
+    }
+}
+
+fn fpu_policy_and_ctrl(suite: &mut Suite) {
+    suite.begin("fpu-policy-and-ctrl");
+    let Some(st) = fpu::state() else {
+        suite.fail("fpu-not-initialized");
+        return;
+    };
+    let live_cr0 = arch::read_cr0();
+    let live_cr4 = arch::read_cr4();
+    let ctrl_ok = fpu_model::verify_fpu_control_regs(live_cr0, live_cr4)
+        && fpu_model::verify_fpu_control_regs(st.cr0, st.cr4);
+    let baseline_ok = st.policy == FpuPolicy::FxsaveSse2Only
+        && st.features.fpu
+        && st.features.fxsr
+        && st.features.sse
+        && st.features.sse2;
+    let mask_ok = st.mxcsr_mask != 0 && (st.mxcsr_mask & DEFAULT_MXCSR) == DEFAULT_MXCSR;
+
+    serial::print("# fpu-policy policy=");
+    serial::print(st.policy.as_str());
+    serial::kv_hex(" cr0", live_cr0);
+    serial::kv_hex(" cr4", live_cr4);
+    serial::kv_hex(" mxcsr_mask", st.mxcsr_mask as u64);
+    serial::kv(" xsave", st.features.xsave as u64);
+    serial::kv(" avx", st.features.avx as u64);
+    serial::print("\n");
+
+    let ok = ctrl_ok && baseline_ok && mask_ok;
+    suite.check(
+        ok,
+        if ok {
+            "fpu-sse2-policy-cr0-cr4-mxcsr-mask-verified"
+        } else {
+            "fpu-policy-or-ctrl-mismatch"
+        },
+    );
+}
+
+fn fpu_ring3_preempt_xmm_isolation(suite: &mut Suite) {
+    suite.begin("fpu-ring3-preempt-xmm-isolation");
+    let Some(before) = LeakSnapshot::capture() else {
+        suite.fail("leak-snapshot-failed");
+        return;
+    };
+
+    let Some((as_1, cr3_1, p1)) = setup_user_space(test_probes::PAYLOAD_FPU_PREEMPT, None) else {
+        suite.fail("setup-fpu-as1-failed");
+        return;
+    };
+    let Some((as_2, cr3_2, p2)) = setup_user_space(test_probes::PAYLOAD_FPU_PREEMPT, None) else {
+        let _ = mm::destroy_user_address_space(as_1);
+        suite.fail("setup-fpu-as2-failed");
+        return;
+    };
+
+    // Distinct MXCSR rounding modes (0x3F80 = round-down, 0x5F80 = round-up),
+    // distinct x87 ST(0) doubles, and distinct 256-byte XMM0..XMM15 patterns.
+    let seed_ok = seed_fpu_pattern(p1, 0x3F80, F64_BITS_PI, 0x1111_2222_AAAA_BBBB)
+        && seed_fpu_pattern(p2, 0x5F80, F64_BITS_NEG_E, 0x9999_8888_5555_4444);
+
+    let cfg1 = UserThreadConfig {
+        address_space_id: as_1.as_u64(),
+        cr3_phys: cr3_1,
+        personality: ProcessPersonality::Native,
+        fs_base: 0,
+        gs_base: 0,
+        user_entry: USER_CODE_VA,
+        user_rsp: USER_STACK_TOP_VA,
+        user_arg: USER_DATA_VA,
+    };
+    let cfg2 = UserThreadConfig {
+        address_space_id: as_2.as_u64(),
+        cr3_phys: cr3_2,
+        personality: ProcessPersonality::Native,
+        fs_base: 0,
+        gs_base: 0,
+        user_entry: USER_CODE_VA,
+        user_rsp: USER_STACK_TOP_VA,
+        user_arg: USER_DATA_VA,
+    };
+
+    let switches_before = sched::stats().context_switches;
+    let mut exit1_ok = false;
+    let mut exit2_ok = false;
+    let mut it1 = 0u64;
+    let mut it2 = 0u64;
+    let mut corr1 = u64::MAX;
+    let mut corr2 = u64::MAX;
+
+    if seed_ok {
+        match (sched::spawn_user(cfg1), sched::spawn_user(cfg2)) {
+            (Ok(tid1), Ok(tid2)) => {
+                sched::sleep_ticks(14);
+                for _ in 0..30 {
+                    let c1 = hhdm_read_u64(p1, 0x00).unwrap_or(0);
+                    let c2 = hhdm_read_u64(p2, 0x00).unwrap_or(0);
+                    let sw = sched::stats()
+                        .context_switches
+                        .saturating_sub(switches_before);
+                    if c1 >= 500 && c2 >= 500 && sw >= 6 {
+                        break;
+                    }
+                    sched::sleep_ticks(2);
+                }
+                let _ = hhdm_write_u64(p1, 0x08, 1);
+                let _ = hhdm_write_u64(p2, 0x08, 1);
+                exit1_ok = sched::wait_thread(tid1) == ThreadExitStatus::Exited(0);
+                exit2_ok = sched::wait_thread(tid2) == ThreadExitStatus::Exited(0);
+                reap_until_settled();
+                it1 = hhdm_read_u64(p1, 0x00).unwrap_or(0);
+                corr1 = hhdm_read_u64(p1, 0x10).unwrap_or(u64::MAX);
+                it2 = hhdm_read_u64(p2, 0x00).unwrap_or(0);
+                corr2 = hhdm_read_u64(p2, 0x10).unwrap_or(u64::MAX);
+            }
+            (Ok(tid1), Err(_)) => {
+                let _ = hhdm_write_u64(p1, 0x08, 1);
+                let _ = sched::wait_thread(tid1);
+            }
+            (Err(_), Ok(tid2)) => {
+                let _ = hhdm_write_u64(p2, 0x08, 1);
+                let _ = sched::wait_thread(tid2);
+            }
+            (Err(_), Err(_)) => {}
+        }
+    }
+
+    let switches_delta = sched::stats()
+        .context_switches
+        .saturating_sub(switches_before);
+    let destroyed = mm::destroy_user_address_space(as_1).is_ok()
+        && mm::destroy_user_address_space(as_2).is_ok();
+    let zero_leak = before.verify_zero_leak();
+    let gs_ok = kernel_gs_base_intact();
+
+    serial::print("# fpu-preempt it1=");
+    serial::print_u64(it1);
+    serial::kv(" it2", it2);
+    serial::kv(" corr1", corr1);
+    serial::kv(" corr2", corr2);
+    serial::kv(" switches", switches_delta);
+    serial::kv(" zero_leak", zero_leak as u64);
+    serial::print("\n");
+
+    let ok = seed_ok
+        && exit1_ok
+        && exit2_ok
+        && it1 >= 500
+        && it2 >= 500
+        && corr1 == 0
+        && corr2 == 0
+        && switches_delta >= 6
+        && destroyed
+        && zero_leak
+        && gs_ok;
+
+    suite.check(
+        ok,
+        if ok {
+            "ring3-preempt-xmm0-15-x87-mxcsr-isolated"
+        } else {
+            "ring3-fpu-preempt-isolation-failed"
+        },
+    );
+}
+
+fn fpu_ring3_reuse_clean_state(suite: &mut Suite) {
+    suite.begin("fpu-ring3-reuse-clean-state");
+    let Some(before) = LeakSnapshot::capture() else {
+        suite.fail("leak-snapshot-failed");
+        return;
+    };
+
+    // 1. Run a user thread that dirties MXCSR, x87 ST(0), and all XMM0..XMM15
+    //    with secret non-zero values, then exits cleanly and is reaped.
+    let mut dirty_exit_ok = false;
+    if let Some((as_dirty, cr3_dirty, p_dirty)) =
+        setup_user_space(test_probes::PAYLOAD_FPU_DIRTY_EXIT, None)
+    {
+        let seeded = seed_fpu_pattern(p_dirty, 0x3F80, F64_BITS_PI, 0xA5A5_A5A5_A5A5_A5A5);
+        let cfg = UserThreadConfig {
+            address_space_id: as_dirty.as_u64(),
+            cr3_phys: cr3_dirty,
+            personality: ProcessPersonality::Native,
+            fs_base: 0,
+            gs_base: 0,
+            user_entry: USER_CODE_VA,
+            user_rsp: USER_STACK_TOP_VA,
+            user_arg: USER_DATA_VA,
+        };
+        if seeded {
+            if let Ok(tid) = sched::spawn_user(cfg) {
+                dirty_exit_ok = sched::wait_thread(tid) == ThreadExitStatus::Exited(0);
+                reap_until_settled();
+            }
+        }
+        dirty_exit_ok &= mm::destroy_user_address_space(as_dirty).is_ok();
+    }
+
+    // 2. Immediately spawn a fresh Ring 3 thread (reusing the scrubbed TCB/FPU
+    //    slot) and snapshot live FCW/FSW/MXCSR/XMM0..15 before touching them.
+    let inspected = run_inspect_clean_fpu();
+    let (fcw, fsw, mxcsr, xmm_zero) = inspected.unwrap_or((0, u16::MAX, 0, false));
+    let clean_ok =
+        inspected.is_some() && fcw == DEFAULT_FCW && fsw == 0 && mxcsr == DEFAULT_MXCSR && xmm_zero;
+
+    let zero_leak = before.verify_zero_leak();
+    let gs_ok = kernel_gs_base_intact();
+
+    serial::print("# fpu-reuse dirty=");
+    serial::print_u64(dirty_exit_ok as u64);
+    serial::kv_hex(" fcw", fcw as u64);
+    serial::kv_hex(" fsw", fsw as u64);
+    serial::kv_hex(" mxcsr", mxcsr as u64);
+    serial::kv(" xmm_zero", xmm_zero as u64);
+    serial::kv(" zero_leak", zero_leak as u64);
+    serial::print("\n");
+
+    let ok = dirty_exit_ok && clean_ok && zero_leak && gs_ok;
+    suite.check(
+        ok,
+        if ok {
+            "ring3-fpu-reuse-zeroed-xmm-default-fcw-mxcsr-verified"
+        } else {
+            "ring3-fpu-reuse-leak-or-default-mismatch"
+        },
+    );
+}
+
+fn fpu_ring3_fp_fault_containment(suite: &mut Suite) {
+    suite.begin("fpu-ring3-fp-fault-containment");
+    let Some(before) = LeakSnapshot::capture() else {
+        suite.fail("leak-snapshot-failed");
+        return;
+    };
+
+    // 1. Ring 3 unmasked x87 divide-by-zero + fwait -> genuine `#MF` (vector 16).
+    let mut mf_data = [0u8; 24];
+    mf_data[0..2].copy_from_slice(&0x037Bu16.to_le_bytes()); // FCW with ZM (bit 2) unmasked
+    mf_data[8..16].copy_from_slice(&F64_BITS_ONE.to_le_bytes());
+    mf_data[16..24].copy_from_slice(&F64_BITS_ZERO.to_le_bytes());
+    let st_mf = run_single_fault_case(
+        test_probes::PAYLOAD_FPU_FAULT_MF,
+        USER_DATA_VA,
+        Some(&mf_data),
+    );
+    let mf_ok = matches!(
+        st_mf,
+        Some(ThreadExitStatus::Faulted(f)) if f.vector == VEC_MF && f.error_code == 0
+    );
+
+    // 2. Ring 3 SSE2 misaligned `movdqa xmm0, [USER_DATA_VA + 1]` -> genuine
+    //    `#GP(0)` (vector 13) at `USER_CODE_VA`.
+    let st_sse_gp =
+        run_single_fault_case(test_probes::PAYLOAD_FPU_FAULT_SSE_ALIGN, USER_DATA_VA, None);
+    let sse_gp_ok = matches!(
+        st_sse_gp,
+        Some(ThreadExitStatus::Faulted(f))
+            if f.vector == VEC_GP && f.error_code == 0 && f.rip == USER_CODE_VA
+    );
+
+    // 3. Verify live `CR4.OSXMMEXCPT = 1` and IDT gate 19 (`#XM`) wired to the
+    //    Ring 3 fault containment stub. (QEMU 8.2 TCG does not emulate unmasked
+    //    SSE `#XM` delivery — upstream QEMU GitLab #215; KVM/bare-metal needed
+    //    to trigger live vector 19.)
+    let (stubs_start, _) = traps::stub_table_bounds();
+    let xm_gate = cpu_tables::live_idt_entry(VEC_XM);
+    let xm_gate_ok = xm_gate.is_present()
+        && xm_gate.selector() == KERNEL_CS
+        && xm_gate.ist() == 0
+        && xm_gate.gate_type() == GATE_TYPE_INTERRUPT64
+        && xm_gate.dpl() == 0
+        && xm_gate.offset() == stub_address(stubs_start, VEC_XM);
+
+    // 4. Survivor thread must still observe clean default FCW/FSW/MXCSR/XMM0..15.
+    let survivor_clean = matches!(
+        run_inspect_clean_fpu(),
+        Some((fcw, fsw, mxcsr, xmm_zero))
+            if fcw == DEFAULT_FCW && fsw == 0 && mxcsr == DEFAULT_MXCSR && xmm_zero
+    );
+
+    let ctrl_ok = fpu_model::verify_fpu_control_regs(arch::read_cr0(), arch::read_cr4());
+    let if_ok = arch::interrupts_enabled();
+    let gs_ok = kernel_gs_base_intact();
+    let zero_leak = before.verify_zero_leak();
+
+    serial::print("# fpu-fault mf=");
+    serial::print_u64(mf_ok as u64);
+    serial::kv(" sse_gp", sse_gp_ok as u64);
+    serial::kv(" xm_gate", xm_gate_ok as u64);
+    serial::kv(" survivor", survivor_clean as u64);
+    serial::kv(" ctrl_ok", ctrl_ok as u64);
+    serial::kv(" gs_ok", gs_ok as u64);
+    serial::kv(" zero_leak", zero_leak as u64);
+    serial::print("\n");
+
+    let ok = mf_ok
+        && sse_gp_ok
+        && xm_gate_ok
+        && survivor_clean
+        && ctrl_ok
+        && if_ok
+        && gs_ok
+        && zero_leak;
+    suite.check(
+        ok,
+        if ok {
+            "ring3-mf-and-sse-align-gp-contained-xm-gate-and-clean-survivor-ok"
+        } else {
+            "ring3-fp-fault-containment-failed"
+        },
+    );
+}
+
+fn fpu_ring3_avx_gated_ud(suite: &mut Suite) {
+    suite.begin("fpu-ring3-avx-gated-ud");
+    let Some(before) = LeakSnapshot::capture() else {
+        suite.fail("leak-snapshot-failed");
+        return;
+    };
+
+    let st_avx = run_single_fault_case(test_probes::PAYLOAD_FPU_AVX_UD, 0, None);
+    let ud_ok = matches!(
+        st_avx,
+        Some(ThreadExitStatus::Faulted(f))
+            if f.vector == VEC_UD && f.error_code == 0 && f.rip == USER_CODE_VA
+    );
+    let osxsave_zero = (arch::read_cr4() & fpu_model::CR4_OSXSAVE) == 0;
+    let if_ok = arch::interrupts_enabled();
+    let gs_ok = kernel_gs_base_intact();
+    let zero_leak = before.verify_zero_leak();
+
+    serial::print("# fpu-avx ud_ok=");
+    serial::print_u64(ud_ok as u64);
+    serial::kv(" osxsave_zero", osxsave_zero as u64);
+    serial::kv(" gs_ok", gs_ok as u64);
+    serial::kv(" zero_leak", zero_leak as u64);
+    serial::print("\n");
+
+    let ok = ud_ok && osxsave_zero && if_ok && gs_ok && zero_leak;
+    suite.check(
+        ok,
+        if ok {
+            "ring3-avx-vex-trapped-ud-under-osxsave-0"
+        } else {
+            "ring3-avx-gating-check-failed"
         },
     );
 }

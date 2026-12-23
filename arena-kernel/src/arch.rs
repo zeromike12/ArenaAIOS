@@ -108,6 +108,7 @@ pub fn direction_flag_set() -> bool {
 pub const CR0_TS: u64 = 1 << 3;
 
 /// Enable hardware `#NM` trapping on any FPU/SIMD instruction (`CR0.TS = 1`).
+#[allow(dead_code)]
 pub fn enable_fpu_trap() {
     let cr0 = read_cr0();
     if (cr0 & CR0_TS) == 0 {
@@ -119,6 +120,7 @@ pub fn enable_fpu_trap() {
 
 /// True when `CR0.TS` is set (hardware FPU/SIMD trap active).
 #[cfg(feature = "test-exit")]
+#[allow(dead_code)]
 pub fn fpu_trap_enabled() -> bool {
     (read_cr0() & CR0_TS) != 0
 }

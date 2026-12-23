@@ -1,6 +1,6 @@
-# Limitations and unverified behaviour (P04)
+# Limitations and unverified behaviour (P05)
 
-Everything here is a deliberate P04 boundary or a known gap. Nothing in this
+Everything here is a deliberate P05 boundary or a known gap. Nothing in this
 list is a surprise found later; if something is missing, that is a bug in this
 document.
 
@@ -8,7 +8,7 @@ document.
 
 | Claim | Status |
 |---|---|
-| Builds and runs under QEMU/OVMF on x86-64 TCG (256 MiB & 512 MiB) | **Verified** (local Antigravity + CI, real guest boots) |
+| Builds and runs under QEMU/OVMF on x86-64 TCG (256 MiB & 512 MiB) | **Verified** (local Antigravity + CI, real guest boots + Rule 22 QMP display & terminal screenshots) |
 | Runs on physical hardware | **Not claimed, not tested.** No bare-metal boot has been attempted. |
 | KVM / hardware acceleration | **Not used.** The VM spec pins `accel=tcg` explicitly (ADR-0003). |
 | Other hypervisors, other firmware | **Not tested.** Only `-machine pc` with OVMF code+vars pflash. |
@@ -16,12 +16,13 @@ document.
 
 ## 2. Kernel capabilities implemented vs. deferred
 
-Implemented as of P04:
+Implemented as of P05:
 - **Boot ABI v2 higher-half kernel relocation:** Static-PIE (`R_X86_64_RELATIVE`
   only) kernel relocated to `KERNEL_VIRT_BASE = 0xFFFF_FFFF_8000_0000`
   (PML4[511]) with higher-half boot stack at `0xFFFF_FFFF_8200_0000`,
   higher-half kernel boot/MMIO data mappings at `0xFFFF_B000_0000_0000`
-  (PML4[352]), and **`PML4[0..256]` 100% empty** post-`CR3` activation.
+  (PML4[352]), SysV-aligned `_start -> kernel_main` (`RSP % 16 == 8`), and
+  **`PML4[0..256]` 100% empty** post-`CR3` activation.
 - **Ring 3 CPU tables, `PerCpuData`, and `SWAPGS`:** 7-qword GDT
   (`GDT_LIMIT = 0x37`: `KERNEL_CS = 0x08`, `KERNEL_DS = 0x10`,
   `USER_DS = 0x1B`, `USER_CS = 0x23`, 16-byte `TSS64 = 0x28`), `TSS.IST1` bound
@@ -47,14 +48,26 @@ Implemented as of P04:
   fail closed with `ERR_ENOSYS`), per-thread `FS_BASE`/`GS_BASE` context
   switching, and production Ring 3 exception containment (`Faulted` without
   crashing Ring 0 or sibling threads).
-- **Preemptive single-CPU scheduler & three-layer FPU/SIMD prohibition:**
-  64-slot FIFO round-robin scheduler preempting both Ring 0 and Ring 3 threads
-  with full 15-GPR preservation, `IrqGuard`/`IrqLock<T>`, soft-float kernel +
-  ELF disassembly audit + hardware `CR0.TS = 1` `#NM` trap until P05.
+- **FPU/SIMD (`x87 + SSE2`) eager context isolation & scoped Ring 0 soft-float
+  enforcement (P05, ADR-0012):** Fail-closed CPUID baseline validation
+  (`FPU`/`FXSR`/`SSE`/`SSE2`), `CR0.MP=1, NE=1, EM=0, TS=0` and
+  `CR4.OSFXSR=1, OSXMMEXCPT=1, OSXSAVE=0`, hardware `MXCSR_MASK` probing, eager
+  512-byte 16-byte-aligned `FXSAVE64`/`FXRSTOR64` per-thread switching across
+  cooperative yields and PIT preemption, clean architectural default scrubbing
+  on spawn and exit/reclaim (`FCW = 0x037F`, `FSW = 0`, `MXCSR = 0x1F80`,
+  zeroed `ST0..7`/`XMM0..15`), deterministic Ring 3 `#MF` / SSE2 `#GP` / AVX
+  `#UD` containment, and scoped `xtask::build` ELF disassembly audit permitting
+  ONLY the 3 audited `arena_fpu_*` assembly stubs while guaranteeing zero
+  compiler FPU/SIMD or red-zone usage anywhere in Ring 0.
+- **Preemptive single-CPU scheduler & Rule 22 visual evidence:** 64-slot FIFO
+  round-robin scheduler preempting both Ring 0 and Ring 3 threads with full
+  15-GPR + `FS_BASE`/`GS_BASE` + `x87`/`SSE2`/`MXCSR` preservation,
+  `IrqGuard`/`IrqLock<T>`, and mandatory QMP QEMU framebuffer + rendered serial
+  terminal PNG screenshots hashed into every qualification archive.
 
 Still deliberately absent (deferred to later roadmap phases):
-- FPU/SSE/AVX state management and `FXSAVE`/`XSAVE` policy (P05).
-- Typed capability tables, handles, `Vmo`, `Channel`, `WaitSet`, and IPC (P06).
+- Typed capability tables, handles, `Vmo`, `Channel`, `WaitSet`, `Job`, and
+  native IPC (P06).
 - Native ELF64 user executable loader, initramfs, and Ring 3 `init` (P07).
 - PCI/VirtIO drivers, GOP compositor / multi-desktop workspaces, storage,
   networking, audio (P09–P16).
@@ -68,20 +81,37 @@ Still deliberately absent (deferred to later roadmap phases):
 - Demand paging, swapping, copy-on-write, automatic user stack growth, and
   huge-page (2 MiB / 1 GiB) mapping or splitting.
 
-## 3. P04 user-mode, address-space, and syscall limitations (ADR-0011)
+## 3. P05 FPU/SIMD, user-mode, and TCG limitations (ADR-0011, ADR-0012)
 
-* **No user-mode FPU/SIMD until P05:** `CR0.TS = 1` remains active across both
-  Ring 0 and Ring 3. Any x87/MMX/SSE/AVX instruction executed in Ring 3 raises
-  `#NM` (vector 7), which Ring 3 fault containment cleanly terminates as
-  `ThreadExitStatus::Faulted(7)` without crashing the kernel.
+* **AVX / AVX2 / AVX-512 and `XSAVE`/`XCR0` intentionally gated off:**
+  `CPUID` discovers `XSAVE` and `AVX` and logs them accurately, while P05
+  keeps `CR4.OSXSAVE = 0` (`FpuPolicy::FxsaveSse2Only`). Any Ring 3 VEX/EVEX
+  instruction deterministically traps `#UD` (vector 6) and is contained cleanly
+  until later workloads (Mesa/3D/Linux/Windows) justify dynamic `XSAVE`/`XCR0`
+  buffers.
+* **QEMU 8.2.2 TCG `#XM` (vector 19) & `LDMXCSR` reserved-bit emulation gap:**
+  Upstream QEMU 8.2.2 TCG does not raise SSE `#XM` (vector 19) on unmasked SSE
+  arithmetic exceptions and silently masks reserved `MXCSR` bits in `LDMXCSR`
+  (upstream QEMU GitLab `#215`). P05 TCG qualification therefore proves live
+  Ring 3 x87 `#MF` (vector 16), live Ring 3 SSE2 misaligned `MOVDQA` `#GP(0)`
+  (vector 13), live `CR4.OSXMMEXCPT = 1`, live IDT vector-19 (`#XM`) gate
+  wiring to the Ring 3 fault containment path, and clean survivor state. Live
+  hardware delivery of `#XM` (vector 19) requires KVM or bare-metal x86-64
+  execution.
 * **No Ring 3 ELF loader or user init yet (P07):** Production `normal_boot`
-  (`arenaos.img`) initializes `SYSCALL`/`SMEP`/`SMAP` and executes the kernel
-  scheduler + heartbeat + idle threads; Ring 3 execution in P04 is exercised by
-  qualification test payloads strictly gated behind `feature = "test-exit"` and
-  verified absent from `arenaos.img` by `xtask::purity`.
+  (`arenaos.img`) initializes FPU/SIMD, `SYSCALL`, `SMEP`/`SMAP`, and executes
+  the kernel scheduler + heartbeat + idle threads; Ring 3 execution in P05 is
+  exercised by qualification test payloads strictly gated behind
+  `feature = "test-exit"` and verified absent from `arenaos.img` by
+  `xtask::purity`.
+* **No graphical GOP rendering yet (P10–P11):** The UEFI GOP framebuffer
+  (`1280×800`) is mapped into higher-half kernel memory (`fb_va`), so QMP
+  `screendump` captures remain on the initialized `1280×800` TianoCore OVMF GOP
+  surface until the native compositor and framebuffer renderer land in P10–P11.
 * **Bounded address-space and thread capacities:** `MAX_ADDRESS_SPACES = 32`,
-  `MAX_THREADS = 64` (2 reserved for bootstrap and idle), and
-  `MAX_THREAD_STACK_SLOTS = 64` (16 KiB guarded kernel stack per thread).
+  `MAX_THREADS = 64` (2 reserved for bootstrap and idle, 32 KiB static `.bss`
+  for `FPU_STATES`), and `MAX_THREAD_STACK_SLOTS = 64` (16 KiB guarded kernel
+  stack per thread).
 * **Non-Native personalities fail closed:** `ProcessPersonality::Linux` and
   `ProcessPersonality::WindowsNt` are wired into the TCB and syscall dispatcher
   and intentionally return `ERR_ENOSYS (-38)` for every syscall until P17 and

@@ -27,6 +27,7 @@
 #![allow(dead_code)]
 
 use crate::env;
+use crate::screenshot;
 use crate::sys;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -68,6 +69,8 @@ pub struct BootOutcome {
     pub firmware_sha256: String,
     pub command_line: String,
     pub machine: String,
+    /// Live QEMU framebuffer screenshot captured over QMP (`*-qemu-display.png`).
+    pub display_screenshot: Option<PathBuf>,
 }
 
 /// Build a FAT superfloppy image containing `\EFI\BOOT\BOOTX64.EFI`.
@@ -120,7 +123,8 @@ pub fn build_image(loader: &Path, out: &Path, sha_tag: &str) -> Result<(), Strin
     Ok(())
 }
 
-/// Boot one image under QEMU/OVMF with a hard host-side deadline.
+/// Boot one image under QEMU/OVMF with a hard host-side deadline and live QMP
+/// framebuffer capture (Rule 22).
 pub fn boot(plan: &BootPlan, art_dir: &Path) -> Result<BootOutcome, String> {
     let (code, vars) = env::find_ovmf().ok_or_else(|| {
         "OVMF firmware not found (install 'ovmf' or set OVMF_CODE/OVMF_VARS)".to_string()
@@ -138,12 +142,26 @@ pub fn boot(plan: &BootPlan, art_dir: &Path) -> Result<BootOutcome, String> {
     sys::copy(&vars, &vars_copy).map_err(|e| format!("copy OVMF vars: {e}"))?;
 
     sys::ensure_dir(&art_dir.join("serial")).map_err(|e| format!("create serial dir: {e}"))?;
+    sys::ensure_dir(&art_dir.join("screenshots"))
+        .map_err(|e| format!("create screenshots dir: {e}"))?;
     let serial_path = art_dir.join("serial").join(format!("{base}.log"));
     let debugcon = art_dir.join("serial").join(format!("{base}.debugcon.log"));
     let stderr_path = art_dir
         .join("serial")
         .join(format!("{base}.qemu.stderr.log"));
-    for p in [&serial_path, &debugcon, &stderr_path] {
+    let display_png_path = art_dir
+        .join("screenshots")
+        .join(format!("{base}-qemu-display.png"));
+    // Short /tmp Unix socket path avoids Linux's 108-byte sun_path limit.
+    let qmp_sock =
+        std::env::temp_dir().join(format!("arenaos-qmp-{}-{base}.sock", std::process::id()));
+    for p in [
+        &serial_path,
+        &debugcon,
+        &stderr_path,
+        &display_png_path,
+        &qmp_sock,
+    ] {
         let _ = std::fs::remove_file(p);
     }
 
@@ -160,6 +178,8 @@ pub fn boot(plan: &BootPlan, art_dir: &Path) -> Result<BootOutcome, String> {
         mem_arg,
         "-display".into(),
         "none".into(),
+        "-qmp".into(),
+        format!("unix:{},server=on,wait=off", qmp_sock.display()),
         "-drive".into(),
         format!("if=pflash,format=raw,readonly=on,file={}", code.display()),
         "-drive".into(),
@@ -194,21 +214,56 @@ pub fn boot(plan: &BootPlan, art_dir: &Path) -> Result<BootOutcome, String> {
 
     let deadline = Duration::from_secs(plan.timeout_s);
     let mut timed_out = false;
+    let mut display_captured = false;
+    let is_long_resident = base == "n" || base == "run";
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
-                if start.elapsed() > deadline {
+                let elapsed = start.elapsed();
+                if !display_captured && qmp_sock.exists() {
+                    let serial_now = std::fs::read_to_string(&serial_path).unwrap_or_default();
+                    let ready = if is_long_resident {
+                        serial_now.contains("ARENAOS-KERNEL-HEARTBEAT")
+                            || serial_now.contains("ARENAOS-KERNEL-IDLE")
+                            || elapsed >= Duration::from_secs(6)
+                    } else {
+                        serial_now.contains("ARENAOS-KERNEL-HANDOFF")
+                            || serial_now.contains("ARENAOS-KERNEL-ENTRY")
+                            || serial_now.contains("ARENAOS-BOOT-EXITOK")
+                            || serial_now.contains("ARENAOS-BOOT stage=framebuffer")
+                    };
+                    if ready
+                        && screenshot::capture_qmp_display_png(&qmp_sock, &display_png_path).is_ok()
+                    {
+                        display_captured = true;
+                    }
+                }
+                if elapsed > deadline {
+                    if !display_captured
+                        && qmp_sock.exists()
+                        && screenshot::capture_qmp_display_png(&qmp_sock, &display_png_path).is_ok()
+                    {
+                        display_captured = true;
+                    }
                     timed_out = true;
                     let _ = child.kill();
                     let reaped = child.wait().map_err(|e| format!("wait after kill: {e}"))?;
                     break reaped;
                 }
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::sleep(Duration::from_millis(if display_captured {
+                    20
+                } else {
+                    10
+                }));
             }
-            Err(e) => return Err(format!("wait for qemu: {e}")),
+            Err(e) => {
+                let _ = std::fs::remove_file(&qmp_sock);
+                return Err(format!("wait for qemu: {e}"));
+            }
         }
     };
+    let _ = std::fs::remove_file(&qmp_sock);
     let duration_ms = start.elapsed().as_millis();
     // A killed child yields SIGKILL (137 via the 128+signal convention). The
     // classifier's contract for every timeout case is 124, which is also what
@@ -225,6 +280,11 @@ pub fn boot(plan: &BootPlan, art_dir: &Path) -> Result<BootOutcome, String> {
     };
     let serial = sys::read(&serial_path).unwrap_or_default();
     let qemu_stderr = sys::read(&stderr_path).unwrap_or_default();
+    let display_screenshot = if display_captured && display_png_path.is_file() {
+        Some(display_png_path)
+    } else {
+        None
+    };
 
     Ok(BootOutcome {
         qemu_status,
@@ -239,5 +299,6 @@ pub fn boot(plan: &BootPlan, art_dir: &Path) -> Result<BootOutcome, String> {
         firmware_sha256,
         command_line: full_args.join(" "),
         machine: machine.to_string(),
+        display_screenshot,
     })
 }

@@ -33,6 +33,8 @@ pub const VEC_NMI: u8 = 2;
 pub const VEC_BP: u8 = 3;
 /// Exception vector: `#UD` Invalid Opcode.
 pub const VEC_UD: u8 = 6;
+/// Exception vector: `#NM` Device Not Available (FPU/SIMD).
+pub const VEC_NM: u8 = 7;
 /// Exception vector: `#DF` Double Fault (uses IST1).
 pub const VEC_DF: u8 = 8;
 /// Exception vector: `#TS` Invalid TSS.
@@ -45,8 +47,12 @@ pub const VEC_SS: u8 = 12;
 pub const VEC_GP: u8 = 13;
 /// Exception vector: `#PF` Page Fault.
 pub const VEC_PF: u8 = 14;
+/// Exception vector: `#MF` x87 Floating-Point Error.
+pub const VEC_MF: u8 = 16;
 /// Exception vector: `#AC` Alignment Check.
 pub const VEC_AC: u8 = 17;
+/// Exception vector: `#XM` SIMD Floating-Point Exception.
+pub const VEC_XM: u8 = 19;
 /// Exception vector: `#CP` Control Protection Exception.
 pub const VEC_CP: u8 = 21;
 /// Exception vector: `#VC` VMM Communication Exception.

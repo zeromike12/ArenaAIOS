@@ -293,6 +293,23 @@ pub fn run(args: &[String]) -> u8 {
                 .find(|c| c.id == "n")
                 .expect("normal case missing");
             let verdict = classify::classify(normal_spec, o.qemu_status, &o.serial);
+            let term_png = dir.join("screenshots").join("run-terminal.png");
+            let _ = crate::screenshot::render_terminal_png(
+                "ArenaOS [run] normal product boot",
+                &format!(
+                    "exit={} | {} ms | {}",
+                    o.qemu_status, o.duration_ms, o.machine
+                ),
+                verdict.classification.as_str(),
+                &o.serial,
+                &term_png,
+            );
+            if let Some(ref disp) = o.display_screenshot {
+                println!("[run] qemu display screenshot: {}", disp.display());
+            }
+            if term_png.is_file() {
+                println!("[run] terminal screenshot:     {}", term_png.display());
+            }
             match verdict.classification {
                 Classification::Pass => {
                     println!(
@@ -387,7 +404,7 @@ fn lane_quick(repo: &Path) -> u8 {
             "quick lane exceeded {BUDGET_QUICK_MS} ms budget (took {ms} ms)"
         ));
     }
-    finish_lane(&dir, "P04", "quick", &reasons, &timings, ms)
+    finish_lane(&dir, "P05", "quick", &reasons, &timings, ms)
 }
 
 fn lane_guest(repo: &Path) -> u8 {
@@ -449,6 +466,23 @@ fn lane_guest(repo: &Path) -> u8 {
             rec.verdict.reasons.join("; ")
         ));
     }
+    if !rec.terminal_screenshot_path.is_file() {
+        reasons.push("guest lane missing mandatory terminal screenshot (Rule 22)".into());
+    } else {
+        println!(
+            "[guest] terminal screenshot:     {}",
+            rec.terminal_screenshot_path.display()
+        );
+    }
+    match &rec.display_screenshot_path {
+        Some(p) if p.is_file() => {
+            println!("[guest] qemu display screenshot: {}", p.display());
+        }
+        _ => {
+            reasons
+                .push("guest lane missing mandatory QMP QEMU display screenshot (Rule 22)".into());
+        }
+    }
     let ms = start.elapsed().as_millis();
     write_timings(&dir, &timings, ms);
     write_verify_script(&dir.join("verify.sh"));
@@ -457,7 +491,7 @@ fn lane_guest(repo: &Path) -> u8 {
             "guest lane exceeded {BUDGET_GUEST_MS} ms budget (took {ms} ms)"
         ));
     }
-    finish_lane(&dir, "P04", "guest", &reasons, &timings, ms)
+    finish_lane(&dir, "P05", "guest", &reasons, &timings, ms)
 }
 
 fn lane_phase(repo: &Path, mode: &str) -> u8 {
@@ -646,7 +680,7 @@ fn lane_phase(repo: &Path, mode: &str) -> u8 {
     let mut environment_gaps = Vec::new();
     if !Path::new("/dev/kvm").exists() {
         environment_gaps.push(
-            "KVM absent on host: TCG evidence only; not hardware proof (accepted for P04)"
+            "KVM absent on host: TCG evidence only; not hardware proof (accepted for P05)"
                 .to_string(),
         );
     }
@@ -661,7 +695,7 @@ fn lane_phase(repo: &Path, mode: &str) -> u8 {
         .unwrap_or_default();
 
     let report = RunReport {
-        phase: "P04".into(),
+        phase: "P05".into(),
         mode: if full { "full".into() } else { "image".into() },
         commit_sha: commit.clone(),
         dirty,
@@ -795,6 +829,28 @@ fn boot_case(plan: &BootPlan, spec: &classify::CaseSpec, dir: &Path) -> Result<C
     let raw_log = dir.join("serial").join(format!("{}.log", spec.id));
     let _ = sys::write(&raw_log, &outcome.serial);
     let verdict = classify::classify(spec, outcome.qemu_status, &outcome.serial);
+
+    // Mandatory rendered terminal screenshot for every case (Rule 22).
+    let term_png = dir
+        .join("screenshots")
+        .join(format!("{}-terminal.png", spec.id));
+    let family = crate::report::family_name(&spec.family);
+    crate::screenshot::render_terminal_png(
+        &format!("ArenaOS [{}] {}", spec.id, family),
+        &format!(
+            "exit={} (expect {}) | {} ms | {}",
+            outcome.qemu_status, spec.expect_status, outcome.duration_ms, outcome.machine
+        ),
+        verdict.classification.as_str(),
+        &outcome.serial,
+        &term_png,
+    )?;
+    let terminal_screenshot_sha256 = sys::sha256_file(&term_png).map_err(|e| e.to_string())?;
+    let display_screenshot_sha256 = match &outcome.display_screenshot {
+        Some(p) if p.is_file() => Some(sys::sha256_file(p).map_err(|e| e.to_string())?),
+        _ => None,
+    };
+
     Ok(CaseRecord {
         spec: spec.clone(),
         verdict,
@@ -807,6 +863,10 @@ fn boot_case(plan: &BootPlan, spec: &classify::CaseSpec, dir: &Path) -> Result<C
         loader_sha256: outcome.loader_sha256,
         firmware_sha256: outcome.firmware_sha256,
         command_line: outcome.command_line,
+        display_screenshot_path: outcome.display_screenshot,
+        display_screenshot_sha256,
+        terminal_screenshot_path: term_png,
+        terminal_screenshot_sha256,
     })
 }
 
@@ -850,7 +910,7 @@ fn fail_lane(dir: &Path, lane: &str, reasons: Vec<String>) -> u8 {
     let _ = sys::write(
         &dir.join("summary.json"),
         &Json::obj()
-            .set("phase", "P04")
+            .set("phase", "P05")
             .set("mode", lane)
             .set("overall", "FAIL")
             .set(

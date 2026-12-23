@@ -98,6 +98,21 @@ pub fn verify_archive(dir: &Path) -> u8 {
                     let id = c.get_str("id").unwrap_or("?");
                     let path = dir.join("receipts").join(format!("{id}.json"));
                     check(path.is_file(), format!("receipt file for case {id}"));
+                    let term_png = dir.join("screenshots").join(format!("{id}-terminal.png"));
+                    check(
+                        term_png.is_file(),
+                        format!("terminal screenshot for case {id}"),
+                    );
+                    let family = c.get_str("family").unwrap_or("");
+                    if family == "qualify" || family == "normal" {
+                        let disp_png = dir
+                            .join("screenshots")
+                            .join(format!("{id}-qemu-display.png"));
+                        check(
+                            disp_png.is_file(),
+                            format!("qemu display screenshot for case {id}"),
+                        );
+                    }
                     if let Some(rt) = sys::read(&path) {
                         if let Ok(rj) = Json::parse(&rt) {
                             let c_serial = c.get_str("serial_sha256").unwrap_or("");
@@ -233,6 +248,17 @@ fn fixture_records(dir: &Path) -> Vec<CaseRecord> {
         );
         let serial_path = dir.join("serial").join(format!("{}.log", spec.id));
         let _ = std::fs::write(&serial_path, &serial);
+        let _ = std::fs::create_dir_all(dir.join("screenshots"));
+        let term_path = dir
+            .join("screenshots")
+            .join(format!("{}-terminal.png", spec.id));
+        let disp_path = dir
+            .join("screenshots")
+            .join(format!("{}-qemu-display.png", spec.id));
+        let tiny_png = crate::screenshot::encode_rgb_png(2, 2, &[0u8; 12]).expect("tiny png");
+        let _ = std::fs::write(&term_path, &tiny_png);
+        let _ = std::fs::write(&disp_path, &tiny_png);
+        let tiny_sha = sys::sha256_bytes(&tiny_png);
         out.push(CaseRecord {
             verdict,
             qemu_status: spec.expect_status,
@@ -247,6 +273,10 @@ fn fixture_records(dir: &Path) -> Vec<CaseRecord> {
             firmware_sha256: "c".repeat(64),
             command_line: "qemu-system-x86_64 -machine pc,accel=tcg".into(),
             serial_path,
+            display_screenshot_path: Some(disp_path),
+            display_screenshot_sha256: Some(tiny_sha.clone()),
+            terminal_screenshot_path: term_path,
+            terminal_screenshot_sha256: tiny_sha,
             spec,
         });
     }
@@ -255,7 +285,7 @@ fn fixture_records(dir: &Path) -> Vec<CaseRecord> {
 
 fn base_report(records: Vec<CaseRecord>, commit: String, dir: &Path) -> crate::report::RunReport {
     crate::report::RunReport {
-        phase: "P04".into(),
+        phase: "P05".into(),
         mode: "negative-test".into(),
         commit_sha: commit,
         dirty: false,

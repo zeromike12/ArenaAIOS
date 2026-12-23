@@ -23,6 +23,7 @@ mod json;
 mod pipeline;
 mod purity;
 mod report;
+mod screenshot;
 mod sha;
 mod sys;
 mod verify;

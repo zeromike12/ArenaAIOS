@@ -38,6 +38,10 @@ pub struct CaseRecord {
     pub loader_sha256: String,
     pub firmware_sha256: String,
     pub command_line: String,
+    pub display_screenshot_path: Option<PathBuf>,
+    pub display_screenshot_sha256: Option<String>,
+    pub terminal_screenshot_path: PathBuf,
+    pub terminal_screenshot_sha256: String,
 }
 
 /// One timing sample.
@@ -168,7 +172,7 @@ fn case_json(rec: &CaseRecord) -> Json {
         let start = lines.len().saturating_sub(6);
         lines[start..].join(" | ")
     };
-    Json::obj()
+    let mut obj = Json::obj()
         .set("id", rec.spec.id.clone())
         .set("family", family)
         .set("boot_lines", Json::Arr(boot_lines))
@@ -180,6 +184,14 @@ fn case_json(rec: &CaseRecord) -> Json {
         .set("duration_ms", rec.duration_ms)
         .set("serial_path", relative_to(&rec.serial_path))
         .set("serial_sha256", rec.serial_sha256.clone())
+        .set(
+            "terminal_screenshot_path",
+            relative_to(&rec.terminal_screenshot_path),
+        )
+        .set(
+            "terminal_screenshot_sha256",
+            rec.terminal_screenshot_sha256.clone(),
+        )
         .set("image_sha256", rec.image_sha256.clone())
         .set("loader_sha256", rec.loader_sha256.clone())
         .set("firmware_sha256", rec.firmware_sha256.clone())
@@ -195,7 +207,13 @@ fn case_json(rec: &CaseRecord) -> Json {
                     .map(|r| Json::str(r.clone()))
                     .collect(),
             ),
-        )
+        );
+    if let (Some(dp), Some(ds)) = (&rec.display_screenshot_path, &rec.display_screenshot_sha256) {
+        obj = obj
+            .set("display_screenshot_path", relative_to(dp))
+            .set("display_screenshot_sha256", ds.clone());
+    }
+    obj
 }
 
 /// Path relative to the repository `out/` directory (archives live there).
@@ -255,6 +273,27 @@ impl RunReport {
             }
             if !c.serial_path.is_file() {
                 reasons.push(format!("case {}: raw serial log missing", c.spec.id));
+            }
+            if !c.terminal_screenshot_path.is_file() || c.terminal_screenshot_sha256.len() != 64 {
+                reasons.push(format!(
+                    "case {}: mandatory terminal screenshot missing (Rule 22)",
+                    c.spec.id
+                ));
+            }
+            if matches!(c.spec.family, CaseFamily::Qualify | CaseFamily::Normal) {
+                let ok = c
+                    .display_screenshot_path
+                    .as_ref()
+                    .is_some_and(|p| p.is_file())
+                    && c.display_screenshot_sha256
+                        .as_ref()
+                        .is_some_and(|h| h.len() == 64);
+                if !ok {
+                    reasons.push(format!(
+                        "case {}: mandatory QMP QEMU display screenshot missing (Rule 22)",
+                        c.spec.id
+                    ));
+                }
             }
         }
         reasons
