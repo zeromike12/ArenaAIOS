@@ -285,7 +285,7 @@ fn fixture_records(dir: &Path) -> Vec<CaseRecord> {
 
 fn base_report(records: Vec<CaseRecord>, commit: String, dir: &Path) -> crate::report::RunReport {
     crate::report::RunReport {
-        phase: "P05".into(),
+        phase: "P06".into(),
         mode: "negative-test".into(),
         commit_sha: commit,
         dirty: false,

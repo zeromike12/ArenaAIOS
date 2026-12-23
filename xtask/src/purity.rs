@@ -27,7 +27,7 @@ use crate::sys;
 use std::path::Path;
 
 /// Strings that must never appear in the production kernel image.
-pub const FORBIDDEN_KERNEL_STRINGS: [&str; 36] = [
+pub const FORBIDDEN_KERNEL_STRINGS: [&str; 42] = [
     "ARENAOS-TEST-BEGIN",
     "ARENAOS-TEST-PASS",
     "ARENAOS-TEST-FAIL",
@@ -64,6 +64,12 @@ pub const FORBIDDEN_KERNEL_STRINGS: [&str; 36] = [
     "# fpu-reuse",
     "# fpu-fault",
     "# fpu-avx",
+    "# cap-handle",
+    "# cap-vmo",
+    "# cap-channel",
+    "# cap-waitset",
+    "# cap-job",
+    "# cap-adv",
 ];
 
 /// Strings that must never appear in the production loader image.

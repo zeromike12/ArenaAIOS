@@ -16,6 +16,7 @@
 //! markers or exit port (see `docs/TESTING.md`, "product purity").
 
 use crate::arch;
+use crate::cap_model::JobQuota;
 use crate::clock;
 use crate::cpu::{
     decode_tss64_base, decode_tss64_limit, encode_code64_descriptor, encode_data_descriptor,
@@ -31,6 +32,7 @@ use crate::idt::{
     VEC_GP, VEC_MF, VEC_PF, VEC_TIMER, VEC_UD, VEC_XM,
 };
 use crate::mm::{self, MemorySummary};
+use crate::objects;
 use crate::paging::{
     kernel_va_to_phys, MapError, MemoryType, PagePerms, CR0_WP, EFER_NXE, HHDM_BASE,
     KERNEL_BOOT_DATA_BASE, KERNEL_BOOT_STACK_VIRT_TOP, KERNEL_VIRT_BASE, KERNEL_VMAP_BASE,
@@ -57,8 +59,10 @@ use arena_abi::handoff::{
 };
 use arena_abi::marker;
 use arena_abi::syscall::{
-    ProcessPersonality, ERR_EFAULT, ERR_EINVAL, ERR_ENOSYS, SYSCALL_ABI_VERSION,
-    SYSCALL_FMASK_VALUE,
+    ObjectKind, ProcessPersonality, ERR_EACCES, ERR_EAGAIN, ERR_EBADF, ERR_EFAULT, ERR_EINVAL,
+    ERR_ENOMEM, ERR_ENOSYS, ERR_EPIPE, ERR_ETIMEDOUT, RIGHTS_DEFAULT_EVENT, RIGHTS_DEFAULT_JOB,
+    RIGHTS_DEFAULT_VMO, RIGHT_READ, RIGHT_WAIT, SIG_PEER_CLOSED, SIG_READABLE, SIG_SIGNALED,
+    SIG_TERMINATED, SYSCALL_ABI_VERSION, SYSCALL_FMASK_VALUE,
 };
 use arena_abi::validate::{validate, HandoffError};
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -241,6 +245,14 @@ pub fn run_all(suite: &mut Suite, info: &BootInfo) {
     fpu_ring3_reuse_clean_state(suite);
     fpu_ring3_fp_fault_containment(suite);
     fpu_ring3_avx_gated_ud(suite);
+
+    // ---- P06 Native object model, capabilities, VMO, Channel, WaitSet, Job -
+    cap_handle_rights_and_stale(suite);
+    cap_vmo_shared_map_and_wx(suite);
+    cap_channel_ipc_and_peer_exit(suite);
+    cap_waitset_multiplex_and_timeout(suite);
+    cap_job_workspace_quota_and_kill(suite);
+    cap_syscall_adversarial_and_personality(suite);
 
     arch::cli();
 
@@ -3720,6 +3732,827 @@ fn fpu_ring3_avx_gated_ud(suite: &mut Suite) {
             "ring3-avx-vex-trapped-ud-under-osxsave-0"
         } else {
             "ring3-avx-gating-check-failed"
+        },
+    );
+}
+
+// ---- P06 Native object model, capabilities, and IPC qualification suite ----
+
+struct ManagedProcess {
+    pid: u64,
+    as_id: mm::AddressSpaceId,
+    cr3_phys: u64,
+    data_phys: u64,
+    personality: ProcessPersonality,
+}
+
+impl ManagedProcess {
+    fn create(
+        job_ref: crate::cap_model::ObjectRef,
+        personality: ProcessPersonality,
+        code: &[u8],
+    ) -> Option<Self> {
+        let (pid, as_id, cr3_phys) = objects::create_process(job_ref, personality).ok()?;
+        if mm::alloc_and_map_user_page(as_id, USER_CODE_VA, PagePerms::USER_RX, Some(code)).is_err()
+        {
+            let _ = objects::destroy_process(pid);
+            return None;
+        }
+        let Ok(data_phys) =
+            mm::alloc_and_map_user_page(as_id, USER_DATA_VA, PagePerms::USER_RW, None)
+        else {
+            let _ = objects::destroy_process(pid);
+            return None;
+        };
+        if mm::alloc_and_map_user_page(as_id, USER_STACK_PAGE_VA, PagePerms::USER_RW, None).is_err()
+        {
+            let _ = objects::destroy_process(pid);
+            return None;
+        }
+        Some(Self {
+            pid,
+            as_id,
+            cr3_phys,
+            data_phys,
+            personality,
+        })
+    }
+
+    fn spawn(&self) -> Option<crate::sched_core::ThreadId> {
+        let cfg = UserThreadConfig {
+            address_space_id: self.as_id.as_u64(),
+            cr3_phys: self.cr3_phys,
+            personality: self.personality,
+            fs_base: 0,
+            gs_base: 0,
+            user_entry: USER_CODE_VA,
+            user_rsp: USER_STACK_TOP_VA,
+            user_arg: USER_DATA_VA,
+        };
+        let tid = sched::spawn_user_in_process(cfg, self.pid).ok()?;
+        if objects::register_process_thread(self.pid, tid).is_err() {
+            return None;
+        }
+        Some(tid)
+    }
+
+    fn read_u64(&self, offset: usize) -> Option<u64> {
+        hhdm_read_u64(self.data_phys, offset)
+    }
+
+    fn read_i64(&self, offset: usize) -> Option<i64> {
+        self.read_u64(offset).map(|v| v as i64)
+    }
+
+    fn read_u32(&self, offset: usize) -> Option<u32> {
+        let aligned = offset & !7;
+        let word = self.read_u64(aligned)?;
+        if (offset & 4) == 0 {
+            Some(word as u32)
+        } else {
+            Some((word >> 32) as u32)
+        }
+    }
+
+    fn write_u64(&self, offset: usize, val: u64) -> bool {
+        hhdm_write_u64(self.data_phys, offset, val)
+    }
+}
+
+fn cap_handle_rights_and_stale(suite: &mut Suite) {
+    suite.begin("cap-handle-rights-and-stale");
+    let Some(before) = LeakSnapshot::capture() else {
+        suite.fail("leak-snapshot-failed");
+        return;
+    };
+
+    let Ok(job) = objects::create_job(JobQuota::default_for_workspace(7)) else {
+        suite.fail("create-job-failed");
+        return;
+    };
+    let Some(proc_h) = ManagedProcess::create(
+        job,
+        ProcessPersonality::Native,
+        test_probes::PAYLOAD_CAP_HANDLE_RIGHTS,
+    ) else {
+        objects::release_job(job);
+        suite.fail("create-process-failed");
+        return;
+    };
+
+    let exit_ok = if let Some(tid) = proc_h.spawn() {
+        sched::wait_thread(tid) == ThreadExitStatus::Exited(0)
+    } else {
+        false
+    };
+    reap_until_settled();
+
+    let h_vmo = proc_h.read_u64(0x00).unwrap_or(0);
+    let r_info = proc_h.read_i64(0x08).unwrap_or(-1);
+    let h_vmo_ro = proc_h.read_u64(0x10).unwrap_or(0);
+    let r_esc1 = proc_h.read_i64(0x18).unwrap_or(0);
+    let h_vmo_ro_dup = proc_h.read_u64(0x20).unwrap_or(0);
+    let r_esc2 = proc_h.read_i64(0x28).unwrap_or(0);
+    let r_wr_ok = proc_h.read_i64(0x30).unwrap_or(0);
+    let r_wr_ro = proc_h.read_i64(0x38).unwrap_or(0);
+    let r_rd_ro = proc_h.read_i64(0x40).unwrap_or(0);
+    let r_close_ok = proc_h.read_i64(0x48).unwrap_or(-1);
+    let r_close_stale = proc_h.read_i64(0x50).unwrap_or(0);
+    let r_rd_stale = proc_h.read_i64(0x58).unwrap_or(0);
+    let r_forged = proc_h.read_i64(0x60).unwrap_or(0);
+    let h_ev = proc_h.read_u64(0x68).unwrap_or(0);
+    let r_stale_after_reuse = proc_h.read_i64(0x70).unwrap_or(0);
+    let r_wrong_kind = proc_h.read_i64(0x78).unwrap_or(0);
+
+    let info_kind = proc_h.read_u32(0x100).unwrap_or(0);
+    let info_rights = proc_h.read_u32(0x104).unwrap_or(0);
+    let info_ws = proc_h.read_u32(0x10C).unwrap_or(0);
+    let info_size = proc_h.read_u64(0x110).unwrap_or(0);
+    let readback_val = proc_h.read_u64(0x208).unwrap_or(0);
+
+    let destroyed = objects::destroy_process(proc_h.pid).is_ok();
+    objects::release_job(job);
+    let obj_clean = objects::stats().all_zero();
+    let zero_leak = before.verify_zero_leak();
+
+    serial::print("# cap-handle exit=");
+    serial::print_u64(exit_ok as u64);
+    serial::kv(
+        " info_ok",
+        (r_info == 0 && info_ws == 7 && info_size == 4096) as u64,
+    );
+    serial::kv(
+        " esc_denied",
+        (r_esc1 == ERR_EACCES && r_esc2 == ERR_EACCES) as u64,
+    );
+    serial::kv(
+        " stale_denied",
+        (r_close_stale == ERR_EBADF && r_stale_after_reuse == ERR_EBADF) as u64,
+    );
+    serial::kv(" obj_clean", obj_clean as u64);
+    serial::kv(" zero_leak", zero_leak as u64);
+    serial::print("\n");
+
+    let ok = exit_ok
+        && h_vmo > 0
+        && r_info == 0
+        && info_kind == ObjectKind::Vmo as u32
+        && info_rights == RIGHTS_DEFAULT_VMO
+        && info_ws == 7
+        && info_size == 4096
+        && h_vmo_ro > 0
+        && h_vmo_ro_dup > 0
+        && r_esc1 == ERR_EACCES
+        && r_esc2 == ERR_EACCES
+        && r_wr_ok == 8
+        && r_wr_ro == ERR_EACCES
+        && r_rd_ro == 8
+        && readback_val == 0xCAFE_BABE_1234_5678
+        && r_close_ok == 0
+        && r_close_stale == ERR_EBADF
+        && r_rd_stale == ERR_EBADF
+        && r_forged == ERR_EBADF
+        && h_ev > 0
+        && h_ev != h_vmo_ro
+        && r_stale_after_reuse == ERR_EBADF
+        && r_wrong_kind == ERR_EINVAL
+        && destroyed
+        && obj_clean
+        && zero_leak;
+
+    suite.check(
+        ok,
+        if ok {
+            "handle-attenuation-stale-generation-and-kind-checks-verified"
+        } else {
+            "cap-handle-rights-or-stale-check-failed"
+        },
+    );
+}
+
+fn cap_vmo_shared_map_and_wx(suite: &mut Suite) {
+    suite.begin("cap-vmo-shared-map-and-wx");
+    let Some(before) = LeakSnapshot::capture() else {
+        suite.fail("leak-snapshot-failed");
+        return;
+    };
+
+    let Ok(job) = objects::create_job(JobQuota::default_for_workspace(11)) else {
+        suite.fail("create-job-failed");
+        return;
+    };
+    let Some(prod) = ManagedProcess::create(
+        job,
+        ProcessPersonality::Native,
+        test_probes::PAYLOAD_CAP_VMO_PRODUCER,
+    ) else {
+        objects::release_job(job);
+        suite.fail("create-prod-failed");
+        return;
+    };
+    let Some(cons) = ManagedProcess::create(
+        job,
+        ProcessPersonality::Native,
+        test_probes::PAYLOAD_CAP_VMO_CONSUMER,
+    ) else {
+        let _ = objects::destroy_process(prod.pid);
+        objects::release_job(job);
+        suite.fail("create-cons-failed");
+        return;
+    };
+
+    let Ok((h_p, h_c)) = objects::create_channel_between(prod.pid, cons.pid) else {
+        let _ = objects::destroy_process(prod.pid);
+        let _ = objects::destroy_process(cons.pid);
+        objects::release_job(job);
+        suite.fail("create-channel-failed");
+        return;
+    };
+    let seeded = prod.write_u64(0x00, h_p) && cons.write_u64(0x00, h_c);
+
+    let (prod_ok, cons_ok) = if seeded {
+        match (prod.spawn(), cons.spawn()) {
+            (Some(tp), Some(tc)) => {
+                let sp = sched::wait_thread(tp);
+                let sc = sched::wait_thread(tc);
+                (
+                    sp == ThreadExitStatus::Exited(0),
+                    sc == ThreadExitStatus::Exited(0),
+                )
+            }
+            _ => (false, false),
+        }
+    } else {
+        (false, false)
+    };
+    reap_until_settled();
+
+    let p_rwx_err = prod.read_i64(0x10).unwrap_or(0);
+    let p_map_rw = prod.read_u64(0x18).unwrap_or(0);
+    let p_peer_write = prod.read_u64(0x20).unwrap_or(0);
+    let p_unmap_rw = prod.read_i64(0x28).unwrap_or(-1);
+    let p_map_rx = prod.read_u64(0x30).unwrap_or(0);
+    let p_rx_call = prod.read_u64(0x60).unwrap_or(0);
+    let p_wr_while_rx = prod.read_i64(0x38).unwrap_or(0);
+    let p_rw_alias_rx = prod.read_i64(0x40).unwrap_or(0);
+    let p_unmap_rx = prod.read_i64(0x48).unwrap_or(-1);
+
+    let c_ro_rw_err = cons.read_i64(0x10).unwrap_or(0);
+    let c_rx_conflict = cons.read_i64(0x18).unwrap_or(0);
+    let c_seen_prod = cons.read_u64(0x20).unwrap_or(0);
+    let c_seen_self = cons.read_u64(0x28).unwrap_or(0);
+    let c_map_ro = cons.read_u64(0x30).unwrap_or(0);
+    let c_map_rw = cons.read_u64(0x38).unwrap_or(0);
+
+    let destroyed =
+        objects::destroy_process(prod.pid).is_ok() && objects::destroy_process(cons.pid).is_ok();
+    objects::release_job(job);
+    let obj_clean = objects::stats().all_zero();
+    let zero_leak = before.verify_zero_leak();
+
+    serial::print("# cap-vmo prod=");
+    serial::print_u64(prod_ok as u64);
+    serial::kv(" cons", cons_ok as u64);
+    serial::kv(
+        " shared_ok",
+        (c_seen_prod == 0x1122_3344_5566_7788 && p_peer_write == 0x99AA_BBCC_DDEE_FF00) as u64,
+    );
+    serial::kv(
+        " wx_ok",
+        (p_rwx_err == ERR_EINVAL
+            && c_rx_conflict == ERR_EACCES
+            && p_wr_while_rx == ERR_EACCES
+            && p_rw_alias_rx == ERR_EACCES) as u64,
+    );
+    serial::kv(" rx_call", p_rx_call);
+    serial::kv(" obj_clean", obj_clean as u64);
+    serial::kv(" zero_leak", zero_leak as u64);
+    serial::print("\n");
+
+    let ok = prod_ok
+        && cons_ok
+        && p_rwx_err == ERR_EINVAL
+        && p_map_rw == 0x50_0000
+        && p_peer_write == 0x99AA_BBCC_DDEE_FF00
+        && p_unmap_rw == 0
+        && p_map_rx == 0x51_0000
+        && p_rx_call == 0x1337
+        && p_wr_while_rx == ERR_EACCES
+        && p_rw_alias_rx == ERR_EACCES
+        && p_unmap_rx == 0
+        && c_ro_rw_err == ERR_EACCES
+        && c_rx_conflict == ERR_EACCES
+        && c_map_ro == 0x50_0000
+        && c_map_rw == 0x51_0000
+        && c_seen_prod == 0x1122_3344_5566_7788
+        && c_seen_self == 0x99AA_BBCC_DDEE_FF00
+        && destroyed
+        && obj_clean
+        && zero_leak;
+
+    suite.check(
+        ok,
+        if ok {
+            "shared-vmo-zero-copy-cross-process-and-global-wx-verified"
+        } else {
+            "cap-vmo-shared-map-or-wx-check-failed"
+        },
+    );
+}
+
+fn cap_channel_ipc_and_peer_exit(suite: &mut Suite) {
+    suite.begin("cap-channel-ipc-and-peer-exit");
+    let Some(before) = LeakSnapshot::capture() else {
+        suite.fail("leak-snapshot-failed");
+        return;
+    };
+
+    let Ok(job) = objects::create_job(JobQuota::default_for_workspace(12)) else {
+        suite.fail("create-job-failed");
+        return;
+    };
+    let Some(tx) = ManagedProcess::create(
+        job,
+        ProcessPersonality::Native,
+        test_probes::PAYLOAD_CAP_CHANNEL_SENDER,
+    ) else {
+        objects::release_job(job);
+        suite.fail("create-tx-failed");
+        return;
+    };
+    let Some(rx) = ManagedProcess::create(
+        job,
+        ProcessPersonality::Native,
+        test_probes::PAYLOAD_CAP_CHANNEL_RECEIVER,
+    ) else {
+        let _ = objects::destroy_process(tx.pid);
+        objects::release_job(job);
+        suite.fail("create-rx-failed");
+        return;
+    };
+
+    let Ok((h_tx, h_rx)) = objects::create_channel_between(tx.pid, rx.pid) else {
+        let _ = objects::destroy_process(tx.pid);
+        let _ = objects::destroy_process(rx.pid);
+        objects::release_job(job);
+        suite.fail("create-channel-failed");
+        return;
+    };
+    let seeded = tx.write_u64(0x00, h_tx) && rx.write_u64(0x00, h_rx);
+
+    let (tx_ok, rx_ok) = if seeded {
+        match (tx.spawn(), rx.spawn()) {
+            (Some(t1), Some(t2)) => {
+                let s1 = sched::wait_thread(t1);
+                let s2 = sched::wait_thread(t2);
+                (
+                    s1 == ThreadExitStatus::Exited(0),
+                    s2 == ThreadExitStatus::Exited(0),
+                )
+            }
+            _ => (false, false),
+        }
+    } else {
+        (false, false)
+    };
+    reap_until_settled();
+
+    let tx_send0 = tx.read_i64(0x08).unwrap_or(-1);
+    let tx_moved_close = tx.read_i64(0x10).unwrap_or(0);
+    let tx_self_send = tx.read_i64(0x18).unwrap_or(0);
+    let tx_burst_ok = tx.read_u64(0x20).unwrap_or(0);
+    let tx_17th_eagain = tx.read_i64(0x28).unwrap_or(0);
+
+    let rx_recv0 = rx.read_i64(0x08).unwrap_or(-1);
+    let rx_vmo_magic = rx.read_u64(0x10).unwrap_or(0);
+    let rx_total_drained = rx.read_u64(0x18).unwrap_or(0);
+    let rx_17th_epipe = rx.read_i64(0x20).unwrap_or(0);
+    let rx_send_epipe = rx.read_i64(0x28).unwrap_or(0);
+
+    let destroyed =
+        objects::destroy_process(tx.pid).is_ok() && objects::destroy_process(rx.pid).is_ok();
+    objects::release_job(job);
+    let obj_clean = objects::stats().all_zero();
+    let zero_leak = before.verify_zero_leak();
+
+    serial::print("# cap-channel tx=");
+    serial::print_u64(tx_ok as u64);
+    serial::kv(" rx", rx_ok as u64);
+    serial::kv(" drained", rx_total_drained);
+    serial::kv(" eagain", (tx_17th_eagain == ERR_EAGAIN) as u64);
+    serial::kv(
+        " epipe",
+        (rx_17th_epipe == ERR_EPIPE && rx_send_epipe == ERR_EPIPE) as u64,
+    );
+    serial::kv(" obj_clean", obj_clean as u64);
+    serial::kv(" zero_leak", zero_leak as u64);
+    serial::print("\n");
+
+    let ok = tx_ok
+        && rx_ok
+        && tx_send0 == 0
+        && tx_moved_close == ERR_EBADF
+        && tx_self_send == ERR_EINVAL
+        && tx_burst_ok == 15
+        && tx_17th_eagain == ERR_EAGAIN
+        && rx_recv0 == 0
+        && rx_vmo_magic == 0x5555_AAAA_3333_CCCC
+        && rx_total_drained == 16
+        && rx_17th_epipe == ERR_EPIPE
+        && rx_send_epipe == ERR_EPIPE
+        && destroyed
+        && obj_clean
+        && zero_leak;
+
+    suite.check(
+        ok,
+        if ok {
+            "channel-move-transfer-bounded-queue-and-peer-exit-epipe-verified"
+        } else {
+            "cap-channel-ipc-or-peer-exit-failed"
+        },
+    );
+}
+
+fn cap_waitset_multiplex_and_timeout(suite: &mut Suite) {
+    suite.begin("cap-waitset-multiplex-and-timeout");
+    let Some(before) = LeakSnapshot::capture() else {
+        suite.fail("leak-snapshot-failed");
+        return;
+    };
+
+    let Ok(job) = objects::create_job(JobQuota::default_for_workspace(13)) else {
+        suite.fail("create-job-failed");
+        return;
+    };
+    let Some(waiter) = ManagedProcess::create(
+        job,
+        ProcessPersonality::Native,
+        test_probes::PAYLOAD_CAP_WAITSET_WAITER,
+    ) else {
+        objects::release_job(job);
+        suite.fail("create-waiter-failed");
+        return;
+    };
+    let Some(sig) = ManagedProcess::create(
+        job,
+        ProcessPersonality::Native,
+        test_probes::PAYLOAD_CAP_WAITSET_SIGNALER,
+    ) else {
+        let _ = objects::destroy_process(waiter.pid);
+        objects::release_job(job);
+        suite.fail("create-sig-failed");
+        return;
+    };
+
+    let Ok((h_w, h_s)) = objects::create_channel_between(waiter.pid, sig.pid) else {
+        let _ = objects::destroy_process(waiter.pid);
+        let _ = objects::destroy_process(sig.pid);
+        objects::release_job(job);
+        suite.fail("create-channel-failed");
+        return;
+    };
+    let seeded = waiter.write_u64(0x00, h_w) && sig.write_u64(0x00, h_s);
+
+    let (w_ok, s_ok) = if seeded {
+        match (waiter.spawn(), sig.spawn()) {
+            (Some(tw), Some(ts)) => {
+                let sw = sched::wait_thread(tw);
+                let ss = sched::wait_thread(ts);
+                (
+                    sw == ThreadExitStatus::Exited(0),
+                    ss == ThreadExitStatus::Exited(0),
+                )
+            }
+            _ => (false, false),
+        }
+    } else {
+        (false, false)
+    };
+    reap_until_settled();
+
+    let h_ev = waiter.read_u64(0x08).unwrap_or(0);
+    let r_timeout = waiter.read_i64(0x10).unwrap_or(0);
+    let elapsed_ns = waiter.read_u64(0x18).unwrap_or(0);
+    let r_w1 = waiter.read_i64(0x20).unwrap_or(-1);
+    let r_remove = waiter.read_i64(0x28).unwrap_or(-1);
+    let r_w2 = waiter.read_i64(0x30).unwrap_or(-1);
+    let done_word = waiter.read_u32(0x38).unwrap_or(0);
+    let r_w3 = waiter.read_i64(0x40).unwrap_or(-1);
+
+    let w1_key = waiter.read_u64(0x120).unwrap_or(0);
+    let w1_handle = waiter.read_u64(0x128).unwrap_or(0);
+    let w1_sigs = waiter.read_u32(0x130).unwrap_or(0);
+
+    let w2_key = waiter.read_u64(0x140).unwrap_or(0);
+    let w2_handle = waiter.read_u64(0x148).unwrap_or(0);
+    let w2_sigs = waiter.read_u32(0x150).unwrap_or(0);
+
+    let w3_key = waiter.read_u64(0x160).unwrap_or(0);
+    let w3_sigs = waiter.read_u32(0x170).unwrap_or(0);
+
+    let destroyed =
+        objects::destroy_process(waiter.pid).is_ok() && objects::destroy_process(sig.pid).is_ok();
+    objects::release_job(job);
+    let obj_clean = objects::stats().all_zero();
+    let zero_leak = before.verify_zero_leak();
+
+    serial::print("# cap-waitset w=");
+    serial::print_u64(w_ok as u64);
+    serial::kv(" s", s_ok as u64);
+    serial::kv(" to_ns", elapsed_ns);
+    serial::kv(" k1", w1_key);
+    serial::kv(" k2", w2_key);
+    serial::kv(" peer_closed", ((w3_sigs & SIG_PEER_CLOSED) != 0) as u64);
+    serial::kv(" obj_clean", obj_clean as u64);
+    serial::kv(" zero_leak", zero_leak as u64);
+    serial::print("\n");
+
+    let ok = w_ok
+        && s_ok
+        && r_timeout == ERR_ETIMEDOUT
+        && elapsed_ns >= 25_000_000
+        && r_w1 == 0
+        && w1_key == 202
+        && w1_handle == h_ev
+        && (w1_sigs & SIG_SIGNALED) != 0
+        && r_remove == 0
+        && r_w2 == 0
+        && w2_key == 101
+        && w2_handle == h_w
+        && (w2_sigs & SIG_READABLE) != 0
+        && done_word == 0x454E_4F44 // "DONE"
+        && r_w3 == 0
+        && w3_key == 101
+        && (w3_sigs & SIG_PEER_CLOSED) != 0
+        && destroyed
+        && obj_clean
+        && zero_leak;
+
+    suite.check(
+        ok,
+        if ok {
+            "waitset-timeout-multiplex-event-channel-and-peer-closed-verified"
+        } else {
+            "cap-waitset-timeout-or-multiplex-failed"
+        },
+    );
+}
+
+fn cap_job_workspace_quota_and_kill(suite: &mut Suite) {
+    suite.begin("cap-job-workspace-quota-and-kill");
+    let Some(before) = LeakSnapshot::capture() else {
+        suite.fail("leak-snapshot-failed");
+        return;
+    };
+
+    let target_quota = JobQuota {
+        workspace_id: 42,
+        max_processes: 4,
+        max_handles: 12,
+        max_vmo_pages: 2,
+    };
+    let Ok(job_target) = objects::create_job(target_quota) else {
+        suite.fail("create-target-job-failed");
+        return;
+    };
+    let Ok(job_sibling) = objects::create_job(JobQuota::default_for_workspace(99)) else {
+        objects::release_job(job_target);
+        suite.fail("create-sibling-job-failed");
+        return;
+    };
+    let Ok(ready_ev) = objects::create_event() else {
+        objects::release_job(job_target);
+        objects::release_job(job_sibling);
+        suite.fail("create-ready-ev-failed");
+        return;
+    };
+
+    let Some(w1) = ManagedProcess::create(
+        job_target,
+        ProcessPersonality::Native,
+        test_probes::PAYLOAD_CAP_JOB_WORKER1,
+    ) else {
+        objects::release_job(ready_ev);
+        objects::release_job(job_target);
+        objects::release_job(job_sibling);
+        suite.fail("create-w1-failed");
+        return;
+    };
+    let Some(w2) = ManagedProcess::create(
+        job_target,
+        ProcessPersonality::Native,
+        test_probes::PAYLOAD_CAP_JOB_WORKER2,
+    ) else {
+        let _ = objects::destroy_process(w1.pid);
+        objects::release_job(ready_ev);
+        objects::release_job(job_target);
+        objects::release_job(job_sibling);
+        suite.fail("create-w2-failed");
+        return;
+    };
+
+    let h_job_ro = objects::grant_handle_to_process(w1.pid, job_target, RIGHT_READ | RIGHT_WAIT);
+    let h_ev_w1 = objects::grant_handle_to_process(w1.pid, ready_ev, RIGHTS_DEFAULT_EVENT);
+    let seeded_w1 = match (h_job_ro, h_ev_w1) {
+        (Ok(hj), Ok(he)) => w1.write_u64(0x00, hj) && w1.write_u64(0x08, he),
+        _ => false,
+    };
+
+    let spawned_workers = seeded_w1 && w1.spawn().is_some() && w2.spawn().is_some();
+
+    // Wait until Worker 1 has completed its quota checks (writing ERR_ENOMEM
+    // to +0x20) BEFORE spawning Supervisor, so we snapshot Worker 1's page
+    // while `w1` is still alive and un-killed.
+    let mut w1_settled = false;
+    if spawned_workers {
+        for _ in 0..500 {
+            if w1.read_i64(0x20) == Some(ERR_ENOMEM) {
+                w1_settled = true;
+                break;
+            }
+            sched::yield_now();
+        }
+    }
+
+    let w1_info_ret = w1.read_i64(0x30).unwrap_or(-1);
+    let w1_ws_id = w1.read_u32(0x10C).unwrap_or(0);
+    let w1_kill_denied = w1.read_i64(0x10).unwrap_or(0);
+    let w1_vmo2_h = w1.read_u64(0x18).unwrap_or(0);
+    let w1_vmo3_err = w1.read_i64(0x20).unwrap_or(0);
+    let mid_stats = objects::stats();
+
+    // Spawn Supervisor in sibling job (workspace_id = 99) with RIGHT_MANAGE on job_target.
+    let mut sup_exit_ok = false;
+    let mut sup_kill_ret = -1i64;
+    let mut sup_info_ret = -1i64;
+    let mut sup_ws_id = 0u32;
+    let mut sup_job_sigs = 0u32;
+    let mut sup_destroyed = false;
+
+    if let Some(sup) = ManagedProcess::create(
+        job_sibling,
+        ProcessPersonality::Native,
+        test_probes::PAYLOAD_CAP_JOB_SUPERVISOR,
+    ) {
+        let h_job_mgr = objects::grant_handle_to_process(sup.pid, job_target, RIGHTS_DEFAULT_JOB);
+        let h_ev_sup = objects::grant_handle_to_process(sup.pid, ready_ev, RIGHTS_DEFAULT_EVENT);
+        // Drop kernel's initial ref on ready_ev now that both processes hold handles.
+        objects::release_job(ready_ev);
+        if let (Ok(hj), Ok(he)) = (h_job_mgr, h_ev_sup) {
+            if sup.write_u64(0x00, hj) && sup.write_u64(0x08, he) {
+                if let Some(tsup) = sup.spawn() {
+                    sup_exit_ok = sched::wait_thread(tsup) == ThreadExitStatus::Exited(0);
+                    reap_until_settled();
+                    sup_kill_ret = sup.read_i64(0x10).unwrap_or(-1);
+                    sup_info_ret = sup.read_i64(0x18).unwrap_or(-1);
+                    sup_job_sigs = sup.read_u32(0x108).unwrap_or(0);
+                    sup_ws_id = sup.read_u32(0x10C).unwrap_or(0);
+                }
+            }
+        }
+        sup_destroyed = objects::destroy_process(sup.pid).is_ok();
+    } else {
+        objects::release_job(ready_ev);
+        let _ = objects::kill_job(job_target);
+    }
+
+    reap_until_settled();
+    objects::release_job(job_target);
+    objects::release_job(job_sibling);
+    let after_stats = objects::stats();
+    let obj_clean = after_stats.all_zero();
+    let zero_leak = before.verify_zero_leak();
+
+    serial::print("# cap-job ws=");
+    serial::print_u64(w1_ws_id as u64);
+    serial::kv(" quota_enomem", (w1_vmo3_err == ERR_ENOMEM) as u64);
+    serial::kv(" mid_pages", mid_stats.vmo_pages as u64);
+    serial::kv(
+        " kill_ok",
+        (sup_kill_ret == 0 && (sup_job_sigs & SIG_TERMINATED) != 0) as u64,
+    );
+    serial::kv(" sibling_ok", sup_exit_ok as u64);
+    serial::kv(" obj_clean", obj_clean as u64);
+    serial::kv(" zero_leak", zero_leak as u64);
+    serial::print("\n");
+
+    let ok = spawned_workers
+        && w1_settled
+        && w1_info_ret == 0
+        && w1_ws_id == 42
+        && w1_kill_denied == ERR_EACCES
+        && w1_vmo2_h > 0
+        && w1_vmo3_err == ERR_ENOMEM
+        && mid_stats.jobs == 2
+        && mid_stats.processes == 2
+        && mid_stats.vmo_pages == 2
+        && sup_exit_ok
+        && sup_kill_ret == 0
+        && sup_info_ret == 0
+        && sup_ws_id == 42
+        && (sup_job_sigs & SIG_TERMINATED) != 0
+        && sup_destroyed
+        && obj_clean
+        && zero_leak;
+
+    suite.check(
+        ok,
+        if ok {
+            "job-workspace-quota-and-deterministic-kill-reclaim-verified"
+        } else {
+            "cap-job-quota-or-kill-check-failed"
+        },
+    );
+}
+
+fn cap_syscall_adversarial_and_personality(suite: &mut Suite) {
+    suite.begin("cap-syscall-adversarial-and-personality");
+    let Some(before) = LeakSnapshot::capture() else {
+        suite.fail("leak-snapshot-failed");
+        return;
+    };
+
+    let Ok(job) = objects::create_job(JobQuota::default_for_workspace(14)) else {
+        suite.fail("create-job-failed");
+        return;
+    };
+
+    // 1. Native adversarial pointer & argument sweep (39 assertions).
+    let mut adv_exit_ok = false;
+    let mut adv_fail_mask = u64::MAX;
+    let mut adv_pass_count = 0u64;
+    let mut adv_destroyed = false;
+    if let Some(adv) = ManagedProcess::create(
+        job,
+        ProcessPersonality::Native,
+        test_probes::PAYLOAD_CAP_ADVERSARIAL,
+    ) {
+        if let Some(tid) = adv.spawn() {
+            adv_exit_ok = sched::wait_thread(tid) == ThreadExitStatus::Exited(0);
+            reap_until_settled();
+            adv_fail_mask = adv.read_u64(0x00).unwrap_or(u64::MAX);
+            adv_pass_count = adv.read_u64(0x08).unwrap_or(0);
+        }
+        adv_destroyed = objects::destroy_process(adv.pid).is_ok();
+    }
+
+    // 2. Foreign personalities (Linux & WindowsNt) must return ERR_ENOSYS on all P06 syscalls.
+    let run_foreign = |pers: ProcessPersonality| -> bool {
+        let Some(fp) =
+            ManagedProcess::create(job, pers, test_probes::PAYLOAD_CAP_FOREIGN_PERSONALITY)
+        else {
+            return false;
+        };
+        let fault_ok = if let Some(tid) = fp.spawn() {
+            matches!(
+                sched::wait_thread(tid),
+                ThreadExitStatus::Faulted(f) if f.vector == VEC_UD
+            )
+        } else {
+            false
+        };
+        reap_until_settled();
+        let all_enosys = (0..6usize).all(|i| fp.read_i64(i * 8) == Some(ERR_ENOSYS));
+        let d = objects::destroy_process(fp.pid).is_ok();
+        fault_ok && all_enosys && d
+    };
+    let linux_ok = run_foreign(ProcessPersonality::Linux);
+    let win_ok = run_foreign(ProcessPersonality::WindowsNt);
+
+    objects::release_job(job);
+    let ac_clean = !test_probes::alignment_check_flag_set();
+    let gs_ok = kernel_gs_base_intact();
+    let obj_clean = objects::stats().all_zero();
+    let zero_leak = before.verify_zero_leak();
+
+    serial::print("# cap-adv pass=");
+    serial::print_u64(adv_pass_count);
+    serial::kv(" fail_mask", adv_fail_mask);
+    serial::kv(" linux", linux_ok as u64);
+    serial::kv(" win", win_ok as u64);
+    serial::kv(" ac_clean", ac_clean as u64);
+    serial::kv(" obj_clean", obj_clean as u64);
+    serial::kv(" zero_leak", zero_leak as u64);
+    serial::print("\n");
+
+    let ok = adv_exit_ok
+        && adv_fail_mask == 0
+        && adv_pass_count == 39
+        && adv_destroyed
+        && linux_ok
+        && win_ok
+        && ac_clean
+        && gs_ok
+        && obj_clean
+        && zero_leak;
+
+    suite.check(
+        ok,
+        if ok {
+            "cap-adversarial-ptrs-smap-and-foreign-personality-enosys-verified"
+        } else {
+            "cap-adversarial-or-personality-check-failed"
         },
     );
 }

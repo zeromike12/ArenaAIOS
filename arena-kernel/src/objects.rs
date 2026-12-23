@@ -215,6 +215,7 @@ struct WaitSetSlot {
     generation: u32,
     live: bool,
     handle_refs: u32,
+    owner_process: u64,
     core: WaitSetCore,
 }
 
@@ -223,6 +224,7 @@ impl WaitSetSlot {
         generation: 0,
         live: false,
         handle_refs: 0,
+        owner_process: 0,
         core: WaitSetCore::new(),
     };
 }
@@ -397,6 +399,7 @@ impl ObjectRegistry {
                             let peer_gen = self.channels[i].peer_gen;
                             self.channels[i].live = false;
                             self.channels[i].peer_gen = 0;
+                            self.channels[i].queue = ChannelQueue::new();
                             if let Some(p_slot) = peer {
                                 let p_idx = p_slot as usize;
                                 if p_idx < MAX_CHANNELS
@@ -530,12 +533,15 @@ impl ObjectRegistry {
         }
     }
 
-    /// Cancel any WaitSet registration across live waitsets matching `raw_handle`
-    /// when a process closes `raw_handle`.
-    fn cancel_handle_in_waitsets(&mut self, raw_handle: u64) -> bool {
+    /// Cancel any WaitSet registration owned by `owner_process` matching
+    /// `raw_handle` when that process closes or transfers `raw_handle`.
+    fn cancel_handle_in_waitsets(&mut self, owner_process: u64, raw_handle: u64) -> bool {
         let mut any = false;
         for ws in &mut self.waitsets {
-            if ws.live && ws.core.cancel_handle(raw_handle).is_some() {
+            if ws.live
+                && ws.owner_process == owner_process
+                && ws.core.cancel_handle(raw_handle).is_some()
+            {
                 any = true;
             }
         }
@@ -547,6 +553,7 @@ impl ObjectRegistry {
     /// `destroy_process`).
     fn release_process_resources(&mut self, proc_idx: usize) -> bool {
         let mut signal_changed = false;
+        let proc_pid = pack_handle(proc_idx as u16, self.processes[proc_idx].generation);
         let job_ref = self.processes[proc_idx].job;
         let as_id = self.processes[proc_idx].as_id;
 
@@ -570,7 +577,7 @@ impl ObjectRegistry {
         let mut closed_handles = 0u32;
         while let Some((raw_h, entry)) = self.processes[proc_idx].handles.pop_any() {
             closed_handles += 1;
-            if self.cancel_handle_in_waitsets(raw_h) {
+            if self.cancel_handle_in_waitsets(proc_pid, raw_h) {
                 signal_changed = true;
             }
             if self.dec_ref_iterative(entry.object) {
@@ -639,8 +646,8 @@ pub fn create_job(quota: JobQuota) -> Result<ObjectRef, i64> {
     Err(ERR_ENOMEM)
 }
 
-/// Release a kernel-owned [`ObjectRef`] to a `Job` (reclaiming the job slot
-/// once `handle_refs == 0 && usage.processes == 0`).
+/// Release a kernel-owned [`ObjectRef`] to a `Job` or `Event` (reclaiming the
+/// slot once all handle and child references hit zero).
 #[allow(dead_code)]
 pub fn release_job(job_ref: ObjectRef) {
     let notify = {
@@ -650,6 +657,26 @@ pub fn release_job(job_ref: ObjectRef) {
     if notify {
         notify_object_change();
     }
+}
+
+/// Create a new kernel `Event` object (`handle_refs = 1`) for granting into
+/// Ring 3 processes via [`grant_handle_to_process`].
+#[allow(dead_code)]
+pub fn create_event() -> Result<ObjectRef, i64> {
+    let mut reg = OBJECTS.lock();
+    for (idx, slot) in reg.events.iter_mut().enumerate() {
+        if !slot.live {
+            let gen = ObjectRegistry::next_gen(slot.generation);
+            *slot = EventSlot {
+                generation: gen,
+                live: true,
+                handle_refs: 1,
+                signals: 0,
+            };
+            return Ok(ObjectRef::new(ObjectKind::Event, idx as u16, gen));
+        }
+    }
+    Err(ERR_ENOMEM)
 }
 
 /// Create a new isolated `Process` inside `job_ref` with its own per-process
@@ -812,7 +839,8 @@ pub fn destroy_process(process_id: u64) -> Result<(), i64> {
         let notify = reg.release_process_resources(idx);
         let as_id = reg.processes[idx].as_id.take();
         let job_ref = reg.processes[idx].job;
-        reg.processes[idx].threads.clear();
+        reg.processes[idx].threads = Vec::new();
+        reg.processes[idx].vmo_mappings = Vec::new();
         reg.processes[idx].live = false;
         reg.processes[idx].cr3_phys = 0;
         if let Ok(j_idx) = reg.resolve_job_idx(job_ref) {
@@ -982,7 +1010,7 @@ pub fn sys_handle_close(process_id: u64, raw_handle: u64) -> i64 {
         if let Ok(j_idx) = reg.resolve_job_idx(job_ref) {
             reg.jobs[j_idx].usage.sub_handles(1);
         }
-        let c1 = reg.cancel_handle_in_waitsets(raw_handle);
+        let c1 = reg.cancel_handle_in_waitsets(process_id, raw_handle);
         let c2 = reg.dec_ref_iterative(entry.object);
         c1 || c2
     };
@@ -1509,7 +1537,7 @@ pub fn sys_channel_send(
                 reg.jobs[j_idx].usage.sub_handles(count as u32);
             }
             for &rh in &raw_handles[..count] {
-                let _ = reg.cancel_handle_in_waitsets(rh);
+                let _ = reg.cancel_handle_in_waitsets(process_id, rh);
             }
         }
         let msg = match ChannelMessage::new(msg_bytes, moved, count) {
@@ -1778,6 +1806,7 @@ pub fn sys_waitset_create(process_id: u64, flags: u64) -> i64 {
         generation: gen,
         live: true,
         handle_refs: 1,
+        owner_process: process_id,
         core: WaitSetCore::new(),
     };
     match reg.insert_handle_with_quota(
