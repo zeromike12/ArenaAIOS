@@ -1,11 +1,11 @@
-# Project state — P05 FPU/SIMD and Full Execution Context
+# Project state — P06 Native Object Model, Capabilities, and IPC
 
 Date: 2026-12-22
-Status: READY_FOR_REVIEW (P05 — FPU/SIMD and Full Execution Context + Rule 22 Mandatory QEMU Display & Terminal Screenshots)
-Accepted phase: P04 User-Mode Isolation, Higher-Half Kernel, and Multi-Personality Syscall Foundation — **ACCEPTED** by M (authoritative mainline `main` @ `4decfe99a742b0827a57802916ff320a7380f2ef`, PR [#9](https://github.com/zeromike12/ArenaAIOS/pull/9) merged)
-Accepted mainline SHA: `4decfe99a742b0827a57802916ff320a7380f2ef`
-Active branch: `arena/p05-fpu-simd-context` (tested source SHA `9b573a4ce551eaa56387610024bb2c8c2f3806f8`, `dirty: false`)
-Proposed next phase: P06 — Native Object Model, Capabilities, and IPC (only after P05 C review and M acceptance)
+Status: IN_PROGRESS (P06 — Native Object Model, Capabilities, and IPC)
+Accepted phase: P05 FPU/SIMD and Full Execution Context + Rule 22 Mandatory Screenshots — **ACCEPTED** by M (authoritative mainline `main` @ `3cbdaf4ad11411cdaaf1aefd3722a1ea6a70fe19`, PR [#10](https://github.com/zeromike12/ArenaAIOS/pull/10) merged)
+Accepted mainline SHA: `3cbdaf4ad11411cdaaf1aefd3722a1ea6a70fe19`
+Active branch: `arena/p06-capabilities-ipc` (based on accepted `main` `3cbdaf4ad11411cdaaf1aefd3722a1ea6a70fe19`)
+Proposed next phase: P07 — Native Executable Lifecycle & Init Service (only after P06 C review and M acceptance)
 
 ## Summary of P05 implementation (branch `arena/p05-fpu-simd-context`, tested source `9b573a4`)
 
